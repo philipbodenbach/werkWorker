@@ -9,7 +9,7 @@ license = "Elastic-2.0"
 repository = "https://github.com/philipbodenbach/werkWorker"
 # Diagnostics require their nested unpublished SDK workspace: run from a checkout,
 # not a crate archive (Cargo excludes nested packages).
-include = ["src/**", "scripts/*.py", "scripts/*.sh", "scripts/*.ps1", "scripts/tests/*.py", "scripts/tests/*.cpp", ".cargo/config.toml", "CHANGELOG.md", "CONTRIBUTING.md", "skills/**", "profiles/**", "examples/**", "docs/**", "evals/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "NOTICE", "!scripts/reproduce-windows-psec-budget.ps1", "!scripts/probe-windows-mxc.ps1", "!scripts/tests/windows_psec_budget.cpp"]
+include = ["src/**", "scripts/*.py", "scripts/*.sh", "scripts/*.ps1", "scripts/tests/*.py", "scripts/tests/*.cpp", ".cargo/config.toml", "CHANGELOG.md", "CONTRIBUTING.md", "skills/**", "profiles/**", "examples/**", "docs/**", "utils/**", "evals/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "NOTICE"]
 
 [features]
 default = ["tui"]
@@ -34,6 +34,7 @@ path = "src/bin/ww-windows-provision.rs"
 
 [dependencies]
 async-trait = "0.1"
+socket2 = { version = "0.6", features = ["all"] }
 base64 = "0.22.1"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
 async-stream = "0.3"
@@ -65,6 +66,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Rpc",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Security_Cryptography",
     "Win32_Networking_WinSock",
     "Win32_NetworkManagement_Dns",

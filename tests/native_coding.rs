@@ -247,6 +247,16 @@ async fn native_scripted_coding_cycle_uses_real_files_process_and_verification()
         "Current-file verification receipt is required"
     );
     assert!(output.data.get("verification_rejected").is_none());
+    // Content-free receipt: fixed schema, no paths, argv or output.
+    let receipt = &output.data["sandbox_receipt"];
+    assert_eq!(receipt["schema"], 1);
+    assert_eq!(receipt["exit_class"], "zero");
+    assert_eq!(receipt["cleanup_confirmed"], true);
+    assert!(receipt["duration_ms"].is_u64());
+    assert!(receipt["backend"].as_str().is_some_and(|b| !b.is_empty()));
+    assert!(receipt.get("limit").is_none());
+    assert!(!receipt.to_string().contains("native-probe"));
+    println!("sandbox_receipt={receipt}");
     assert_eq!(workspace.read("add.expr", 100).await.unwrap(), b"a+b\n");
     assert!(approvals.iter().any(|tool| tool == "files.edit"));
     assert!(approvals.iter().any(|tool| tool == "process.run"));

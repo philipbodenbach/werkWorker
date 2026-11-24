@@ -19,7 +19,7 @@ class HostPreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             evidence = Path(temporary) / "preflight"
             with patch.object(VALIDATOR, "execute", return_value=refused):
-                status = VALIDATOR.preflight(["--evidence", str(evidence), "--require-psec"])
+                status = VALIDATOR.preflight(["--evidence", str(evidence), "--require-windows11-x64"])
             result = json.loads((evidence / "preflight-result.json").read_text(encoding="utf-8"))
         self.assertEqual(status, 125)
         self.assertEqual(result["status"], "INFRASTRUCTURE_BLOCKED")
@@ -35,14 +35,14 @@ class HostPreflightTests(unittest.TestCase):
         self.assertEqual(status, 125)
         self.assertEqual(result["status"], "INFRASTRUCTURE_BLOCKED")
 
-    def test_psec_support_on_a_server_or_emulated_host_is_insufficient(self):
+    def test_server_or_emulated_host_is_insufficient(self):
         client = {"windows_build": 26200, "workstation": True, "native_machine": 0x8664,
-                  "process_machine": 0, "psec": {"supports_required_policy": True}}
-        self.assertTrue(VALIDATOR.is_psec_qualification_host(client))
+                  "process_machine": 0}
+        self.assertTrue(VALIDATOR.is_windows11_x64_host(client))
         for changes in ({"workstation": False}, {"native_machine": 0xAA64, "process_machine": 0x8664},
-                        {"psec": {"supports_required_policy": False}}):
+                        {"windows_build": 19045}):
             with self.subTest(changes=changes):
-                self.assertFalse(VALIDATOR.is_psec_qualification_host(dict(client, **changes)))
+                self.assertFalse(VALIDATOR.is_windows11_x64_host(dict(client, **changes)))
 
 
 class PreparedInputsTests(unittest.TestCase):
@@ -80,13 +80,19 @@ class PreparedInputsTests(unittest.TestCase):
         path = self.manifests[1]
         original = json.loads(path.read_bytes())
         first = json.loads(self.manifests[0].read_bytes())
-        for changes in ({"session_id": 3}, {"session_id": None}, {"host_sid": "admin"},
+        for changes in ({"session_id": None}, {"host_sid": "admin"},
                         {"runner_sha256": "0" * 64}, {"workspace": first["workspace"]},
                         {"user_sid": first["user_sid"]}):
             with self.subTest(changes=changes):
                 path.write_text(json.dumps(dict(original, **changes)))
                 with self.assertRaises(ValueError):
                     self.receipts()
+
+    def test_other_session_of_the_same_user_is_accepted(self):
+        path = self.manifests[1]
+        original = json.loads(path.read_bytes())
+        path.write_text(json.dumps(dict(original, session_id=original["session_id"] + 3)))
+        self.assertEqual(len(self.receipts()), 2)
 
     def test_stale_workspace_and_runner_replacement(self):
         manifest = json.loads(self.manifests[0].read_bytes())

@@ -10,9 +10,12 @@ werkWorker general-purpose local agent engine
 Usage: ww [OPTIONS] [COMMAND]
 
 Commands:
-  tmp       Inspect and remove old WerkWorker temporary files [alias: temp]
-  cache     Inspect and remove build files, backups and explicitly selected shared caches
-  tui       Interactive agent UI (the default when no command is supplied)
+  tmp        Inspect and remove old WerkWorker temporary files [alias: temp]
+  cache      Inspect and remove build files, backups and explicitly selected shared caches
+  data       List and remove everything werkWorker stores: sessions, artifacts, settings, tools
+  uninstall  Remove stored data, the installed binaries and (Windows) the PATH entry the installer added
+  observe    Opt-in metrics exporter (read-only, loopback, content-free) and its key
+  tui        Interactive agent UI (the default when no command is supplied)
   run
   resume
   sessions
@@ -22,7 +25,7 @@ Commands:
   sandbox
   diagnose
   rpc
-  help      Print this message or the help of the given subcommand(s)
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
       --setup
@@ -119,6 +122,7 @@ Commands:
   export
   rename   Rename a saved conversation (1..80 characters)
   delete   Delete a conversation and its subagent sessions; keep workspace files
+  prune    Delete conversations (with subagents) idle for N days, and artifacts no remaining session references
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -159,14 +163,173 @@ Options:
 Usage: ww sandbox <COMMAND>
 
 Commands:
-  doctor
+  doctor                     Check the process sandbox. Prints a short summary; exits with status 3 when process tools are unavailable. `--json` prints the full machine-readable report (exit 0)
   create-workspace           Create a NEW dedicated Windows AppContainer workspace (never adopt an existing directory)
-  remove-workspace-profiles  Remove dedicated Windows AppContainer profile storage after all workspace engines have closed
+  remove-workspace-profiles  Remove dedicated Windows AppContainer profile storage after all workspace engines have closed; also restores the workspace ACL and integrity label that `create-workspace` set when they are unchanged
+  list                       List LPAC AppContainer profiles and the process-tree provisioning (read-only)
+  setup                      Windows: guided one-time setup of the process sandbox (one administrator prompt)
+  remove                     Windows: remove the process sandbox set up by `ww sandbox setup`
+  status                     Windows: show whether the process sandbox is set up and usable (read-only)
+  attach                     Windows: use an existing project folder as a sandbox workspace (adds permissions; one administrator prompt)
+  detach                     Windows: restore an attached project folder's original permissions (one administrator prompt)
+  fetch                      Windows: load the project's dependencies into the sandbox's offline cargo cache (runs `cargo fetch --locked` outside the sandbox; copies only manifests; no project code runs)
   help                       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
 ```
+
+### sandbox setup, remove and status (Windows)
+
+```text
+ww sandbox setup  [--workspace DIR] [--yes] [--dry-run] [--network [--network-ports START-END] [--ca-bundle FILE] [--with-git|--no-git] [--with-python|--no-python]]
+ww sandbox remove [--remove-workspace | --keep-workspace] [--yes] [--dry-run]
+ww sandbox status [--json]
+ww sandbox attach <FOLDER> [--deny-file FILE] [--yes] [--dry-run]
+ww sandbox detach <FOLDER> [--yes] [--dry-run]
+ww sandbox fetch  [--workspace DIR] [--dry-run] [--yes]
+ww sandbox net allow <HOST[:PORT]> [--project | --session]
+ww sandbox net list
+ww sandbox net revoke <HOST[:PORT]>
+ww sandbox list   [--json]
+```
+
+`ww sandbox setup` finds the Rust toolchain (`rustc --print sysroot`), the Visual
+Studio C++ tools (vswhere) and the Windows SDK, shows what will be created (local
+account and group, user profile, seven network filters, runtime and workspace
+folders, copy size), asks for confirmation (`--yes` skips the question) and then
+starts `ww-windows-provision.exe` once through a single administrator (UAC) prompt.
+Afterwards it saves the trusted host configuration
+`%APPDATA%\werkworker\native-sandbox.json` and runs a self-check with the doctor.
+`--workspace` names a new directory (default `%USERPROFILE%\werkworker-workspace`);
+`--dry-run` prints the preview and the request and changes nothing. On other
+systems the command reports that it is not supported yet.
+
+`ww sandbox setup --network` (or the checkbox "Allow network for approved hosts (git, pip)
+through a local proxy" in the wizard) also sets up the optional network: four permit filters that
+let the sandbox account reach 127.0.0.1 and ::1 over TCP on a fixed port range (default
+47820-47829, below the dynamic range, at most 16 ports, `--network-ports`), two filters that
+block listening, a loopback exemption for its app container
+a read-only CA bundle (`--ca-bundle`, default the Git for Windows bundle; the preview shows
+its hash) and copies of Git for Windows and Python with pip when found (`--with-git`,
+`--with-python`, `--no-git`, `--no-python`; the preview lists them with their size). Setup warns
+when something already listens in the port range. Programs then reach only hosts you approve, by exact name, through the host's local
+proxy; everything else stays blocked and cargo stays offline. It needs a fresh setup: run
+`ww sandbox remove` first if a sandbox without the option exists. See
+[Network for approved hosts](windows-process-tree-provisioning.md#network-for-approved-hosts-optional).
+
+`ww sandbox net allow <host[:port]>` approves one exact host (default port 443; no URLs, paths
+or wildcards) for the current project. Without a flag the approval lasts eight hours
+(`--session`); `--project` keeps it until revoked. `ww sandbox net list` shows the approved hosts
+and `ww sandbox net revoke <host>` withdraws one. Approvals are saved next to the project's
+permissions (`workspace-access/net-v2-*.json`, written atomically and re-read for every tool
+call, so a `revoke` in another terminal applies at once), appear in `ww data list` as their own kind
+`network-grants` and are removed with `ww data purge --kind network-grants --all` (use `--dry-run` first).
+`ww sandbox net presets` lists suggested groups that are never active on their own:
+`rust` (index.crates.io, static.crates.io, crates.io), `python` (pypi.org, files.pythonhosted.org) and
+`github` (github.com, codeload.github.com, objects.githubusercontent.com). `ww sandbox net allow --preset <name>
+[--project|--session]` shows the exact hosts (port 443, no wildcards) and asks before approving them (`--yes` skips
+the question). The `rust` group is for tools with their own TLS, not for cargo: cargo stays offline in the sandbox, so use
+`ww sandbox fetch` for dependencies. When a run's receipt reports
+`network: N allowed · M denied hosts`, the refused hosts are listed on your console (at most 16, as "requested by the
+sandbox"; only the ones that are plain host names come with a ready `ww sandbox net allow <host>` command);
+run the command again afterwards. The doctor and the approval
+line say "Network: only approved hosts through the local proxy (N hosts approved)".
+
+`ww sandbox remove` reads that configuration, shows what will be removed and asks for
+confirmation. The workspace is user data and is kept by default: after the removal
+itself is confirmed, a separate question "Also delete the workspace ...? [y/N]"
+(default No) decides. `--remove-workspace` opts in without the question,
+`--keep-workspace` skips it, and `--yes` alone keeps the workspace. It uses one
+administrator prompt, shows the progress of the elevated step live (Ctrl-C only stops
+waiting; the step keeps running, check it with `ww sandbox status`), prints the removal
+report in plain words and deletes the configuration entry (the file when nothing else
+is in it). `--dry-run` shows the plan
+without elevating; the elevated tool offers a stricter check with
+`ww-windows-provision --deprovision ROOT --dry-run`.
+
+`ww sandbox fetch` loads a project's dependencies into the sandbox's private cargo cache
+(`{private temp}\cargo`), because builds in the sandbox run offline and the cache of your own
+`cargo fetch` is never read there ("load outside, build offline"). It needs no administrator
+rights. The project must be the sandbox workspace or a verified attached folder
+(`--workspace`, default the current folder). `Cargo.lock` is required (`--locked`; nothing is
+resolved) and every package must come from crates.io or be a path dependency; all git
+dependencies are refused for now (vendor them or use path dependencies), as are alternative
+registries, ssh, http and file sources, and any `git`, `registry` or `registry-index` key in
+the manifests; the manifests must agree with the lock. All of this is checked before cargo starts. Only `Cargo.lock`
+and the `Cargo.toml` files of workspace members and path dependencies (plus empty target
+stubs) are copied into a fresh `ww-fetch-<id>` folder below `%LOCALAPPDATA%\werkWorkeretch` (created
+host-only by `ww`, never TEMP; listed as `fetch-work`, leftovers older than 24 hours are removed
+automatically), which must have no `.cargo\config` or parent `Cargo.toml` in any ancestor; sources, `build.rs` and `.cargo` are never copied. The real toolchain
+`cargo fetch --locked` runs there as your user with a cleaned environment and a timeout,
+so no project code runs; it writes to a host-only staging folder, which is scanned (no
+links, no configuration) and then copied into the cache file by file. A cargo configuration, credentials file or link found in the
+cache (the sandbox could have written it) is refused; configuration files are removed after
+confirmation (`--yes` confirms). `--dry-run` checks everything and prints the plan. Afterwards the
+temporary folder is deleted, the downloaded counts and the cache size are shown, and a
+counts-only receipt `fetch-receipt.json` is stored in the runtime folder. The same lock as
+a sandbox run is held, so it refuses while a run is active. `ww data list` shows the cache
+as `sandbox-cargo-cache`; `ww data purge --kind sandbox-cargo-cache --all` empties it
+without deprovisioning (it also refuses while a run is active).
+
+`ww sandbox status` is read-only and needs no administrator rights: provisioned yes
+or no, account, runtime and workspace folders with sizes, the last change in the
+workspace, an unfinished-run receipt, every attached folder with its state, and an
+explanation with the next step when the sandbox belongs to another Windows sign-in
+session. `--json` prints the same facts.
+
+`ww sandbox attach <FOLDER>` uses an existing project folder instead of the fresh
+workspace; `ww sandbox detach <FOLDER>` undoes it. Both show a review, ask once (`--yes`
+skips the question; `--dry-run` only prints the plan), use a single administrator prompt
+and show live progress in the same wizard as setup and removal (`--plain` keeps the text
+flow). Attach checks the folder without administrator rights first (local NTFS drive, owned
+by you, not your profile folder, AppData, `.ssh`, `.aws`, `.gnupg`, a browser profile, a
+system folder or one of the sandbox's own folders), counts it, warns when the git working
+tree has uncommitted changes, and asks for explicit confirmation above 100,000 files and
+folders (above 1,000,000 it refuses). It only adds permissions; `--deny-file` extends the
+protected paths with `write <path>` and `secret <file name>` lines. `ww sandbox setup
+--existing-folder DIR` runs setup and then attach (two administrator prompts). `ww sandbox
+list` and `ww data list --kind attachments` show each attached folder as attached,
+partial, drift or journal pending; `ww data purge` never touches them. After every run the
+folder is checked again; repository or editor metadata the sandbox made (a gitfile, a bare
+repository, a link named `.git`) blocks further runs until you look at it: `ww sandbox review`
+lists it (so does metadata a launch could not protect, for example an object of another
+owner) and `ww sandbox review --accept <path>` retries the protection and clears one, or
+names what is still in the way and what to do. `ww sandbox remove`
+detaches every attached folder first and stops if one cannot be detached, unless
+`--keep-unrestorable-attachments` is given (the report then names it). See
+[Attaching an existing project folder](windows-process-tree-provisioning.md#attaching-an-existing-project-folder).
+
+The host configuration is used when `--native-sandbox-config` or `--process-limits`
+are not given and the current `--workspace` is the provisioned workspace; in any other
+workspace the default single-process profile stays active (doctor says so and how to use
+the tree profile). The flags still override it. It is trusted host input: the file and its
+folder must grant write access only to the current user, Administrators and SYSTEM, and
+a link in its place is rejected.
+
+### sandbox doctor
+
+`ww sandbox doctor` prints a short summary: active profile, what programs may
+write (workspace and private temp only), network, process limits in plain units,
+provisioning state (Windows process tree: provisioned yes/no, manifest path and
+whether an unfinished-run receipt `incomplete-run.json` blocks new runs) and, for
+each problem, a title with the next step. `--verbose` adds identifiers (accounts,
+containers, paths) and error details. `--json` prints the unchanged
+machine-readable report and always exits 0.
+The summary exits with status 3 when the process capability is unavailable, so
+scripts can test it.
+
+`ww sandbox doctor --audit [--json] [--out FILE]` (Windows process tree) measures the
+write surface: which host objects the sandbox payload could write with its real token.
+It is read-only, needs no administrator rights, and is bounded in time and in the
+number of objects. `--out` saves the JSON report to a new file and never overwrites one.
+See [Measured write surface](security.md#measured-write-surface).
+
+After each process tool result, `ww run` prints one stderr line such as
+`sandbox: process tree - 3.1 s - exit 0 - 7 processes - cleaned up` (or
+`... - stopped at process limit`). Approval prompts for process tools start with
+the effective boundary, for example `Runs as sandbox account - no network - max
+64 processes - 8 GiB - 10 min`.
 
 ## rpc
 
@@ -276,3 +439,227 @@ Options:
       --shared       Include shared package/GPU caches used by other projects (no model weights)
   -h, --help         Print help
 ```
+
+## data
+
+```text
+List and remove everything werkWorker stores: sessions, artifacts, settings, tools
+
+Usage: ww data <COMMAND>
+
+Commands:
+  list   Read-only inventory of everything werkWorker stores: location, size, count, age and state
+  purge  Remove one listed entry or a whole kind of stored data
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## data list
+
+```text
+Read-only inventory of everything werkWorker stores: location, size, count, age and state
+
+Usage: ww data list [OPTIONS]
+
+Options:
+      --json
+          Machine-readable output
+
+      --kind <KIND>
+          Show the individual entries (with their IDs) of this kind
+
+          Possible values:
+          - store:              Session database with its -wal/-shm files and owner lock
+          - artifacts:          Stored tool outputs beside the session store
+          - config:             The saved connection settings (config.json)
+          - connections:        Remembered connection per workspace
+          - access:             Saved workspace permissions
+          - stray:              Leftover *.tmp files of failed settings saves
+          - tools:              Per-user browser runtime and bubblewrap
+          - host-config:        Saved sandbox host configuration (native-sandbox.json)
+          - observe-key:        Metrics exporter key
+          - lpac-profiles:       Windows LPAC AppContainer profiles
+          - windows-tree:        Windows process-tree provisioning
+          - attachments:         Existing project folders attached to the Windows process-tree provisioning
+          - review-findings:     Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet (clear with `ww sandbox review`)
+          - sandbox-cargo-cache: The offline cargo cache of the Windows process-tree sandbox (filled by `ww sandbox fetch`)
+          - fetch-work:          Leftover work folders of `ww sandbox fetch` (`%LOCALAPPDATA%\werkWorker\fetch`)
+          - backups:             Saved program versions (`ww cache`)
+          - temp:                Temporary files (`ww tmp`)
+          - all:                 Every kind `ww data purge` can remove
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## data purge
+
+```text
+Remove one listed entry or a whole kind of stored data
+
+Usage: ww data purge [OPTIONS] --kind <KIND> [ID]
+
+Arguments:
+  [ID]
+          Exact ID printed by `ww data list --kind <kind>`; paths and wildcards are not accepted
+
+Options:
+      --kind <KIND>
+          Which data to remove (`all` covers every removable kind)
+
+          Possible values:
+          - store:              Session database with its -wal/-shm files and owner lock
+          - artifacts:          Stored tool outputs beside the session store
+          - config:             The saved connection settings (config.json)
+          - connections:        Remembered connection per workspace
+          - access:             Saved workspace permissions
+          - stray:              Leftover *.tmp files of failed settings saves
+          - tools:              Per-user browser runtime and bubblewrap
+          - host-config:        Saved sandbox host configuration (native-sandbox.json)
+          - observe-key:        Metrics exporter key
+          - lpac-profiles:       Windows LPAC AppContainer profiles
+          - windows-tree:        Windows process-tree provisioning
+          - attachments:         Existing project folders attached to the Windows process-tree provisioning
+          - review-findings:     Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet (clear with `ww sandbox review`)
+          - sandbox-cargo-cache: The offline cargo cache of the Windows process-tree sandbox (filled by `ww sandbox fetch`)
+          - fetch-work:          Leftover work folders of `ww sandbox fetch` (`%LOCALAPPDATA%\werkWorker\fetch`)
+          - backups:             Saved program versions (`ww cache`)
+          - temp:                Temporary files (`ww tmp`)
+          - all:                 Every kind `ww data purge` can remove
+
+      --all
+          Select every entry of the kind
+
+      --expired
+          Artifacts only: select just the expired ones
+
+      --orphaned
+          Connections and workspace access only: select just entries whose workspace is gone
+
+      --include-config
+          Required to remove the settings (`config`, `access`, `host-config`, `observe-key`)
+
+      --dry-run
+          Show what would be removed without deleting anything
+
+      --json
+
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## sessions prune
+
+```text
+Delete conversations (with subagents) idle for N days, and artifacts no remaining session references
+
+Usage: ww sessions prune [OPTIONS] --older-than-days <OLDER_THAN_DAYS>
+
+Options:
+      --older-than-days <OLDER_THAN_DAYS>
+      --dry-run                            Show what would be deleted without deleting anything
+  -h, --help                               Print help
+```
+
+## sandbox list
+
+```text
+List LPAC AppContainer profiles and the process-tree provisioning (read-only)
+
+Usage: ww sandbox list [OPTIONS]
+
+Options:
+      --json
+  -h, --help  Print help
+```
+
+## uninstall
+
+```text
+Remove stored data, the installed binaries and (Windows) the PATH entry the installer added
+
+Usage: ww uninstall [OPTIONS]
+
+Options:
+      --dry-run      Show everything that would be removed or scheduled; change nothing
+      --remove-path  Windows: also remove the install directory from the user PATH (the installer adds it only when asked to)
+      --keep-data    Keep sessions, settings and the other stored data (see `ww data list`)
+  -y, --yes          Do not ask for confirmation
+  -h, --help         Print help
+```
+
+## observe
+
+```text
+Opt-in metrics exporter (read-only, loopback, content-free) and its key
+
+Usage: ww observe <COMMAND>
+
+Commands:
+  serve  Serve Prometheus metrics and a JSON snapshot derived read-only from session stores
+  key    Manage the exporter API key
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## observe serve
+
+```text
+Serve Prometheus metrics and a JSON snapshot derived read-only from session stores
+
+Usage: ww observe serve [OPTIONS]
+
+Options:
+      --listen <LISTEN>  Loopback address to listen on [default: 127.0.0.1:9464]
+      --store <STORES>   Session store to read; repeatable. Defaults to the global --store or the user store
+  -h, --help             Print help
+```
+
+The exporter is off unless you start it. It is a long-running, read-only
+process: it opens each session store read-only without the owner lock, so it
+works next to a running TUI or `ww run`, and derives all numbers from the stored
+runs. A short `ww run` therefore appears afterwards, and restarts lose nothing.
+It never creates, migrates or writes a store. Counters are derived from stored
+sessions, so deleting sessions lowers them (Prometheus treats that as a reset).
+
+* `GET /metrics`: Prometheus text exposition 0.0.4 (`werkworker_*`).
+* `GET /werkworker/v1/observability`: JSON envelope with `schema_version: 1`,
+  totals, active and recent runs, and the werk1112 `request_id` of each run.
+
+Both require the key (`Authorization: Bearer <key>` or `X-API-Key: <key>`) and
+answer 401 otherwise. The listen address must be loopback; any other address is
+refused. Only counts and states are exported, never prompts, paths, arguments,
+output or URLs. Setup with Prometheus and Grafana is in
+`utils/observability/README.md`.
+
+## observe key
+
+```text
+Manage the exporter API key
+
+Usage: ww observe key <COMMAND>
+
+Commands:
+  generate   Create a random 256-bit key and print it once
+  show-path  Print where the key file lives
+  remove     Delete the key file (the exporter cannot start without a key afterwards)
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+`generate` accepts `--force` to replace an existing key and
+`--format hex|base64url`. The key file is `%APPDATA%\werkworker\observe-api-key`
+on Windows (`$XDG_CONFIG_HOME/werkworker/observe-api-key` elsewhere), readable
+only by SYSTEM, Administrators and you. `serve` also accepts the key from
+`WERKWORKER_OBSERVE_API_KEY`. The key is never logged.
+
+## Error messages
+
+Errors show a title, the cause and one next step, with the machine-readable code kept in brackets, for example `Error [sandbox_unavailable]: Sandbox not available`. Failed tool results in `ww run` and in the TUI use the same text, and process exit codes from the Windows sandbox (such as `0xC0000142`) are translated to plain language. Exit codes of `ww` are unchanged. `--json` output, RPC responses and stored sessions keep the raw codes, so scripts keep working. Unknown codes fall back to the original message.

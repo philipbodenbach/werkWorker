@@ -267,10 +267,9 @@ attempts. It supports native single-process tools, not ordinary multiprocess
 compilers/build systems. A larger requested process ceiling does not enable
 children; the effective cap of one is part of the approval descriptor.
 
-The dedicated-account Windows coding process-tree profile is implemented
-separately and disabled by default. See [provisioning and native acceptance](windows-process-tree-provisioning.md)
-for the current path, and the historical [candidate qualification](windows-process-tree-qualification.md)
-for the LPAC/PSEC rejection evidence and MXC tier-discovery limits.
+Multiprocess tools such as Cargo use the separate dedicated-account Windows
+process-tree profile. It requires explicit administrator provisioning and an
+explicit host selection; see [provisioning, boundary and removal](windows-process-tree-provisioning.md).
 
 The Job Object enforces job memory, job CPU and process-count limits;
 wall time and output are bounded by the host. Linux-specific per-file size and

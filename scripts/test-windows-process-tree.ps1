@@ -13,7 +13,8 @@ param(
     [Parameter(ParameterSetName = 'Prepared')]
     [Parameter(ParameterSetName = 'Qualification')][string]$RustProbe,
     [Parameter(Mandatory = $true, ParameterSetName = 'Preflight')][switch]$PreflightOnly,
-    [switch]$RequirePsec
+    [Parameter(ParameterSetName = 'Qualification')][ValidateRange(0,4)][int[]]$InstalledToolchainIndices = @(),
+    [switch]$RequireWindows11
 )
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -51,7 +52,7 @@ if ($Prepared -and $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::
 $Python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
 $PreflightDir = Join-Path $EvidenceRoot 'preflight'
 $PreflightArgs = @('preflight', '--evidence', $PreflightDir)
-if ($RequirePsec -or $Prepared) { $PreflightArgs += '--require-psec' }
+if ($RequireWindows11 -or $Prepared) { $PreflightArgs += '--require-windows11-x64' }
 & $Python $Acceptance @PreflightArgs
 $PreflightExit = $LASTEXITCODE
 $PreflightFile = Join-Path $PreflightDir 'preflight-result.json'
@@ -146,7 +147,7 @@ if (-not $Prepared -and -not $Principal.IsInRole([Security.Principal.WindowsBuil
     $PreparationStage = 'provisioning_request'
     $Runtime = Join-Path $EvidenceRoot 'runtime'
     $Request = Join-Path $EvidenceRoot 'setup-request.json'
-    Write-JsonFile $Request @{
+    $SetupRequest = @{
         provisioning_root = $Runtime
         workspace = (Join-Path $EvidenceRoot 'workspace')
         runner_source = (Join-Path $InstalledBin 'ww-windows-runner.exe')
@@ -159,6 +160,10 @@ if (-not $Prepared -and -not $Principal.IsInRole([Security.Principal.WindowsBuil
             LIB = '{toolchain2};{toolchain3};{toolchain4}'
         }
     }
+    if ($InstalledToolchainIndices.Count -gt 0) {
+        $SetupRequest.installed_toolchain_indices = $InstalledToolchainIndices
+    }
+    Write-JsonFile $Request $SetupRequest
     $PreparationStage = 'suite_provisioning'
     & (Join-Path $InstalledBin 'ww-windows-provision.exe') --request $Request
     $Result.suite_setup_exit = $LASTEXITCODE
@@ -184,13 +189,15 @@ if (-not $Prepared -and -not $Principal.IsInRole([Security.Principal.WindowsBuil
     $Result.installed_start_exit = $LASTEXITCODE
     $SuiteReceipt = Get-Content -LiteralPath (Join-Path $EvidenceRoot 'suite/mandatory-suite-result.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $InstalledReceipt = Get-Content -LiteralPath (Join-Path $EvidenceRoot 'installed-start/installed-start-result.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $Result.same_cargo = $SuiteReceipt.cargo_input.sha256 -cmatch '^[0-9a-f]{64}$' -and
+        $SuiteReceipt.cargo_input.sha256 -ceq $InstalledReceipt.cargo_input.sha256
     $Result.gates_passed = $Result.mandatory_suite_exit -eq 0 -and $Result.installed_start_exit -eq 0 -and
+        $Result.same_cargo -and
         $SuiteReceipt.passed -is [bool] -and $SuiteReceipt.passed -and
         $InstalledReceipt.passed -is [bool] -and $InstalledReceipt.passed
     if ($Result.gates_passed) {
-        if (-not $BuildPackage -or $RequirePsec) {
+        if (-not $BuildPackage) {
             # An external archive has no source-to-package attestation here.
-            # A PSEC host preflight also does not establish a PSEC executor.
             $Result.status = 'GATES_PASSED'
         } else {
             $Result.status = 'PASS'

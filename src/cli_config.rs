@@ -27,6 +27,93 @@ fn policy_path(workspace: &runtime::Workspace) -> Result<PathBuf> {
         .join(format!("v2-{}.json", fingerprint(&workspace.identity))))
 }
 
+/// Project markers that suggest multi-process toolchains.
+const HINT_MARKERS: [&str; 3] = ["Cargo.toml", "package.json", "pyproject.toml"];
+
+pub const SANDBOX_HINT: &str = "Multi-process tools like cargo need the process sandbox. Set it up with `ww sandbox setup` (one administrator prompt). Type /hint off to hide this.";
+
+/// Pure rule: show the hint on Windows, when no process-tree provisioning applies to this
+/// workspace, a project marker is present and the hint was not dismissed.
+pub fn sandbox_hint_applies(
+    windows: bool,
+    tree_applies: bool,
+    marker: bool,
+    dismissed: bool,
+) -> bool {
+    windows && !tree_applies && marker && !dismissed
+}
+
+fn hint_file(config_dir: &std::path::Path, identity: &str) -> PathBuf {
+    // Lives next to the per-workspace access files, so `ww data list/purge` covers it
+    // (it carries `workspace_identity` like they do). Policy loading never reads it.
+    config_dir
+        .join("workspace-access")
+        .join(format!("hint-v2-{}.json", fingerprint(&identity)))
+}
+
+async fn hint_dismissed(config_dir: &std::path::Path, identity: &str) -> bool {
+    let Ok(bytes) = crate::cli_setup::read_settings(&hint_file(config_dir, identity)).await else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .is_ok_and(|v| v["workspace_identity"] == identity && v["sandbox_hint_dismissed"] == true)
+}
+
+/// Text of the startup hint when it applies to this workspace, else `None`.
+pub async fn sandbox_hint(
+    workspace: &std::path::Path,
+    identity: &str,
+    tree_applies: bool,
+) -> Option<&'static str> {
+    let config_dir = crate::cli_setup::settings_path()
+        .ok()?
+        .parent()?
+        .to_path_buf();
+    sandbox_hint_in(
+        &config_dir,
+        workspace,
+        identity,
+        tree_applies,
+        cfg!(windows),
+    )
+    .await
+}
+
+async fn sandbox_hint_in(
+    config_dir: &std::path::Path,
+    workspace: &std::path::Path,
+    identity: &str,
+    tree_applies: bool,
+    windows: bool,
+) -> Option<&'static str> {
+    let marker = HINT_MARKERS
+        .iter()
+        .any(|name| workspace.join(name).is_file());
+    // Cheap checks first; the file is read only when the hint could apply.
+    if !sandbox_hint_applies(windows, tree_applies, marker, false) {
+        return None;
+    }
+    let dismissed = hint_dismissed(config_dir, identity).await;
+    sandbox_hint_applies(windows, tree_applies, marker, dismissed).then_some(SANDBOX_HINT)
+}
+
+/// Remember that the user does not want the hint for this workspace.
+pub async fn dismiss_sandbox_hint(identity: &str) -> Result<()> {
+    let config_dir = crate::cli_setup::settings_path()?
+        .parent()
+        .expect("config parent")
+        .to_path_buf();
+    dismiss_sandbox_hint_in(&config_dir, identity).await
+}
+
+async fn dismiss_sandbox_hint_in(config_dir: &std::path::Path, identity: &str) -> Result<()> {
+    crate::cli_setup::save(
+        &hint_file(config_dir, identity),
+        &serde_json::json!({"workspace_identity": identity, "sandbox_hint_dismissed": true}),
+    )
+    .await
+}
+
 async fn load_saved(workspace: &runtime::Workspace) -> Result<Option<SavedPolicy>> {
     workspace.revalidate().await?;
     if !workspace.supports_persistent_identity() {
@@ -263,7 +350,14 @@ pub fn policy_label(policy: &HostPolicy) -> String {
     }
 }
 
-pub const TABS: [&str; 5] = ["Profiles", "Permissions", "Tools", "Skills", "Agents"];
+pub const TABS: [&str; 6] = [
+    "Profiles",
+    "Permissions",
+    "Tools",
+    "Skills",
+    "Agents",
+    "Sandbox",
+];
 
 pub struct Editor {
     pub profile: AgentProfile,
@@ -281,6 +375,7 @@ pub struct Editor {
     workspace: runtime::Workspace,
     saved_draft: String,
     saved_access: String,
+    sandbox: crate::cli_sandbox::SandboxPanel,
 }
 
 impl Editor {
@@ -343,6 +438,7 @@ impl Editor {
                     .iter()
                     .position(|l| *l == delegation_level)
                     .unwrap(),
+                0,
             ],
             save_project: true,
             status: String::new(),
@@ -353,6 +449,7 @@ impl Editor {
             workspace,
             saved_draft,
             saved_access,
+            sandbox: Default::default(),
         })
     }
 
@@ -422,6 +519,7 @@ impl Editor {
                     )
                 })
                 .collect(),
+            5 => vec!["Sandbox summary (Enter checks again)".into()],
             _ => DelegationLevel::ALL
                 .iter()
                 .map(|level| {
@@ -453,6 +551,11 @@ impl Editor {
 
     pub fn activate(&mut self) {
         let selected = self.selected[self.tab];
+        if self.tab == 5 {
+            self.sandbox.refresh();
+            self.status = "Checking the sandbox again.".into();
+            return;
+        }
         match self.tab {
             0 => {
                 if let Some(profile) = self.profiles.get(selected) {
@@ -521,6 +624,11 @@ impl Editor {
         }
         self.status =
             "Draft changed. Ctrl-S applies settings; Esc discards unsaved changes.".into();
+    }
+
+    /// Read-only Sandbox tab content; `None` on every other tab.
+    pub fn sandbox_view(&self) -> Option<crate::cli_sandbox::PanelView> {
+        (self.tab == 5).then(|| self.sandbox.view())
     }
 
     pub fn details(&self) -> String {
@@ -869,5 +977,66 @@ mod tests {
             assert!(!content.contains("Changed external requirement"));
             engine.close().await.unwrap();
         }
+    }
+    #[test]
+    fn sandbox_hint_rule() {
+        assert!(sandbox_hint_applies(true, false, true, false));
+        assert!(
+            !sandbox_hint_applies(false, false, true, false),
+            "not Windows"
+        );
+        assert!(
+            !sandbox_hint_applies(true, true, true, false),
+            "tree applies"
+        );
+        assert!(
+            !sandbox_hint_applies(true, false, false, false),
+            "no project marker"
+        );
+        assert!(!sandbox_hint_applies(true, false, true, true), "dismissed");
+    }
+
+    #[tokio::test]
+    async fn sandbox_hint_is_dismissed_once_per_workspace() {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("Cargo.toml"), "").unwrap();
+        std::fs::write(other.path().join("package.json"), "").unwrap();
+        assert_eq!(
+            sandbox_hint_in(config.path(), workspace.path(), "a", false, true).await,
+            Some(SANDBOX_HINT)
+        );
+        assert_eq!(
+            sandbox_hint_in(config.path(), workspace.path(), "a", true, true).await,
+            None
+        );
+        assert_eq!(
+            sandbox_hint_in(config.path(), plain.path(), "p", false, true).await,
+            None
+        );
+        assert_eq!(
+            sandbox_hint_in(config.path(), workspace.path(), "a", false, false).await,
+            None
+        );
+        dismiss_sandbox_hint_in(config.path(), "a").await.unwrap();
+        assert_eq!(
+            sandbox_hint_in(config.path(), workspace.path(), "a", false, true).await,
+            None
+        );
+        assert_eq!(
+            sandbox_hint_in(config.path(), other.path(), "b", false, true).await,
+            Some(SANDBOX_HINT)
+        );
+        // The file sits in the access folder and names its workspace for `ww data`.
+        let files: Vec<_> = std::fs::read_dir(config.path().join("workspace-access"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(files.len(), 1);
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
+        assert_eq!(value["workspace_identity"], "a");
     }
 }

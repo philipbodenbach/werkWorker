@@ -41,21 +41,37 @@ fn tool_result_label(result: &ToolResult) -> String {
     } else {
         format!("{:?}", result.status)
     };
+    let label = match error_guide::process_exit_note(result) {
+        Some(note) => format!("{label} ({note})"),
+        None => label,
+    };
+    let label = match error_guide::process_hint_note(result) {
+        Some(note) => format!("{label} ({note})"),
+        None => label,
+    };
     match result.error_code.as_deref() {
-        Some(code) => format!("{label} {code}"),
+        Some(code) => {
+            let guide = error_guide::guide(code);
+            if guide.known {
+                format!("{label}: {} - {} [{code}]", guide.title, guide.next_step)
+            } else {
+                format!("{label} [{code}]")
+            }
+        }
         None => label,
     }
 }
 
 // Exact werk1112 top/terminal palette; attribution in NOTICE.
 pub(crate) const BG: Color = Color::Rgb(9, 13, 23);
-const PANEL: Color = Color::Rgb(15, 21, 35);
+pub(crate) const PANEL: Color = Color::Rgb(15, 21, 35);
 pub(crate) const TEXT: Color = Color::Rgb(224, 230, 248);
 pub(crate) const MUTED: Color = Color::Rgb(129, 143, 174);
-const ACTION_BG: Color = Color::Rgb(25, 39, 62);
-const HEADING: Color = Color::Rgb(192, 168, 255);
-const ENABLED: Color = Color::Rgb(120, 225, 170);
-const RESTRICTED: Color = Color::Rgb(255, 205, 115);
+pub(crate) const ACTION_BG: Color = Color::Rgb(25, 39, 62);
+pub(crate) const HEADING: Color = Color::Rgb(192, 168, 255);
+pub(crate) const ENABLED: Color = Color::Rgb(120, 225, 170);
+pub(crate) const RESTRICTED: Color = Color::Rgb(255, 205, 115);
+pub(crate) const ERROR: Color = Color::Rgb(255, 120, 130);
 pub(crate) const BRAND: [Color; 5] = [
     Color::Rgb(0, 220, 255),
     Color::Rgb(59, 130, 246),
@@ -433,6 +449,8 @@ enum QuestionAction {
 
 #[derive(Default)]
 struct View {
+    /// Workspace whose startup sandbox hint is showing; `/hint off` dismisses it.
+    sandbox_hint_identity: Option<String>,
     effort: crate::cli_effort::Picker,
     transcript: String,
     transcript_base: usize,
@@ -1141,6 +1159,9 @@ impl View {
             }
             EventKind::ToolCompleted { result, .. } => {
                 self.append(&format!("  result · {}\n", tool_result_label(&result)));
+                if let Some(line) = crate::cli_sandbox::receipt_line(&result.data) {
+                    self.append(&format!("  {line}\n"));
+                }
                 if let Some(url) = result.data["viewer_url"].as_str()
                     && self.browser_preview.as_deref() != Some(url)
                 {
@@ -1384,9 +1405,12 @@ fn draw_request(frame: &mut Frame, view: &mut View, area: Rect) {
         (
             " Approval ",
             format!(
-                "Agent: {}\nTool: {}\n{}\n\nAllow once approves this action. Session/project choices remember the displayed scope. Sandbox and hard denies still apply.",
+                "Agent: {}\nTool: {}\n{}{}\n\nAllow once approves this action. Session/project choices remember the displayed scope. Sandbox and hard denies still apply.",
                 view.request_owner,
                 request.description["tool"].as_str().unwrap_or("unknown"),
+                crate::cli_sandbox::boundary_line(&request.description["arguments"]["sandbox"])
+                    .map(|line| format!("{line}\n"))
+                    .unwrap_or_default(),
                 serde_json::to_string_pretty(&request.description).unwrap_or_default()
             ),
         )
@@ -1619,20 +1643,96 @@ fn draw_agents(frame: &mut Frame, view: &mut View, area: Rect) {
     );
 }
 
+/// Everything `draw_settings_page` needs, so read-only tabs can differ from editable ones.
+struct SettingsPage {
+    tab: usize,
+    selected: usize,
+    status: String,
+    status_color: Color,
+    details: String,
+    details_title: &'static str,
+    items: Vec<String>,
+    controls: Vec<String>,
+    footer: &'static str,
+    /// Editable tabs show apply / scope buttons; read-only tabs only a close button.
+    editable: bool,
+}
+
+fn sandbox_page(tab: usize, pv: &crate::cli_sandbox::PanelView) -> SettingsPage {
+    SettingsPage {
+        tab,
+        selected: 0,
+        status: pv.header(),
+        status_color: if pv.attention {
+            RESTRICTED
+        } else if pv.age.is_some() {
+            ENABLED
+        } else {
+            BRAND[0]
+        },
+        details: pv.body.clone(),
+        details_title: " Sandbox · read-only ",
+        items: vec!["Sandbox summary".into()],
+        controls: vec![
+            " Set up… [S] ".into(),
+            " Remove… [R] ".into(),
+            " Close [Esc] ".into(),
+        ],
+        footer: "Enter check again · S set up the process sandbox · R remove it · Tab sections · Esc close",
+        editable: false,
+    }
+}
+
 fn draw_settings(frame: &mut Frame, view: &mut View, area: Rect) {
     let Some(editor) = &view.settings else {
         return;
     };
     let tab = editor.tab;
-    let selected = editor.selected[tab];
-    let details = editor.details();
-    let status = clean(&format!(
-        "{}{}",
-        if editor.is_dirty() { "UNSAVED · " } else { "" },
-        editor.status
-    ));
-    let save_project = editor.save_project;
-    let items = editor.items();
+    let page = if let Some(pv) = editor.sandbox_view() {
+        sandbox_page(tab, &pv)
+    } else {
+        SettingsPage {
+            tab,
+            selected: editor.selected[tab],
+            status: clean(&format!(
+                "{}{}",
+                if editor.is_dirty() { "UNSAVED · " } else { "" },
+                editor.status
+            )),
+            status_color: BRAND[0],
+            details: editor.details(),
+            details_title: " Settings · details ",
+            items: editor.items(),
+            controls: vec![
+                " Apply & close [F10] ".to_string(),
+                if editor.save_project {
+                    " Session + project [P] "
+                } else {
+                    " Session only [P] "
+                }
+                .to_string(),
+                " Discard / close [Esc] ".to_string(),
+            ],
+            footer: "Click tabs/options to change · Tab sections · ↑/↓ select · Enter change\nCtrl-S save · F10 apply & close",
+            editable: true,
+        }
+    };
+    draw_settings_page(frame, view, area, page);
+}
+
+fn draw_settings_page(frame: &mut Frame, view: &mut View, area: Rect, page: SettingsPage) {
+    let SettingsPage {
+        tab,
+        selected,
+        status,
+        status_color,
+        details,
+        details_title,
+        items,
+        controls,
+        footer,
+        editable,
+    } = page;
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(2),
@@ -1659,7 +1759,7 @@ fn draw_settings(frame: &mut Frame, view: &mut View, area: Rect) {
     frame.render_widget(
         Paragraph::new(status)
             .wrap(Wrap { trim: false })
-            .style(Style::default().fg(BRAND[0])),
+            .style(Style::default().fg(status_color)),
         rows[1],
     );
     let split = if area.width >= 80 {
@@ -1692,22 +1792,15 @@ fn draw_settings(frame: &mut Frame, view: &mut View, area: Rect) {
         view,
         Pane::SettingsDetails,
         clean(&details),
-        " Settings · details ",
+        details_title,
         BRAND[3],
         split[1],
     );
-    let controls = [
-        " Apply & close [F10] ".to_string(),
-        if save_project {
-            " Session + project [P] "
-        } else {
-            " Session only [P] "
-        }
-        .to_string(),
-        " Discard / close [Esc] ".to_string(),
-    ];
+    view.settings_apply = Rect::default();
+    view.settings_scope = Rect::default();
     let mut x = rows[3].x;
     for (index, label) in controls.iter().enumerate() {
+        let index = if editable { index } else { 2 };
         let width = (label.len() as u16).min(rows[3].right().saturating_sub(x));
         let area = Rect::new(x, rows[3].y, width, 1);
         match index {
@@ -1716,12 +1809,23 @@ fn draw_settings(frame: &mut Frame, view: &mut View, area: Rect) {
             _ => view.settings_discard = area,
         }
         frame.render_widget(
-            Paragraph::new(Line::styled(label.clone(), choice_style(index == 0))),
+            Paragraph::new(Line::styled(
+                label.clone(),
+                choice_style(editable && index == 0),
+            )),
             area,
         );
         x += width;
     }
-    frame.render_widget(Paragraph::new(shortcut_text("Click tabs/options to change · Tab sections · ↑/↓ select · Enter change\nCtrl-S save · F10 apply & close")), Rect::new(rows[3].x, rows[3].y + 1, rows[3].width, rows[3].height.saturating_sub(1)));
+    frame.render_widget(
+        Paragraph::new(shortcut_text(footer)),
+        Rect::new(
+            rows[3].x,
+            rows[3].y + 1,
+            rows[3].width,
+            rows[3].height.saturating_sub(1),
+        ),
+    );
 }
 
 fn draw(frame: &mut Frame, view: &mut View) {
@@ -2008,7 +2112,7 @@ fn draw(frame: &mut Frame, view: &mut View) {
         } else {
             Text::styled(
                 format!("{}\n{}", clean(footer), view.access_hint),
-                Style::default().fg(Color::Rgb(255, 120, 130)).bold(),
+                Style::default().fg(ERROR).bold(),
             )
         }),
         rows[3],
@@ -2339,6 +2443,9 @@ fn restore_history(view: &mut View, data: &SessionData) {
                     }
                 } else if let Some(result) = invocation.and_then(|i| i.result.as_ref()) {
                     view.append(&format!("  result · {}\n", tool_result_label(result)));
+                    if let Some(line) = crate::cli_sandbox::receipt_line(&result.data) {
+                        view.append(&format!("  {line}\n"));
+                    }
                 }
             }
             _ => {}
@@ -2416,6 +2523,18 @@ pub async fn show(
         cursor = data.events.last().map_or(0, |e| e.cursor);
         restore_history(&mut view, &data);
         view.refresh_permissions(&data);
+        let tree_applies = crate::cli_sandbox::tree_profile_active();
+        if initial.is_none()
+            && let Some(hint) = crate::cli_config::sandbox_hint(
+                &data.workspace,
+                &data.workspace_identity,
+                tree_applies,
+            )
+            .await
+        {
+            view.append(&format!("{hint}\n"));
+            view.sandbox_hint_identity = Some(data.workspace_identity.clone());
+        }
         view.session_id = data.id;
         // refresh_agents exposes saved requests only once recovery has returned
         // the owning run to WaitingApproval/WaitingInput, not while still queued.
@@ -2657,6 +2776,32 @@ pub async fn show(
                     view.open_settings(session.as_ref()).await;
                     continue;
                 }
+                // Sandbox tab (F5): suspend this screen cleanly and run the setup / remove wizard.
+                if cfg!(windows)
+                    && matches!(view.screen, Screen::Settings)
+                    && !ctrl
+                    && matches!(key.code, KeyCode::Char('s' | 'S' | 'r' | 'R'))
+                    && view.settings.as_ref().is_some_and(|e| e.tab == 5)
+                {
+                    drop(keys);
+                    let _ = crossterm::execute!(
+                        std::io::stdout(),
+                        DisableMouseCapture,
+                        DisableBracketedPaste
+                    );
+                    ratatui::restore();
+                    let setup = matches!(key.code, KeyCode::Char('s' | 'S'));
+                    let message = crate::cli_sandbox_tui::run_from_tui(setup).await;
+                    terminal = ratatui::try_init()?;
+                    crossterm::execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+                    keys = input().await;
+                    if let Some(editor) = &mut view.settings {
+                        editor.activate(); // checks the sandbox again
+                        editor.status = message;
+                    }
+                    dirty = true;
+                    continue;
+                }
                 if matches!(view.screen, Screen::Settings) && !(ctrl && key.code == KeyCode::Char('c')) {
                     if (ctrl && matches!(key.code, KeyCode::Char('s' | 'S'))) || key.code == KeyCode::F(10) {
                         view.save_settings(session.as_ref(), key.code == KeyCode::F(10)).await;
@@ -2860,6 +3005,14 @@ pub async fn show(
                                 let message=crate::cli_config::browser_command(session,&input).await?;
                                 view.append(&format!("\n\n{message}\n"));view.refresh_permissions(&session.snapshot().await?);
                                 view.input.clear();view.edited_input();return Ok(());
+                            }
+                            if input == "/hint off" {
+                                if let Some(identity) = view.sandbox_hint_identity.take() {
+                                    crate::cli_config::dismiss_sandbox_hint(&identity).await?;
+                                    view.append("\nThe sandbox setup hint is hidden for this workspace.\n");
+                                }
+                                view.input.clear(); view.edited_input();
+                                return Ok(());
                             }
                             if input.starts_with("/permissions ") {
                                 let session = session.as_ref().ok_or_else(|| WorkerError::new("session_required", "Connect a session first"))?;
@@ -3105,7 +3258,17 @@ mod tests {
         let mut failed = ToolResult::ok(serde_json::json!({"passed":true}));
         failed.status = Outcome::Failed;
         failed.error_code = Some("browser_failed".into());
-        assert_eq!(tool_result_label(&failed), "Failed browser_failed");
+        assert_eq!(
+            tool_result_label(&failed),
+            "Failed: Browser action failed - Take a fresh snapshot of the page and try a different action or element. [browser_failed]"
+        );
+        failed.error_code = Some(String::from("not_a_known_code"));
+        assert_eq!(tool_result_label(&failed), "Failed [not_a_known_code]");
+        failed.error_code = Some("path_denied".into());
+        assert!(
+            tool_result_label(&failed)
+                .starts_with("Failed: Path not allowed - Use a path inside the workspace")
+        );
     }
 
     fn test_image() -> attachments::ImageAttachment {
@@ -3725,5 +3888,45 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn sandbox_tab_has_own_header_and_no_draft_hints() {
+        let render = |pv: &crate::cli_sandbox::PanelView| {
+            let mut view = View::default();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    draw_settings_page(f, &mut view, area, sandbox_page(5, pv));
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let ready = crate::cli_sandbox::PanelView {
+            word: "ready",
+            attention: false,
+            age: Some("12 s".into()),
+            body: "Sandbox: ready".into(),
+        };
+        let text = render(&ready);
+        assert!(text.contains("Sandbox · ready · checked 12 s ago"));
+        assert!(text.contains("Enter check again"));
+        assert!(text.contains("Close [Esc]"));
+        for hidden in ["Draft profile", "UNSAVED", "Apply & close", "Ctrl-S"] {
+            assert!(!text.contains(hidden), "{hidden}");
+        }
+        let bad = crate::cli_sandbox::PanelView {
+            word: "needs attention",
+            attention: true,
+            ..ready
+        };
+        assert!(render(&bad).contains("Sandbox · needs attention · checked 12 s ago"));
     }
 }

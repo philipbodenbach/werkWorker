@@ -125,6 +125,7 @@ async fn nested_children_keep_the_configured_model() {
     let provider = WerkProvider::connect(config(&server.origin), None)
         .await
         .unwrap();
+    let root = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(Arc::new(provider))
         .execution(ExecutionConfig {
             max_depth: 2,
@@ -133,7 +134,6 @@ async fn nested_children_keep_the_configured_model() {
         .build()
         .await
         .unwrap();
-    let root = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             profile(),
@@ -206,11 +206,11 @@ async fn automatic_review_uses_subagent_model_with_existing_limits_and_permissio
     let provider = WerkProvider::connect(config(&server.origin), None)
         .await
         .unwrap();
+    let root = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(Arc::new(provider))
         .build()
         .await
         .unwrap();
-    let root = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             AgentProfile {
@@ -458,11 +458,11 @@ async fn unavailable_model_is_reported_without_falling_back() {
     let provider = WerkProvider::connect(config(&server.origin), None)
         .await
         .unwrap();
+    let root = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(Arc::new(provider))
         .build()
         .await
         .unwrap();
-    let root = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             profile(),
@@ -503,6 +503,7 @@ async fn explicit_subagent_model_keeps_the_shared_tree_budget() {
     let provider = WerkProvider::connect(config(&server.origin), None)
         .await
         .unwrap();
+    let root = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(Arc::new(provider))
         .execution(ExecutionConfig {
             max_model_requests: 1,
@@ -511,7 +512,6 @@ async fn explicit_subagent_model_keeps_the_shared_tree_budget() {
         .build()
         .await
         .unwrap();
-    let root = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             profile(),
@@ -635,6 +635,7 @@ async fn separate_models_share_host_capacity_and_each_model_keeps_its_own_limit(
             model: "main",
             stats: stats.clone(),
         });
+        let root = tempfile::tempdir().unwrap();
         let engine = WorkerEngine::builder(provider)
             .execution(ExecutionConfig {
                 max_model_requests: host_limit,
@@ -643,7 +644,6 @@ async fn separate_models_share_host_capacity_and_each_model_keeps_its_own_limit(
             .build()
             .await
             .unwrap();
-        let root = tempfile::tempdir().unwrap();
         let session = engine
             .create_session(
                 profile(),

@@ -568,15 +568,32 @@ impl Tool for Builtin {
                 ctx.jobs.verify_cleanup()?;
                 ctx.sandbox.verify_execution_description(&ctx.workspace,ctx.writable,&args["sandbox"]).await?;
                 let argv:Vec<String>=serde_json::from_value(args["argv"].clone())?;let cwd=args["cwd"].as_str().unwrap_or(".");
-                if self.name=="process.start"{json!({"job_id":ctx.jobs.start_managed(&ctx.run_id,ProcessJob { sandbox:ctx.sandbox.clone(),workspace:ctx.workspace.clone(),writable:ctx.writable,argv,cwd:cwd.into(),lease:ctx.workspace_lease.clone() }).await?})}
+                if self.name=="process.start"{json!({"job_id":ctx.jobs.start_managed(&ctx.run_id,ProcessJob { sandbox:ctx.sandbox.clone(),workspace:ctx.workspace.clone(),writable:ctx.writable,argv,cwd:cwd.into(),lease:ctx.workspace_lease.clone(),backend:args["sandbox"]["backend"].as_str().map(str::to_owned) }).await?})}
                 else{
                     let before = crate::completion::verification_files(&args, &ctx.workspace).await?;
+                    let started = std::time::Instant::now();
                     let output = ctx.sandbox.run_managed(&ctx.workspace,ctx.writable,&argv,cwd,ctx.cancel.clone(),args["stdin"].as_str(),ctx.workspace_lease.clone()).await.inspect_err(|error| ctx.jobs.record_cleanup_failure(error))?;
                     let mut result = serde_json::to_value(&output)?;
+                    // Content-free receipt: backend facts only, never paths, argv or output.
+                    result["sandbox_receipt"] = crate::observability::receipt_for_output(args["sandbox"]["backend"].as_str().unwrap_or("unknown"), started.elapsed().as_millis() as u64, &output);
+                    // Host names the proxy refused come from the sandboxed process: untrusted text that
+                    // never enters the result a model sees or a stored session. Only an opaque note id
+                    // does; the local console looks the hosts up. The reason an approved network was not
+                    // offered is host-written text and may be shown.
+                    if let Some(id) = crate::runtime::attach_notes::stash(&output.attachment_notes) { result["attach_note"] = json!(id); }
+                    if let Some(net) = &output.network {
+                        if let Some(id) = crate::runtime::network_notes::stash(&net.denied_hosts) { result["net_note"] = json!(id); }
+                        if let Some(reason) = &net.unavailable { result["net_unavailable"] = json!(reason); }
+                    }
                     // A completed zero exit confirms execution. Cancellation can precede payload admission.
                     if output.exit_code == Some(0) && !output.timed_out && !output.cancelled {
                         result["executed"] = json!(true);
                     } else {
+                        if crate::error_guide::dependencies_missing_offline(&output.stderr) {
+                            result["hint"] = json!(crate::error_guide::HINT_DEPENDENCIES_MISSING_OFFLINE);
+                        } else if args["sandbox"]["workspace_attached"].as_bool() == Some(true) && crate::error_guide::existing_folder_kept(&output.stderr) {
+                            result["hint"] = json!(crate::error_guide::HINT_EXISTING_FOLDER_KEPT);
+                        }
                         result["failure_excerpt"] = json!(crate::completion::diagnostic_excerpt(
                             if output.stderr.is_empty() { &output.stdout } else { &output.stderr }, 1000));
                     }

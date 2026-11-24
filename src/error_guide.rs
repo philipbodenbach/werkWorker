@@ -1,0 +1,893 @@
+//! Central catalog that turns machine-readable error codes into plain text.
+//!
+//! Codes themselves never change (scripts and `--json` depend on them). This module only adds
+//! a title, a one-sentence cause, one actionable next step and a metrics category for display.
+use crate::WorkerError;
+use std::borrow::Cow;
+
+/// Bounded category used for metrics and grouping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorCategory {
+    SandboxDeniedWrite,
+    SandboxDeniedNetwork,
+    LimitProcess,
+    LimitMemory,
+    LimitTime,
+    LimitOutput,
+    SetupRequired,
+    CleanupRequired,
+    Approval,
+    Provider,
+    InvalidInput,
+    Workspace,
+    Internal,
+}
+impl ErrorCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SandboxDeniedWrite => "sandbox_denied_write",
+            Self::SandboxDeniedNetwork => "sandbox_denied_network",
+            Self::LimitProcess => "limit_process",
+            Self::LimitMemory => "limit_memory",
+            Self::LimitTime => "limit_time",
+            Self::LimitOutput => "limit_output",
+            Self::SetupRequired => "setup_required",
+            Self::CleanupRequired => "cleanup_required",
+            Self::Approval => "approval",
+            Self::Provider => "provider",
+            Self::InvalidInput => "invalid_input",
+            Self::Workspace => "workspace",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+/// Plain-text explanation of one error code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorGuide {
+    pub code: String,
+    pub title: Cow<'static, str>,
+    pub cause: Cow<'static, str>,
+    pub next_step: Cow<'static, str>,
+    pub doc: Option<&'static str>,
+    pub category: ErrorCategory,
+    /// False when the code has no catalog entry and the generic fallback is used.
+    pub known: bool,
+}
+
+use ErrorCategory as C;
+const WIN_DOC: &str = "docs/windows-process-tree-provisioning.md";
+const SEC: &str = "docs/security.md";
+const CLEAN: &str = "docs/cleanup.md";
+const BROWSER: &str = "docs/browser-agent-review.md";
+const PROVIDER: &str = "docs/provider-routing.md";
+const SUB: &str = "docs/subagents.md";
+const RECOVERY: &str = "docs/recovery.md";
+const PROJECT: &str = "docs/project-configuration.md";
+const SETUP: &str = "docs/setup.md";
+
+struct Group {
+    codes: &'static [&'static str],
+    category: ErrorCategory,
+    title: &'static str,
+    cause: &'static str,
+    next_step: &'static str,
+    doc: &'static str,
+}
+macro_rules! g {
+    ($codes:expr, $cat:expr, $title:expr, $cause:expr, $next:expr) => {
+        g!($codes, $cat, $title, $cause, $next, "")
+    };
+    ($codes:expr, $cat:expr, $title:expr, $cause:expr, $next:expr, $doc:expr) => {
+        Group {
+            codes: &$codes,
+            category: $cat,
+            title: $title,
+            cause: $cause,
+            next_step: $next,
+            doc: $doc,
+        }
+    };
+}
+
+#[rustfmt::skip]
+static CATALOG: &[Group] = &[
+    // Sandbox and setup
+    g!(["sandbox_unavailable"], C::SetupRequired, "Sandbox not available",
+        "The process sandbox required by this profile is not set up or failed its probe on this machine.",
+        "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Windows `ww sandbox setup` sets up the process sandbox; or choose a profile that does not need process tools.", WIN_DOC),
+    g!(["audit_unsupported"], C::SetupRequired, "Sandbox audit not available here",
+        "The write-surface audit measures the Windows process-tree sandbox, so it needs Windows and a set-up process sandbox.",
+        "Run it on the Windows computer where `ww sandbox setup` was done, or use `ww sandbox doctor` here.", SEC),
+    g!(["audit_logon_failed"], C::SetupRequired, "Audit could not log on the sandbox account",
+        "The audit builds the sandbox token the same way a launch does, but Windows refused to log the sandbox account on (the account may be disabled, locked or changed).",
+        "Run `ww sandbox doctor`; if it reports the sandbox as broken, `ww sandbox remove` and `ww sandbox setup` again.", SEC),
+    g!(["audit_failed"], C::Internal, "Audit stopped",
+        "Windows refused one of the read-only steps the audit needs, so no result was produced.",
+        "Retry in a normal (not elevated) terminal; the message names the step. Nothing was changed on this computer.", SEC),
+    g!(["audit_out_exists"], C::InvalidInput, "Audit report file already exists",
+        "The audit never overwrites a file, so it did not write the report to the path you gave.",
+        "Choose a path that does not exist yet, or delete the old report first.", SEC),
+    g!(["sandbox_toolchain_missing"], C::SetupRequired, "Build tools not found for the sandbox",
+        "The Rust toolchain, the Visual Studio C++ tools or the Windows SDK needed to set up the process sandbox were not found.",
+        "Install what the message names, then run `ww sandbox setup` again.", WIN_DOC),
+    g!(["sandbox_setup_unsupported"], C::SetupRequired, "Guided sandbox setup not available here",
+        "The guided process sandbox setup currently exists only for Windows.",
+        "Use the sandbox mode that fits this system; see `ww sandbox doctor`.", WIN_DOC),
+    g!(["sandbox_already_provisioned"], C::SetupRequired, "Sandbox already set up",
+        "A process sandbox is already recorded for this user.",
+        "Check it with `ww sandbox status`; to start over run `ww sandbox remove` first.", WIN_DOC),
+    g!(["sandbox_setup_cancelled"], C::SetupRequired, "Setup cancelled",
+        "The administrator prompt was declined, so nothing was changed.",
+        "Run `ww sandbox setup` again and approve the prompt when you are ready.", WIN_DOC),
+    g!(["sandbox_wait_interrupted"], C::SetupRequired, "Stopped waiting for the administrator step",
+        "You stopped waiting; the administrator step itself was not stopped and may still be running.",
+        "Wait a minute, then check the result with `ww sandbox status`.", WIN_DOC),
+    g!(["sandbox_setup_failed"], C::SetupRequired, "Sandbox setup failed",
+        "The administrator step stopped before the sandbox was complete.",
+        "Read the message above, fix the cause and run `ww sandbox setup` again; leftovers are listed with the command to remove them.", WIN_DOC),
+    // Network proxy (allowlist)
+    g!(["proxy_host_denied"], C::SandboxDeniedNetwork, "Host not allowed",
+        "The network proxy only connects to hosts you approved for this run (exact host and port), and it checks the TLS server name against the requested host.",
+        "Approve the host and retry; the run receipt lists the denied hosts.", SEC),
+    g!(["proxy_private_address"], C::SandboxDeniedNetwork, "Host resolves to a private address",
+        "The host name resolved to an address that is not public (private, loopback, link-local or reserved), which the proxy never connects to.",
+        "Use a host that resolves to public addresses only.", SEC),
+    g!(["proxy_auth_failed"], C::SandboxDeniedNetwork, "Proxy credentials missing or wrong",
+        "The request did not carry the per-run proxy token, so the proxy refused it.",
+        "Use the proxy settings that werkWorker provides for this run; do not reuse them from another run.", SEC),
+    g!(["proxy_limit"], C::SandboxDeniedNetwork, "Proxy limit reached",
+        "The run reached the proxy limit for open connections or total transferred bytes.",
+        "Retry after running connections finish, or start a new run.", SEC),
+    g!(["proxy_bind_failed"], C::SandboxDeniedNetwork, "Network proxy could not start",
+        "The loopback port or socket for the allowlist proxy was not available.",
+        "Free the port or choose another port range, then retry.", SEC),
+    g!(["network_range_busy"], C::SandboxDeniedNetwork, "Sandbox proxy port is in use, run not started",
+        "The sandbox is allowed to reach the local proxy ports on this computer, so werkWorker holds all of them during every run. Another program is already using one of those ports (the message names it), so the run was not started rather than let the sandbox reach that program. This also happens while another werkWorker process, or a networked run of another sandbox with the same or an overlapping port range, is running: those runs hold the ports too and refuse each other.",
+        "Find the program with `netstat -ano | findstr :<port>` (the port is in the message) and stop it, or wait for the other run to end, or run `ww sandbox doctor`; then retry. If the message shows os error 10013 (common with Hyper-V, WSL or Docker), Windows reserved the port: check `netsh interface ipv4 show excludedportrange protocol=tcp` and `netsh interface ipv6 show excludedportrange protocol=tcp`, then choose a proxy range outside those ranges.", WIN_DOC),
+    g!(["network_permit_changed"], C::SandboxDeniedNetwork, "Sandbox network filter was changed, run not started",
+        "A network filter recorded at sandbox setup still exists but no longer matches what werkWorker installed, so the sandbox network rules cannot be trusted and the run was not started.",
+        "Run `ww sandbox remove`, then `ww sandbox setup --network` to set the sandbox up again.", WIN_DOC),
+    g!(["network_probe_failed"], C::SandboxDeniedNetwork, "Network check failed, no network for this run",
+        "Before the first networked run werkWorker checks from inside the sandbox that external addresses and other local ports stay blocked and that the proxy port works. That check failed, so the run started without network.",
+        "Run `ww sandbox doctor`; if it persists, remove the sandbox and set it up again with `ww sandbox setup --network`.", WIN_DOC),
+    g!(["network_unavailable"], C::SandboxDeniedNetwork, "Network not available for this run",
+        "The sandbox has the network option, but its filters, exemption or CA bundle no longer match what was set up, or this folder has no parent folder to use as the git ceiling. The run started without network.",
+        "Run `ww sandbox doctor`; remove the sandbox and set it up again with `ww sandbox setup --network` if the check keeps failing.", WIN_DOC),
+    g!(["net_grant_invalid"], C::InvalidInput, "Host cannot be approved",
+        "An approved host must be one exact name with an optional port, for example github.com or github.com:443. URLs, paths and wildcards are not accepted.",
+        "Give a plain host name, for example `ww sandbox net allow github.com`.", SEC),
+    g!(["net_preset_unknown"], C::InvalidInput, "Unknown host preset",
+        "A preset is a fixed, named group of hosts. The name you gave is not one of them.",
+        "Run `ww sandbox net presets` to see the groups, then `ww sandbox net allow --preset <name>`.", SEC),
+    g!(["sandbox_network_ca_missing"], C::SetupRequired, "No CA bundle found for the network option",
+        "The network option copies a bundle of trusted certificate authorities into the sandbox, and none was found in the Git for Windows folder of Program Files.",
+        "Install Git for Windows or pass `--ca-bundle <file.pem>` to `ww sandbox setup --network`.", WIN_DOC),
+    // Attached project folders
+    g!(["attach_refused"], C::InvalidInput, "Folder cannot be attached",
+        "The folder is not allowed or not suitable for the sandbox (for example a drive root, your profile folder, AppData, a network or cloud folder, or not owned by you).",
+        "Choose a project folder you own on a local NTFS drive, outside AppData, .ssh, .aws and .gnupg; see `ww sandbox attach --help`.", WIN_DOC),
+    g!(["attach_too_large"], C::InvalidInput, "Folder too large to attach",
+        "The folder holds more than 1,000,000 files and folders, which is the limit for applying sandbox permissions.",
+        "Attach a smaller project folder.", WIN_DOC),
+    g!(["attach_confirmation_required"], C::SetupRequired, "Confirmation needed for a large folder",
+        "The folder holds more than 100,000 files and folders, so applying permissions takes a while and needs your explicit confirmation.",
+        "Run `ww sandbox attach` at a terminal and confirm, or pass --yes.", WIN_DOC),
+    g!(["attach_in_use"], C::CleanupRequired, "Sandbox is in use",
+        "A werkWorker session still uses the sandbox, so its settings cannot be changed.",
+        "Close every werkWorker session that uses the sandbox, then try again.", WIN_DOC),
+    g!(["attach_pending"], C::SetupRequired, "Attach or detach unfinished",
+        "An earlier attach or detach of this folder was interrupted and its journal is still open.",
+        "Finish it with `ww sandbox attach <folder>` or roll it back with `ww sandbox detach <folder>`; `ww sandbox list` shows the state.", WIN_DOC),
+    g!(["attach_placeholder"], C::SetupRequired, "Protected folder needs review",
+        "A folder that attach protects (such as .git or .vscode) is not the empty folder attach created: it is not empty, not owned by you, or no longer a folder.",
+        "Look at the folder named in the message. If you did not put it there, delete it; then run `ww sandbox detach <folder>` and `ww sandbox attach <folder>` again.", WIN_DOC),
+    g!(["attach_privilege"], C::SetupRequired, "Administrator token lacks a privilege",
+        "The administrator token does not hold the restore privilege that attaching needs to give new folders to your account.",
+        "Run the elevated step from a normal administrator prompt (not a restricted or filtered token) and repeat `ww sandbox attach <folder>`; `ww sandbox detach <folder>` still works without it to roll back.", WIN_DOC),
+    g!(["attach_failed"], C::SetupRequired, "Attaching the folder failed",
+        "Permissions could not be applied to some files or folders; the journal was kept so nothing is lost.",
+        "Close programs that lock the folder, then repeat `ww sandbox attach <folder>` to resume, or run `ww sandbox detach <folder>` to roll back.", WIN_DOC),
+    g!(["attach_identity_mismatch"], C::Workspace, "Folder is not the attached one",
+        "The folder at this path was replaced or moved since it was attached (or since its attach was started), so its permissions were not touched.",
+        "Move the original folder back (then attach or detach it). If the original is gone, move the folder at this path aside and run `ww sandbox detach <folder>`, which then only removes the record.", WIN_DOC),
+    g!(["detach_failed"], C::CleanupRequired, "Detaching the folder failed",
+        "The permissions of the attached folder could not be restored completely; the journal was kept.",
+        "Read the message, fix the cause and repeat `ww sandbox detach <folder>`.", WIN_DOC),
+    g!(["attachment_invalid"], C::SetupRequired, "Attached folder not usable",
+        "The attached folder no longer matches what was recorded (changed permissions, replaced folder, missing journal or protection), or it was attached by an older version that lacks newer protections. Every run checks all attached folders of the sandbox (a run can write into any of them), so one folder that cannot be verified stops every run.",
+        "Run `ww sandbox list` to see the state. An interrupted attach (journal pending) is completed by `ww sandbox attach <folder>`; a folder whose permissions or journal changed, or one attached by an older version, needs `ww sandbox detach <folder>` and then `ww sandbox attach <folder>` again.", WIN_DOC),
+    g!(["attach_metadata_unsafe"], C::SetupRequired, "Repository metadata needs review",
+        "Repository or editor metadata in the attached folder (a .git, .husky, .vscode, .werkworker or .github/workflows object, or a folder git would open as a repository) could not be protected against the sandbox: it is a link, owned by someone other than you, Administrators, SYSTEM or the sandbox, cannot be read, leads outside the folder, or holds objects that could not be protected (for example ones the sandbox wrote). The run was not started, and `ww sandbox review` lists the object.",
+        "Run `ww sandbox review` and look at the object. Delete it if you did not create it. If it is yours, run `ww sandbox review --accept <path>`: that retries the protection and, if something is still in the way, names it and what to do: delete what the sandbox wrote (never take ownership of it); for objects of another owner delete them or take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed.", WIN_DOC),
+    g!(["attach_scan_limit"], C::SetupRequired, "Folder too large to verify",
+        "Before every run in an attached folder werkWorker checks it for repository metadata created since the attach (a cloned repository, a new .vscode folder). This folder has more than 1,000,000 entries (or the check took too long), and an unchecked folder is not used. Build output the sandbox made (a `target` folder) is the usual cause.",
+        "Delete what you do not need (the message names the largest folder), or detach it with `ww sandbox detach <folder>` and attach a smaller project folder.", WIN_DOC),
+    g!(["attach_findings_pending"], C::SetupRequired, "Sandbox-made repository metadata needs review",
+        "A run in an attached folder of this sandbox (a run anywhere can write into every attached folder) created repository or editor configuration (a .git file or folder, a bare repository, a link named .git or .vscode) that your own git or editor could run, or a launch found such metadata and could not protect it. Further runs are blocked until you have looked at it.",
+        "Run `ww sandbox review` to list it, inspect or delete the objects, then `ww sandbox review --accept <path>` for each one you keep (accepting protects it, or names what is still in the way).", WIN_DOC),
+    g!(["attach_baseline_large"], C::SetupRequired, "Too many repository-like objects to record",
+        "Before a run in an attached folder werkWorker records every repository-like object it sees (including git dependencies inside node_modules) so it can tell afterwards what the run created. This folder has more than fit the record.",
+        "Remove the repository-like folders you do not need (for example git dependencies in node_modules), or detach the folder with `ww sandbox detach <folder>`.", WIN_DOC),
+    g!(["review_not_found"], C::InvalidInput, "Nothing to review there",
+        "The path is not one of the unreviewed findings of an attached folder.",
+        "Run `ww sandbox review` and pass one of the listed paths to --accept.", WIN_DOC),
+    g!(["review_unresolved"], C::SetupRequired, "Finding cannot be accepted yet",
+        "Accepting retries the protection the launch check applies, and something is still in the way: a link, an object owned by another account, a folder that still looks like a git repository, or a commondir that leads somewhere unchecked. The next run would only be refused again, so the finding was kept.",
+        "Read the message: it names what is in the way and what to do. Objects owned by the sandbox account, or whose owner cannot be read, count as written by the sandbox: delete them, never take ownership of them (your git would then run what they contain). Objects you own but cannot change: delete them, or give yourself back the right to change their permissions. Objects of Administrators, SYSTEM or another account: delete them; only if you made it yourself (for example from an elevated prompt), take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed. Then run `ww sandbox review --accept <path>` again.", WIN_DOC),
+    g!(["review_ambiguous"], C::InvalidInput, "Several findings match that path",
+        "The path matches more than one unreviewed finding as `ww sandbox review` printed it: their names differ only in invisible characters shown as `?`. Nothing was accepted.",
+        "Delete the objects you do not want (they are sandbox-chosen names), or pass the path with its exact characters.", WIN_DOC),
+    g!(["project_untrusted"], C::Workspace, "Project settings not trusted",
+        "The .werkworker folder of this project (its API key and endpoint settings) is a link, owned by neither you, Administrators nor SYSTEM, or - in an attached folder - not protected against the sandbox, so it could have been written by a sandboxed program. It was not read.",
+        "Read the message: it names the file or folder and its owner. Owned by the sandbox account: the sandbox wrote it, delete it and set up the project settings again (never take ownership of it, its settings could send your API key elsewhere). Owned by another account: if you did not create it yourself, delete it; only if you made it from another account of yours, give it back to this account (the message shows how). In an attached folder without the protection, detach and attach the project folder again.", WIN_DOC),
+    g!(["attach_run_unchecked"], C::SetupRequired, "Last sandbox run not checked yet",
+        "The check that runs after every sandbox run in attached folders has not run for the last run (it may have been stopped). A folder attached now would not be covered by that check.",
+        "Start any sandbox run once (its first step finishes that check; review what it finds with `ww sandbox review`), reconnect an attached folder that is missing, or detach it with `ww sandbox detach <folder>`; then attach the folder.", WIN_DOC),
+    g!(["invocation_lock_unusable"], C::SetupRequired, "Sandbox lock cannot be used",
+        "The invocation lock of the sandbox (invocation.lock in its provisioning folder) cannot be opened or is not an ordinary file, so werkWorker cannot tell whether a sandbox run is active. Nothing was changed.",
+        "Run `ww sandbox doctor` to check the provisioning. If the lock file was changed or replaced, run `ww sandbox remove` and then `ww sandbox setup` again.", WIN_DOC),
+    g!(["observe_key", "observe_key_exists", "observe_key_missing"], C::SetupRequired, "Exporter key problem",
+        "The key file of the metrics exporter could not be created, read or removed.",
+        "Use `ww observe key show-path` to find the file, then `ww observe key generate` or `ww observe key remove`.", "docs/cleanup.md"),
+    g!(["observe_listen"], C::InvalidInput, "Exporter cannot listen",
+        "The metrics exporter could not listen on the requested address.",
+        "Choose a free local address and port, then start the exporter again.", "docs/cleanup.md"),
+    g!(["sandbox_probe_failed"], C::SetupRequired, "Sandbox self-check failed",
+        "A small test program could not run inside the sandbox.",
+        "Run `ww sandbox doctor` and fix the first reported problem.", WIN_DOC),
+    g!(["sandbox_requirement_unavailable"], C::SetupRequired, "Required sandbox feature missing",
+        "The configuration demands a sandbox guarantee this machine cannot provide.",
+        "Run `ww sandbox doctor`, then relax the requirement or provision the missing feature.", WIN_DOC),
+    g!(["sandbox_contract_changed"], C::SetupRequired, "Sandbox setup changed",
+        "The sandbox configuration or provisioning no longer matches what was approved.",
+        "Run `ww sandbox doctor` and approve the new configuration again.", WIN_DOC),
+    g!(["sandbox_workspace_unprepared"], C::SetupRequired, "Workspace not prepared for the sandbox",
+        "The workspace has not been prepared so the sandbox account can use it.",
+        "Prepare it with `ww sandbox create-workspace` or use a workspace created that way.", WIN_DOC),
+    g!(["fetch_refused"], C::InvalidInput, "Dependency load refused",
+        "`ww sandbox fetch` only loads dependencies it can check beforehand: a Cargo.lock whose packages come from crates.io or an allowed https git host, manifests inside the workspace, and a clean sandbox cache.",
+        "Read the listed reasons; fix the lock file or manifests, or run `ww sandbox fetch --dry-run` to see the plan. Nothing was downloaded.", WIN_DOC),
+    g!(["fetch_failed", "fetch_cleanup_failed"], C::Internal, "Dependency load failed",
+        "`cargo fetch --locked` did not finish, or its temporary folder could not be removed.",
+        "Check the network, then run `ww sandbox fetch` again. The temporary copy holds only manifests and can be deleted.", WIN_DOC),
+    g!(["sandbox_busy"], C::Workspace, "Sandbox is busy",
+        "A sandbox run is active, or a werkWorker session holds the sandbox (an open TUI or RPC session keeps it for its whole lifetime); another run, attaching or detaching a folder waits for it.",
+        "Close the werkWorker session that holds the sandbox, or wait for the run to finish (or stop it), then try again.", WIN_DOC),
+    g!(["admin_required"], C::SetupRequired, "Administrator step required",
+        "This one-time setup step needs administrator rights, which werkWorker never takes on its own.",
+        "Run `ww sandbox setup` (or `ww sandbox remove`); it asks for the administrator approval itself. Advanced: run `ww-windows-provision` from an elevated terminal as described in the setup guide.", WIN_DOC),
+    g!(["invalid_limits", "invalid_generation_limits", "profile_limit", "project_limit"], C::InvalidInput, "Invalid limits",
+        "A limit value is missing, zero, too large or inconsistent.",
+        "Correct the limit in the flag or configuration and try again.", SETUP),
+    g!(["invalid_sandbox_config"], C::InvalidInput, "Invalid sandbox configuration",
+        "The sandbox configuration file could not be read or contains unsupported values.",
+        "Fix the file or regenerate it, then check it with `ww sandbox doctor`. For the saved host configuration run `ww sandbox remove` or delete the file native-sandbox.json in the werkworker folder of %APPDATA%, then `ww sandbox setup`.", WIN_DOC),
+    g!(["unsafe_boundary", "unsafe_workspace"], C::Workspace, "Unsafe workspace boundary",
+        "The workspace or path crosses a boundary werkWorker refuses to trust (for example a link out of the workspace).",
+        "Use a plain directory you own as the workspace and avoid links that leave it.", SEC),
+    // Cleanup
+    g!(["cleanup_in_progress"], C::CleanupRequired, "Cleanup still running",
+        "A previous sandboxed run is still being cleaned up.",
+        "Wait a moment and retry; if it persists run `ww sandbox doctor`.", CLEAN),
+    g!(["cleanup_required"], C::CleanupRequired, "Cleanup required first",
+        "A previous run left sandbox objects whose removal was not confirmed.",
+        "Run `ww sandbox status` to see the crash receipt (incomplete-run.json). To recover, run `ww sandbox remove` and then `ww sandbox setup` again.", CLEAN),
+    g!(["cleanup_failed", "cleanup_blocked"], C::CleanupRequired, "Cleanup failed",
+        "Some data could not be removed, usually because it is in use or protected.",
+        "Close programs using the files and run the cleanup command again.", CLEAN),
+    g!(["cleanup_home", "cleanup_manifest", "cleanup_not_found", "cleanup_path"], C::InvalidInput, "Cleanup target rejected",
+        "The cleanup target is missing, not recognised or outside the managed area.",
+        "List what exists with `ww tmp list` or `ww cache list` and pick an entry from there.", CLEAN),
+    g!(["data_include_config"], C::InvalidInput, "Settings need explicit confirmation",
+        "This removal would delete saved settings or permissions, which are kept unless you ask for them.",
+        "Add `--include-config` to the `ww data purge` command, after checking `ww data list`.", CLEAN),
+    g!(["data_protected_path"], C::InvalidInput, "Path is protected",
+        "The data or program file lies inside a git repository or below a `target` directory, which werkWorker never deletes from.",
+        "Remove it by hand if you are sure, or point `WERK_WORKER_INSTALL_DIR` and the store options at a location outside the repository.", CLEAN),
+    g!(["uninstall_provisioned"], C::CleanupRequired, "Sandbox still set up",
+        "A Windows process sandbox is still provisioned. Uninstalling now would delete the helper needed to remove it.",
+        "Run `ww sandbox remove` first, then `ww uninstall` again.", CLEAN),
+    g!(["uninstall_failed"], C::CleanupRequired, "Uninstall incomplete",
+        "Some programs, data or the PATH entry could not be removed, usually because they are in use.",
+        "Close programs using them and run `ww uninstall` again; `--dry-run` shows what is left.", CLEAN),
+    // Limits
+    g!(["resource_limit"], C::LimitMemory, "Resource limit reached",
+        "The process hit its memory or CPU budget and was stopped.",
+        "Reduce the work or raise the limit with `--process-limits` if the host allows it.", SEC),
+    g!(["file_limit", "listing_limit"], C::LimitOutput, "Too many files",
+        "The operation touched more files or entries than the safety limit allows.",
+        "Narrow the path or pattern and retry."),
+    g!(["body_limit", "output_limit", "output_limit_exceeded", "input_limit", "network_limit", "search_page_limit"], C::LimitOutput, "Size limit reached",
+        "The data was larger than the safety limit for one request or result.",
+        "Ask for a smaller range or use a narrower query."),
+    g!(["job_limit", "agent_limit", "agent_capacity", "queue_limit", "session_limit", "skill_limit", "browser_limit", "browser_action_limit", "browser_network_limit", "browser_step_too_large", "agents_active"], C::LimitProcess, "Concurrency or count limit reached",
+        "Too many jobs, agents, sessions or actions are active at once.",
+        "Wait for running work to finish or stop some of it, then retry."),
+    g!(["artifact_limit"], C::LimitOutput, "Artifact limit reached",
+        "The run stored more artifacts than the limit allows.",
+        "Remove or reuse existing artifacts, or request fewer outputs."),
+    g!(["timeout", "command_timeout", "connection_timeout", "network_timeout", "transport_timeout", "admission_timeout", "token_count_timeout", "reasoning_timeout", "generation_limits_timeout"], C::LimitTime, "Timed out",
+        "The operation did not finish within its time limit.",
+        "Retry, or raise the time limit if the work legitimately needs longer."),
+    g!(["wall_budget", "step_budget", "tool_budget", "request_budget"], C::LimitTime, "Run budget used up",
+        "The run used its allowed time, steps, tools or requests.",
+        "Start a new run or raise the budget in the run limits."),
+    // Filesystem and workspace
+    g!(["path_denied"], C::SandboxDeniedWrite, "Path not allowed",
+        "The path is outside the workspace or is protected from this action.",
+        "Use a path inside the workspace; writes are allowed only in the workspace and its private temp directory.", SEC),
+    g!(["write_conflict", "workspace_conflict", "artifact_conflict", "tool_conflict", "tool_version_conflict", "scope_conflict", "command_conflict"], C::Workspace, "Conflicting change",
+        "The file or state changed since it was last read, or another action holds it.",
+        "Read the current state again and redo the change on top of it."),
+    g!(["filesystem_unsupported"], C::Workspace, "File system not supported",
+        "The workspace file system lacks features werkWorker needs to isolate it safely.",
+        "Move the workspace to a local NTFS, APFS or ext4 drive.", WIN_DOC),
+    g!(["workspace_identity_unavailable"], C::Workspace, "Workspace identity unavailable",
+        "The workspace could not be identified reliably, so safety checks cannot be applied.",
+        "Make sure the directory exists and is readable, then retry."),
+    g!(["workspace_busy", "busy", "session_busy"], C::Workspace, "Already in use",
+        "Another run or session currently owns this workspace or session.",
+        "Wait for it to finish, or stop it with `ww sessions` before continuing."),
+    g!(["root_required", "config_path", "project_path", "artifact_denied", "artifact_unavailable", "artifacts_unavailable"], C::Workspace, "Path problem",
+        "A required directory, file or artifact is missing or not usable.",
+        "Check the path and permissions, then retry.", PROJECT),
+    g!(["binary_file", "encoding_error", "project_encoding"], C::InvalidInput, "Not readable as text",
+        "The file is binary or not valid UTF-8.",
+        "Use a tool that handles binary files, or convert the file to UTF-8."),
+    g!(["io_error", "store_error"], C::Internal, "File operation failed",
+        "The operating system rejected a read or write.",
+        "Check disk space and permissions, then retry."),
+    // Processes
+    g!(["invalid_argv", "invalid_stdin", "invalid_process_invocation", "process_io"], C::InvalidInput, "Invalid process request",
+        "The command, its arguments or its input could not be used as given.",
+        "Pass the program and each argument separately and keep input as plain text."),
+    g!(["cancelled", "closed", "already_terminal", "not_interrupted"], C::Internal, "Run ended or cancelled",
+        "The run was cancelled or had already finished.",
+        "Start a new run if more work is needed."),
+    g!(["outcome_unknown"], C::Internal, "Outcome unknown",
+        "The action was interrupted, so it may or may not have taken effect.",
+        "Inspect the real state before repeating the action.", RECOVERY),
+    g!(["unsupported_capability", "unsupported", "unsupported_option", "browser_streaming_unsupported"], C::SetupRequired, "Not supported here",
+        "This platform, profile or provider does not support the requested capability.",
+        "Choose another profile or provider, or skip this feature."),
+    g!(["unknown_native_tool", "unknown_tool", "unknown_command", "unknown_method", "unknown_request", "unknown_profile", "unknown_skill"], C::InvalidInput, "Unknown name",
+        "The tool, command, profile or request name does not exist.",
+        "Use the list command for that kind (for example `ww tools list` or `ww profiles list`) and pick a valid name."),
+    g!(["unknown_job", "job_denied"], C::InvalidInput, "Job not available",
+        "The job does not exist or belongs to another run.",
+        "Use a job id returned by this run."),
+    // Network
+    g!(["url_denied", "origin_denied", "browser_site", "browser_scope"], C::SandboxDeniedNetwork, "Address not allowed",
+        "The URL or site is not on the allowed list for this run.",
+        "Approve the exact origin when asked, or use an allowed address.", BROWSER),
+    g!(["network_denied", "redirect_denied", "method_denied", "transport_denied", "route_denied"], C::SandboxDeniedNetwork, "Network access blocked",
+        "The policy blocks this network request, redirect, method or insecure transport.",
+        "Use an allowed HTTPS address (or loopback HTTP) or change the network policy deliberately.", SEC),
+    g!(["invalid_url"], C::InvalidInput, "Invalid URL",
+        "The value is not an absolute HTTP(S) URL.",
+        "Give a full URL such as https://example.com/path."),
+    g!(["http_client", "network_error", "transport_error", "transport_lost", "lost_connection", "connection_task", "not_connected", "interrupted_stream"], C::Provider, "Connection problem",
+        "The network connection failed or dropped.",
+        "Check that the server is reachable and retry.", PROVIDER),
+    // Browser
+    g!(["browser_unavailable", "browser_disabled", "browser_session_missing", "browser_workspace"], C::SetupRequired, "Browser not available",
+        "The browser runtime is not installed, disabled or has no open session.",
+        "Install or enable the browser runtime as described in the setup guide.", BROWSER),
+    g!(["browser_action_failed", "browser_failed", "browser_changed", "browser_download", "browser_image", "browser_protocol", "browser_takeover", "browser_already_open", "browser_busy", "browser_strategy_recovery"], C::Internal, "Browser action failed",
+        "The browser could not complete the requested action.",
+        "Take a fresh snapshot of the page and try a different action or element.", BROWSER),
+    g!(["invalid_browser_target", "invalid_browser_action", "invalid_browser_coordinates", "browser_mode", "browser_command"], C::InvalidInput, "Invalid browser target",
+        "The element, coordinates or action does not match the current page.",
+        "Take a fresh snapshot and choose a target from it.", BROWSER),
+    g!(["browser_approval", "browser_permission", "browser_script_approval", "browser_control_denied", "browser_denied", "browser_settings", "browser_settings_changed"], C::Approval, "Browser approval needed",
+        "The browser action needs approval or the approved settings changed.",
+        "Approve the action when prompted or review the browser settings.", BROWSER),
+    // Policy and approvals
+    g!(["capability_denied", "ancestor_denied", "agent_denied", "agent_scope", "delegation_disabled", "delegation_level", "reasoning_scope"], C::Approval, "Not permitted by policy",
+        "The active profile or parent run does not allow this capability.",
+        "Switch to a profile that allows it, or run without that tool.", SEC),
+    g!(["approval_denied"], C::Approval, "Approval denied",
+        "The request was denied, so the action did not run.",
+        "Ask again and approve it if you want it to proceed."),
+    g!(["approval_expired", "approval_pending", "stale_request", "grant_revoked", "permission_command", "interaction_required", "confirmation_required"], C::Approval, "Approval needed or expired",
+        "An approval or answer is pending, expired or was withdrawn.",
+        "Respond to the pending prompt, or repeat the action to get a fresh one."),
+    // Provider
+    g!(["auth_error", "missing_key", "project_credentials"], C::Provider, "Authentication problem",
+        "The server rejected the key or no key is configured.",
+        "Set the correct API key (for example with `ww setup`) and retry.", SETUP),
+    g!(["provider_error", "provider_unavailable", "model_unavailable", "inference_unresolved", "model_empty_response", "model_feedback_echo", "invalid_response", "invalid_stream"], C::Provider, "Model provider problem",
+        "The model server failed or returned an unusable answer.",
+        "Check that the model server is running and retry.", PROVIDER),
+    g!(["provider_required", "conflicting_provider", "provider_route_pinned", "provider_disclosure_denied", "invalid_provider_routing", "invalid_deployment", "invalid_service", "protocol_mismatch", "invalid_model_catalog"], C::Provider, "Provider configuration problem",
+        "The provider choice, routing or server type is missing or not allowed.",
+        "Run `ww setup` or fix the provider settings, then retry.", PROVIDER),
+    g!(["context_overflow", "context_limit_unknown", "context_limit_updated", "compaction_no_progress", "compaction_rejected", "model_output_limit", "model_output_recovery_stalled"], C::Provider, "Model context limit",
+        "The conversation or answer did not fit the model's context window.",
+        "Start a new session or switch to a model with a larger context."),
+    g!(["images_unsupported", "image_limit", "image_request_rejected", "image_answer", "invalid_image"], C::InvalidInput, "Image problem",
+        "The model or request cannot use these images.",
+        "Use a model with image support, or attach fewer and smaller images."),
+    g!(["reasoning_pending", "reasoning_unavailable", "invalid_reasoning_effort", "invalid_reasoning_profile", "invalid_reasoning_tier"], C::Provider, "Reasoning setting problem",
+        "The requested reasoning level is not available for this model.",
+        "Pick a reasoning level the model supports in `ww setup` or the TUI."),
+    g!(["subagent_model", "subagent_model_unavailable", "subagent_model_unsupported", "agent_one_shot", "agent_recovery", "delegated_report_missing"], C::Provider, "Subagent problem",
+        "A subagent could not start or finish with the chosen model or mode.",
+        "Check the subagent settings and retry.", SUB),
+    // Progress guards
+    g!(["repetition_limit", "check_no_progress", "read_no_progress", "repair_no_progress", "repair_cycle_exhausted", "review_no_progress", "script_exhausted", "completion_failed", "completion_stalled", "completion_state", "deadlock_detected"], C::Internal, "Run stopped: no progress",
+        "The run repeated itself or made no progress, so it was stopped on purpose.",
+        "Give the agent a more specific instruction or change the approach, then start a new run.", RECOVERY),
+    g!(["work_cycle_check_required", "verification_runtime_error", "invalid_verification"], C::Internal, "Check required",
+        "A required check could not run or has not passed yet.",
+        "Run the project's check and fix what it reports.", "docs/work-cycle.md"),
+    // Store and sessions
+    g!(["store_owned"], C::Workspace, "Session store in use",
+        "Another werkWorker process owns this session store.",
+        "Close the other werkWorker window or use a different `--store`."),
+    g!(["store_conflict", "store_corrupt", "store_version", "invalid_store", "message_invariant", "outcome_conflict", "principal_conflict"], C::Internal, "Session store problem",
+        "The stored session data is inconsistent, from another version or changed concurrently.",
+        "Retry; if it persists export the session with `ww sessions export` and start a new one."),
+    g!(["not_found", "invalid_id", "invalid_cursor", "invalid_title", "not_started", "not_initialized", "resume_required", "session_required"], C::InvalidInput, "Not found or not ready",
+        "The session, run or item does not exist or is not in the right state.",
+        "Check the id with `ww sessions list` and retry."),
+    // Input validation
+    g!(["invalid_arguments", "invalid_params", "invalid_pattern", "invalid_schema", "invalid_output", "invalid_envelope", "invalid_metadata", "invalid_resource", "invalid_tool_calls", "invalid_reconciliation", "validation_error", "invalid_discovery", "invalid_harness", "harness_version"], C::InvalidInput, "Invalid input",
+        "The request did not match the expected format.",
+        "Check the arguments against the tool or API reference and retry."),
+    g!(["invalid_profile", "invalid_skill", "skill_conflict", "similar_disabled"], C::InvalidInput, "Invalid profile or skill",
+        "The profile or skill definition is invalid or conflicts with another.",
+        "Fix or rename it and list the available ones with `ww profiles list` or `ww skills list`."),
+    g!(["project_config", "project_connection", "project_context_hash", "project_context_version", "project_instructions_required", "defaults_save_failed"], C::Workspace, "Project configuration problem",
+        "The project settings are missing, changed or could not be saved.",
+        "Review the project configuration and approve or fix it.", PROJECT),
+    g!(["setup_requires_tui", "terminal_required", "engine_required"], C::SetupRequired, "Interactive terminal required",
+        "This step needs an interactive terminal or an engine that is not available here.",
+        "Run it in a normal terminal, or pass the settings as command-line options.", SETUP),
+    // Internal
+    g!(["internal", "test_error", "actor_failed"], C::Internal, "Internal error",
+        "werkWorker hit an unexpected internal condition.",
+        "Retry; if it persists report it with the session export from `ww sessions export`."),
+];
+
+fn find(code: &str) -> Option<&'static Group> {
+    CATALOG.iter().find(|group| group.codes.contains(&code))
+}
+
+/// All codes with a catalog entry.
+pub fn known_codes() -> impl Iterator<Item = &'static str> {
+    CATALOG.iter().flat_map(|group| group.codes.iter().copied())
+}
+
+/// Look up the guide for a code. Unknown codes get a generic entry (`known == false`).
+pub fn guide(code: &str) -> ErrorGuide {
+    match find(code) {
+        Some(group) => ErrorGuide {
+            code: code.into(),
+            title: group.title.into(),
+            cause: group.cause.into(),
+            next_step: group.next_step.into(),
+            doc: (!group.doc.is_empty()).then_some(group.doc),
+            category: group.category,
+            known: true,
+        },
+        None => ErrorGuide {
+            code: code.into(),
+            title: "Operation failed".into(),
+            cause: "werkWorker reported an error that has no plain-language description yet."
+                .into(),
+            next_step: "Read the details below, retry, and report the code if it persists.".into(),
+            doc: None,
+            category: ErrorCategory::Internal,
+            known: false,
+        },
+    }
+}
+
+/// Metrics category for a code.
+pub fn category(code: &str) -> ErrorCategory {
+    guide(code).category
+}
+
+/// Multi-line text for the CLI. Always keeps the code in brackets and the original message.
+pub fn render_error(error: &WorkerError) -> String {
+    let guide = guide(&error.code);
+    if !guide.known {
+        return format!("Error [{}]: {}", error.code, error.message);
+    }
+    let mut text = format!("Error [{}]: {}\n", error.code, guide.title);
+    text.push_str(&format!("  Cause: {}\n", guide.cause));
+    text.push_str(&format!("  Next step: {}\n", guide.next_step));
+    if !error.message.is_empty() {
+        text.push_str(&format!("  Details: {}\n", error.message));
+    }
+    if let Some(doc) = guide.doc {
+        text.push_str(&format!("  See: {doc}\n"));
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
+/// One-line text for a failed tool result: title and next step, code in brackets.
+pub fn render_tool_error(code: &str) -> String {
+    let guide = guide(code);
+    if !guide.known {
+        return format!("Failed [{code}]");
+    }
+    format!("{} - {} [{code}]", guide.title, guide.next_step)
+}
+
+/// Plain-text note for a finished process tool result with a non-zero exit code.
+pub fn process_exit_note(result: &crate::ToolResult) -> Option<String> {
+    let code = result.data.get("exit_code")?.as_i64()?;
+    let hint = exit_code_hint(code)?;
+    let shown = if (0..=255).contains(&code) {
+        code.to_string()
+    } else {
+        format!("{:#X}", code as u32)
+    };
+    Some(format!("exit code {shown}: {hint}"))
+}
+
+/// Value of `data.hint` when cargo could not find dependencies because the sandbox is offline.
+pub const HINT_DEPENDENCIES_MISSING_OFFLINE: &str = "dependencies_missing_offline";
+
+/// True when a process's stderr shows cargo failing because `CARGO_NET_OFFLINE` is set and the
+/// dependencies are not in the cargo cache. Content-free: only this boolean is kept.
+pub fn dependencies_missing_offline(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    if text.contains("attempting to make an http request, but --offline was specified") {
+        return true;
+    }
+    text.contains("offline")
+        && [
+            "failed to download",
+            "no matching package named",
+            "failed to load source for dependency",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+}
+
+/// Value of `data.hint` when a program failed to remove or rename a folder in an attached folder.
+pub const HINT_EXISTING_FOLDER_KEPT: &str = "existing_folder_kept";
+
+/// True when a process's stderr looks like a program being refused while removing, renaming or
+/// moving something. Content-free: only this boolean is kept (and only for attached folders).
+pub fn existing_folder_kept(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    let refused = [
+        "access is denied",
+        "os error 5",
+        "permission denied",
+        "eacces",
+        "eperm",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase));
+    refused
+        && [
+            "remov", "delet", "renam", "rmdir", "unlink", "move", "clean",
+        ]
+        .iter()
+        .any(|verb| text.contains(verb))
+}
+
+/// Plain text for a bounded `data.hint` value of a process tool result.
+pub fn process_hint_text(hint: &str) -> Option<&'static str> {
+    match hint {
+        HINT_DEPENDENCIES_MISSING_OFFLINE => Some(
+            "Dependencies not downloaded: Builds in the sandbox run offline; the dependencies of this project are not in the cargo cache yet. Run `ww sandbox fetch` in this project folder, then run the command again.",
+        ),
+        HINT_EXISTING_FOLDER_KEPT => Some(
+            "Folder kept: The command was refused while removing or renaming something. If that was a folder that already existed when this project folder was attached, the sandbox may not rename or delete it (it can still change and delete the files inside it). Delete or rename that folder yourself, or let the sandbox create it after attaching (for example a `target` folder that the sandbox made).",
+        ),
+        _ => None,
+    }
+}
+
+/// Plain-text note for a process tool result carrying a known `data.hint`.
+pub fn process_hint_note(result: &crate::ToolResult) -> Option<String> {
+    process_hint_text(result.data.get("hint")?.as_str()?).map(str::to_owned)
+}
+
+/// Translate a Windows NTSTATUS / Win32 exit code of a sandboxed program into plain text.
+pub fn windows_status_text(code: i64) -> Option<&'static str> {
+    Some(match code as u32 {
+        0xC000_0142 => {
+            "A program could not initialize under the sandbox (a required DLL failed to start). Run `ww sandbox doctor`."
+        }
+        0xC000_0135 => {
+            "A program could not start because a required DLL was not found. The sandbox exposes only the provisioned toolchain."
+        }
+        0xC000_0005 => "The program crashed with an access violation.",
+        0xC000_013A => "The program was terminated (Ctrl-C or console close).",
+        0xC000_0409 => "The program aborted after a stack buffer overrun or fail-fast check.",
+        0xC000_00FD => "The program crashed with a stack overflow.",
+        0xC000_0022 => {
+            "Access was denied by the sandbox: writes are allowed only in the workspace and its private temp directory."
+        }
+        5 => {
+            "Access was blocked by the sandbox: writes are allowed only in the workspace and its private temp directory."
+        }
+        2 | 3 => "The program could not find a file or path it needs inside the sandbox.",
+        _ => return None,
+    })
+}
+
+/// Hint for a process exit code on any platform; `None` when nothing useful is known.
+pub fn exit_code_hint(code: i64) -> Option<&'static str> {
+    if code == 0 {
+        return None;
+    }
+    windows_status_text(code).or(match code {
+        126 => Some("The program was found but could not be executed."),
+        127 => Some("The program was not found."),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn is_code(code: &str) -> bool {
+        !code.is_empty()
+            && code
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    }
+
+    /// Finds `"code"` literals right after constructors, across line breaks.
+    fn scan_codes(text: &str) -> Vec<String> {
+        let mut found = vec![];
+        for needle in [
+            "WorkerError::new(",
+            "WorkerError::transient(",
+            "ToolResult::error(",
+            "error_code = Some(",
+        ] {
+            for (at, _) in text.match_indices(needle) {
+                let mut rest = text[at + needle.len()..].trim_start();
+                if needle == "ToolResult::error(" && !rest.starts_with('"') {
+                    // ToolResult::error(Outcome::X, "code")
+                    match rest.find(',') {
+                        Some(comma) => rest = rest[comma + 1..].trim_start(),
+                        None => continue,
+                    }
+                }
+                if let Some(rest) = rest.strip_prefix('"')
+                    && let Some(end) = rest.find('"')
+                    && is_code(&rest[..end])
+                {
+                    found.push(rest[..end].to_string());
+                }
+            }
+        }
+        // browser_control.rs helper: error("code", "message")
+        for (at, _) in text.match_indices("error(\"") {
+            let before = text[..at].chars().last();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '.') {
+                continue;
+            }
+            let rest = &text[at + 7..];
+            if let Some(end) = rest.find('"')
+                && rest[end..].starts_with("\", \"")
+                && is_code(&rest[..end])
+            {
+                found.push(rest[..end].to_string());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_source_error_code_has_a_catalog_entry() {
+        let mut files = vec![];
+        collect_files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let known: HashSet<&str> = known_codes().collect();
+        let mut missing = std::collections::BTreeSet::new();
+        let mut total = 0;
+        for file in files {
+            if file.ends_with("error_guide.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            for code in scan_codes(&text) {
+                total += 1;
+                if !known.contains(code.as_str()) {
+                    missing.insert(format!("{code} ({})", file.display()));
+                }
+            }
+        }
+        assert!(total > 200, "scan looks broken: only {total} codes found");
+        assert!(
+            missing.is_empty(),
+            "codes without catalog entry: {missing:#?}"
+        );
+    }
+
+    #[test]
+    fn catalog_has_no_duplicate_codes_and_complete_text() {
+        let mut seen = HashSet::new();
+        for group in CATALOG {
+            assert!(!group.title.is_empty() && !group.cause.is_empty());
+            assert!(group.next_step.ends_with('.') && group.cause.ends_with('.'));
+            for code in group.codes {
+                assert!(seen.insert(*code), "duplicate catalog code {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_docs_exist() {
+        for group in CATALOG {
+            if !group.doc.is_empty() {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(group.doc);
+                assert!(path.exists(), "missing doc {}", group.doc);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_status_translation() {
+        assert!(
+            windows_status_text(0xC000_0142)
+                .unwrap()
+                .contains("initialize under the sandbox")
+        );
+        // Negative i32 exit codes map to the same status.
+        assert!(windows_status_text(0xC000_0142u32 as i32 as i64).is_some());
+        assert!(
+            windows_status_text(0xC000_0135)
+                .unwrap()
+                .contains("DLL was not found")
+        );
+        assert!(
+            windows_status_text(0xC000_0005)
+                .unwrap()
+                .contains("access violation")
+        );
+        assert!(
+            windows_status_text(0xC000_013A)
+                .unwrap()
+                .contains("terminated")
+        );
+        assert!(
+            windows_status_text(0xC000_0409)
+                .unwrap()
+                .contains("fail-fast")
+        );
+        assert!(
+            windows_status_text(0xC000_00FD)
+                .unwrap()
+                .contains("stack overflow")
+        );
+        assert!(
+            windows_status_text(5)
+                .unwrap()
+                .contains("blocked by the sandbox")
+        );
+        assert_eq!(windows_status_text(1), None);
+        let mut result =
+            crate::ToolResult::ok(serde_json::json!({"exit_code": 0xC000_0142u32 as i32}));
+        assert_eq!(
+            process_exit_note(&result).unwrap(),
+            "exit code 0xC0000142: A program could not initialize under the sandbox (a required DLL failed to start). Run `ww sandbox doctor`."
+        );
+        result.data = serde_json::json!({"exit_code": 0});
+        assert_eq!(process_exit_note(&result), None);
+        assert_eq!(exit_code_hint(0), None);
+        assert_eq!(exit_code_hint(127), Some("The program was not found."));
+    }
+
+    #[test]
+    fn existing_folder_hint_detection_and_rendering() {
+        for stderr in [
+            "error: failed to remove build artifact
+
+Caused by:
+  Access is denied. (os error 5)",
+            "rm: cannot remove 'target': Permission denied",
+            "EPERM: operation not permitted, rmdir 'dist'",
+            "Error: EACCES: permission denied, rename 'build' -> 'old'",
+        ] {
+            assert!(existing_folder_kept(stderr), "{stderr}");
+        }
+        for stderr in [
+            "",
+            "error[E0425]: cannot find value `x` in this scope",
+            "Access is denied. (os error 5) while opening the file",
+            "test result: FAILED. 1 passed; 1 failed",
+        ] {
+            assert!(!existing_folder_kept(stderr), "{stderr}");
+        }
+        let result = crate::ToolResult::ok(
+            serde_json::json!({"exit_code": 101, "hint": HINT_EXISTING_FOLDER_KEPT}),
+        );
+        let note = process_hint_note(&result).unwrap();
+        assert!(
+            note.contains("may not rename or delete it")
+                && note.contains("Delete or rename that folder yourself"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn offline_dependency_hint_detection_and_rendering() {
+        for stderr in [
+            "error: failed to get `serde` as a dependency of package `a v0.1.0`
+
+Caused by:
+  attempting to make an HTTP request, but --offline was specified",
+            "error: no matching package named `serde` found
+location searched: registry `crates-io`
+as a reminder, you're using offline mode (--offline) which can sometimes cause surprising resolution failures",
+            "error: failed to download `serde v1.0.0`
+Caused by: unable to get packages from source, offline",
+            "error: failed to load source for dependency `rand`
+Caused by: offline mode",
+        ] {
+            assert!(dependencies_missing_offline(stderr), "{stderr}");
+        }
+        for stderr in [
+            "",
+            "error[E0425]: cannot find value `x` in this scope",
+            "error: failed to download `serde` (connection reset)",
+            "error: no matching package named `x` found",
+            "test result: FAILED. 1 passed; 1 failed",
+        ] {
+            assert!(!dependencies_missing_offline(stderr), "{stderr}");
+        }
+        let mut result = crate::ToolResult::ok(
+            serde_json::json!({"exit_code": 101, "hint": HINT_DEPENDENCIES_MISSING_OFFLINE}),
+        );
+        assert_eq!(
+            process_hint_note(&result).unwrap(),
+            "Dependencies not downloaded: Builds in the sandbox run offline; the dependencies of this project are not in the cargo cache yet. Run `ww sandbox fetch` in this project folder, then run the command again."
+        );
+        result.data = serde_json::json!({"hint": "unknown"});
+        assert_eq!(process_hint_note(&result), None);
+    }
+
+    #[test]
+    fn cli_rendering_snapshots() {
+        let error = WorkerError::new("sandbox_unavailable", "probe failed");
+        assert_eq!(
+            render_error(&error),
+            "Error [sandbox_unavailable]: Sandbox not available\n  Cause: The process sandbox required by this profile is not set up or failed its probe on this machine.\n  Next step: Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Windows `ww sandbox setup` sets up the process sandbox; or choose a profile that does not need process tools.\n  Details: probe failed\n  See: docs/windows-process-tree-provisioning.md"
+        );
+        let unknown = WorkerError::new("brand_new_code", "something odd");
+        assert_eq!(
+            render_error(&unknown),
+            "Error [brand_new_code]: something odd"
+        );
+        assert_eq!(
+            render_tool_error("path_denied"),
+            "Path not allowed - Use a path inside the workspace; writes are allowed only in the workspace and its private temp directory. [path_denied]"
+        );
+        assert_eq!(render_tool_error("zzz"), "Failed [zzz]");
+        assert_eq!(category("timeout"), ErrorCategory::LimitTime);
+        assert_eq!(category("zzz"), ErrorCategory::Internal);
+        assert_eq!(
+            ErrorCategory::SandboxDeniedNetwork.as_str(),
+            "sandbox_denied_network"
+        );
+    }
+}

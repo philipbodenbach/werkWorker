@@ -25,3 +25,6 @@ api-keys.toml
 # Local Worker runtime data and independent SDK-consumer build output.
 .werk-worker/
 /examples/sdk-consumer/target/
+
+# Prometheus credentials for the exporter (see utils/observability/).
+werkworker-api-key

@@ -1,0 +1,5267 @@
+//! Attaching an existing project folder to the process-tree provisioning (and detaching it).
+//!
+//! Setup creates a fresh workspace with a protected, Low-labelled DACL. An attachment instead
+//! *adds* to the DACL of a folder the user already owns: explicit, inheritable allow entries
+//! (Modify) for the account, the package and the writer group are merged into the existing
+//! DACL (nothing is replaced, nothing is protected), pushed down to every descendant by a
+//! progress walk that never follows reparse points, and followed by explicit deny entries
+//! for the hard-deny list (hooks, tool configuration, secrets). An inheritable Low mandatory
+//! label is added too, because the AppContainer payload runs at Low integrity and the
+//! no-write-up rule would otherwise block every write to existing Medium files.
+//!
+//! Everything is undoable. A journal in the protected provisioning root is flushed BEFORE the
+//! first ACL change: the root identity, the original security descriptor (binary and SDDL),
+//! the entries added and the deny targets. `detach` restores the root's descriptor exactly,
+//! strips only the three sandbox SIDs from descendants and re-owns objects the sandbox created.
+//! Both operations are idempotent and resumable from the journal.
+//!
+//! The manifest and the journal are writable by the host user, so the launch check
+//! (`verify_attachment`) never trusts them alone: it re-reads the real folder (identity, the
+//! three allow entries on the root, the deny entries on every recorded target that exists,
+//! no reparse point).
+use super::deprovision::{
+    Pinned, profile_image_path, read_manifest, validate_manifest, verified_account,
+};
+use super::*;
+use base64::Engine as _;
+
+const JOURNAL_SCHEMA: u32 = 1;
+/// Objects above this need explicit confirmation (the host asks the user).
+pub const CONFIRM_OBJECTS: u64 = 100_000;
+/// Hard limit; larger folders are refused.
+pub const HARD_LIMIT_OBJECTS: u64 = 1_000_000;
+const MAX_DENY_TARGETS: usize = 4000;
+/// Hard-linked files and pre-labelled folders are listed only up to this many.
+const MAX_NOTES: usize = 20;
+const MAX_PRELABELLED: usize = 1000;
+/// The protected-path list of the journal may not grow beyond this (the journal and the shared
+/// manifest are read with a 1 MiB limit; an oversized journal would be unreadable at detach).
+const MAX_DENY_JSON_BYTES: usize = 512 * 1024;
+/// Entries of the deny list shown in the manifest; the journal is the authority.
+const MANIFEST_DENY_SHOWN: usize = 20;
+/// Names the sandbox could create in a subfolder to run code with the user's rights later
+/// (`core.fsmonitor`, hooks, tasks, ww's endpoint): detach never hands such objects over.
+const ARMING_NAMES: [&str; 4] = [".git", ".husky", ".vscode", ".werkworker"];
+const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
+const PROGRESS_EVERY: u64 = 2000;
+
+const DRIVE_FIXED: u32 = 3;
+const FILE_PERSISTENT_ACLS: u32 = 8;
+const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+const OI: u8 = OBJECT_INHERIT_ACE as u8;
+const CI: u8 = CONTAINER_INHERIT_ACE as u8;
+const INH: u8 = INHERITED_ACE as u8;
+const DENY_ACE: u8 = 1;
+/// Write-style rights denied on hook/config trees: write data, append, write EA, write
+/// attributes, delete, change DACL, change owner.
+pub const DENY_WRITE_FILE: u32 = 0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40000 | 0x80000;
+/// Directories additionally deny adding files/subdirectories (same bits) and deleting children.
+pub const DENY_WRITE_DIR: u32 = DENY_WRITE_FILE | 0x40;
+/// Read data, read EA, execute: added for secret files.
+pub const DENY_READ: u32 = 0x1 | 0x8 | 0x20;
+/// Denied on every directory above a protected path (not inherited): delete/rename it, change
+/// its DACL or owner. Creating other files inside stays allowed.
+pub const ANCESTOR_DENY: u32 = 0x10000 | 0x40000 | 0x80000;
+/// Denied (not inherited) on every directory that existed at attach time: the sandbox may not
+/// rename or delete it. Directories it creates itself are unaffected.
+pub const DIR_DENY: u32 = 0x10000;
+
+// ---------------------------------------------------------------------------------------
+// Data model
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentState {
+    Attaching,
+    Attached,
+    Detaching,
+}
+
+/// Manifest entry of one attached folder (informational; verified against the real folder).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attachment {
+    pub id: String,
+    pub path: PathBuf,
+    pub volume_serial: u64,
+    pub file_id: String,
+    /// Relative paths of the deny targets recorded in the journal.
+    #[serde(default)]
+    pub deny_paths: Vec<String>,
+    pub state: AttachmentState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalAce {
+    pub sid: String,
+    pub mask: u32,
+    pub flags: u8,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenyTarget {
+    /// Relative to the attached root, backslash separated.
+    pub path: String,
+    pub dir: bool,
+    /// Secret file: read is denied as well.
+    pub secret: bool,
+}
+impl DenyTarget {
+    pub fn mask(&self) -> u32 {
+        match (self.secret, self.dir) {
+            (true, true) => DENY_WRITE_DIR | DENY_READ,
+            (true, false) => DENY_WRITE_FILE | DENY_READ,
+            (false, true) => DENY_WRITE_DIR,
+            (false, false) => DENY_WRITE_FILE,
+        }
+    }
+    /// Whether the directories above this target are protected from delete/rename too. A
+    /// secret file keeps its own entries wherever it is moved, so it needs no such guard.
+    fn guards_ancestors(&self) -> bool {
+        !(self.secret && !self.dir)
+    }
+}
+
+/// Per-attachment journal `attachment-<id>.json` in the protected provisioning root.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachJournal {
+    pub schema: u32,
+    pub id: String,
+    pub path: PathBuf,
+    pub status: AttachmentState,
+    pub volume_serial: u64,
+    pub file_id: String,
+    pub host_sid: String,
+    pub account_sid: String,
+    pub package_sid: String,
+    pub writer_sid: String,
+    pub original_owner: String,
+    /// Self-relative descriptor (owner, group, DACL) exactly as read before the first change.
+    pub original_descriptor: String,
+    pub original_sddl: String,
+    /// Mandatory-label part (SACL) of the root as read before the first change, as a
+    /// self-relative descriptor in Base64 (empty for journals written before labels existed).
+    #[serde(default)]
+    pub original_label: String,
+    /// The attach added the Low label to the root; detach removes exactly that.
+    #[serde(default)]
+    pub label_added: bool,
+    pub added_aces: Vec<JournalAce>,
+    pub deny_targets: Vec<DenyTarget>,
+    /// Directories this attach created as empty protected placeholders (parents first);
+    /// detach removes them again when they are still empty.
+    #[serde(default)]
+    pub created_placeholders: Vec<String>,
+    /// Folders of the user that already carried their own inheritable Low label (relative
+    /// paths): detach leaves the labels inside them alone.
+    #[serde(default)]
+    pub prelabelled: Vec<String>,
+    /// The directories above protected paths carry the `ANCESTOR_DENY` entries (journals
+    /// written before that existed are not checked for them).
+    #[serde(default)]
+    pub ancestors_denied: bool,
+    /// Every directory that existed at attach time (the root included, except below `node_modules`)
+    /// carries a non-inheritable DELETE deny for the sandbox SIDs (journals written before
+    /// that existed are not accepted at launch).
+    #[serde(default)]
+    pub dirs_delete_denied: bool,
+    pub phase: String,
+    pub objects_total: u64,
+    pub objects_done: u64,
+}
+
+/// Health of one attachment as shown by `ww sandbox list`, status and doctor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentHealth {
+    Attached,
+    Partial,
+    Drift,
+    JournalPending,
+}
+impl AttachmentHealth {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Attached => "attached",
+            Self::Partial => "partial",
+            Self::Drift => "drift",
+            Self::JournalPending => "journal pending",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AttachmentInfo {
+    pub id: String,
+    pub path: PathBuf,
+    pub health: AttachmentHealth,
+    pub detail: String,
+    pub deny_paths: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests make the attach stop at a named point, as a crash would.
+    static CRASH_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn crash_point(name: &str) -> Result<()> {
+    if CRASH_AT.with(std::cell::Cell::get) == Some(name) {
+        return Err(WorkerError::new("attach_failed", "injected crash"));
+    }
+    Ok(())
+}
+#[cfg(not(test))]
+fn crash_point(_name: &str) -> Result<()> {
+    Ok(())
+}
+
+/// What the manifest shows of the deny list: the first few paths and the number of others.
+fn deny_summary(targets: &[DenyTarget]) -> Vec<String> {
+    let mut shown: Vec<String> = targets
+        .iter()
+        .take(MANIFEST_DENY_SHOWN)
+        .map(|t| t.path.clone())
+        .collect();
+    if targets.len() > MANIFEST_DENY_SHOWN {
+        shown.push(format!(
+            "... and {} more",
+            targets.len() - MANIFEST_DENY_SHOWN
+        ));
+    }
+    shown
+}
+
+/// The journal must stay readable: refuse a protected-path list that would not fit.
+#[cfg(test)]
+fn check_deny_budget(targets: &[DenyTarget]) -> Result<()> {
+    check_journal_budget(targets, &[])
+}
+
+/// The variable parts of the journal (protected paths and the user's pre-labelled folders).
+fn check_journal_budget(targets: &[DenyTarget], prelabelled: &[String]) -> Result<()> {
+    let size = serde_json::to_vec_pretty(targets).map_or(usize::MAX, |bytes| bytes.len())
+        + serde_json::to_vec_pretty(prelabelled).map_or(usize::MAX, |bytes| bytes.len());
+    if size > MAX_DENY_JSON_BYTES {
+        return Err(refuse(
+            "The folder has too many protected paths to record them safely; attach a smaller folder or narrow the --deny-file list",
+        ));
+    }
+    Ok(())
+}
+
+fn refuse(message: impl Into<String>) -> WorkerError {
+    WorkerError::new("attach_refused", message.into())
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 12
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn journal_name(id: &str) -> String {
+    format!("attachment-{id}.json")
+}
+
+// ---------------------------------------------------------------------------------------
+// Deny list
+// ---------------------------------------------------------------------------------------
+
+/// What the sandbox may not touch inside an attached folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DenyList {
+    /// Relative paths (directories or files) that become write-protected.
+    pub write: Vec<String>,
+    /// The built-in protected paths: they match at EVERY depth (`projA\.git`,
+    /// `x\.github\workflows`), and the missing ones at the root are created as placeholders.
+    pub nested: Vec<String>,
+    /// File-name patterns (`prefix*` or `*suffix` or exact) of existing files that become
+    /// unreadable and unwritable at any depth.
+    pub secret: Vec<String>,
+}
+impl Default for DenyList {
+    fn default() -> Self {
+        let builtin: Vec<String> = [
+            ".git",
+            ".werkworker",
+            ".vscode",
+            ".husky",
+            r".github\workflows",
+        ]
+        .map(String::from)
+        .to_vec();
+        Self {
+            write: builtin.clone(),
+            nested: builtin,
+            secret: [".env*", "*.pem", "*.key"].map(String::from).to_vec(),
+        }
+    }
+}
+impl DenyList {
+    /// The default list plus the lines of a project list. Lines: `write <relative path>`,
+    /// `secret <file name pattern>`, or just a path (= write). `#` starts a comment.
+    pub fn parse_extension(text: &str) -> Result<Self> {
+        let mut list = Self::default();
+        let mut count = 0;
+        for (number, raw) in text.lines().enumerate() {
+            let number = number + 1;
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            count += 1;
+            if count > 200 {
+                return Err(refuse("The deny list has more than 200 entries"));
+            }
+            let (kind, value) = match line.split_once(char::is_whitespace) {
+                Some(("write", rest)) => ("write", rest.trim()),
+                Some(("secret", rest)) => ("secret", rest.trim()),
+                _ => ("write", line),
+            };
+            if value.is_empty() || value.len() > 200 {
+                return Err(refuse(format!("Invalid deny list entry on line {number}")));
+            }
+            if kind == "secret" {
+                let body = value.trim_matches('*');
+                let stars = value.matches('*').count();
+                let edge_only = value
+                    .char_indices()
+                    .filter(|(_, c)| *c == '*')
+                    .all(|(i, _)| i == 0 || i == value.len() - 1);
+                if body.is_empty()
+                    || stars > 1
+                    || !edge_only
+                    || body.contains(['\\', '/', ':', '?', '"', '<', '>', '|'])
+                {
+                    return Err(refuse(format!(
+                        "Line {number}: a secret pattern is a file name with at most one * at its start or end"
+                    )));
+                }
+                if !list.secret.iter().any(|s| s.eq_ignore_ascii_case(value)) {
+                    list.secret.push(value.to_owned());
+                }
+            } else {
+                // The elevated tool may read this file: errors name the line, never its text.
+                let normalized = normalize_relative(value).map_err(|_| {
+                    refuse(format!(
+                        "Line {number}: a protected path must be relative, without .., wildcards or drive letters"
+                    ))
+                })?;
+                if !list
+                    .write
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&normalized))
+                {
+                    list.write.push(normalized);
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn from_file(path: Option<&Path>) -> Result<Self> {
+        match path {
+            None => Ok(Self::default()),
+            Some(path) => {
+                let metadata = std::fs::symlink_metadata(path)?;
+                if !metadata.is_file() || metadata.len() > 64 * 1024 {
+                    return Err(refuse("The deny list must be a text file below 64 KiB"));
+                }
+                Self::parse_extension(&std::fs::read_to_string(path)?)
+            }
+        }
+    }
+
+    /// Whether a path relative to the attached folder ends in one of the built-in protected
+    /// paths (compared per component, ignoring case).
+    fn nested_match(&self, relative: &str) -> bool {
+        let text = relative.as_bytes();
+        self.nested.iter().any(|pattern| {
+            let p = pattern.as_bytes();
+            text.len() >= p.len()
+                && text[text.len() - p.len()..].eq_ignore_ascii_case(p)
+                && (text.len() == p.len() || text[text.len() - p.len() - 1] == b'\\')
+        })
+    }
+
+    /// The deny target for a protected path. ww's own `.werkworker` folder (API key,
+    /// endpoint) is host-only configuration: unreadable for the sandbox too.
+    fn target_for(relative: &str, dir: bool) -> DenyTarget {
+        let hidden = relative
+            .rsplit('\\')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".werkworker"));
+        DenyTarget {
+            path: relative.to_owned(),
+            dir,
+            secret: hidden,
+        }
+    }
+
+    fn secret_matches(&self, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        self.secret.iter().any(|pattern| {
+            let p = pattern.to_ascii_lowercase();
+            match (p.strip_prefix('*'), p.strip_suffix('*')) {
+                (Some(suffix), _) => lower.ends_with(suffix),
+                (_, Some(prefix)) => lower.starts_with(prefix),
+                _ => lower == p,
+            }
+        })
+    }
+}
+
+/// A relative path with backslash separators and no escape, drive, device or wildcard.
+fn normalize_relative(value: &str) -> Result<String> {
+    let mut parts = Vec::new();
+    for part in value.split(['/', '\\']) {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains([':', '*', '?', '"', '<', '>', '|', '\0'])
+            || part.ends_with(['.', ' '])
+        {
+            return Err(refuse(format!(
+                "Deny list path must be relative, without .., wildcards or drive letters: {value}"
+            )));
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err(refuse("Empty deny list path"));
+    }
+    Ok(parts.join("\\"))
+}
+
+// ---------------------------------------------------------------------------------------
+// Paths and validation
+// ---------------------------------------------------------------------------------------
+
+/// Lower-case comparison form without the verbatim prefix and trailing separator.
+fn norm(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.trim_end_matches('\\').to_lowercase()
+}
+fn under(path: &str, base: &str) -> bool {
+    !base.is_empty() && (path == base || path.starts_with(&format!("{base}\\")))
+}
+/// Drive-letter form for display and storage (`\\?\C:\x` -> `C:\x`).
+fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Places an attachment must stay away from (all compared case-insensitively).
+#[derive(Clone, Debug, Default)]
+pub struct Locations {
+    pub user_profile: Option<PathBuf>,
+    pub app_data: Vec<PathBuf>,
+    pub system: Vec<PathBuf>,
+    /// Provisioning root, private temp, toolchains, the sandbox profile.
+    pub sandbox: Vec<PathBuf>,
+    pub primary_workspace: Option<PathBuf>,
+    pub attached: Vec<PathBuf>,
+}
+impl Locations {
+    /// Environment of the host user plus what the manifest names.
+    pub fn from_manifest(
+        manifest: &ProvisionManifest,
+        root: &Path,
+        host_profile: Option<PathBuf>,
+    ) -> Self {
+        let user_profile =
+            host_profile.or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+        let mut app_data: Vec<PathBuf> = ["APPDATA", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
+            .collect();
+        if let Some(profile) = &user_profile {
+            app_data.push(profile.join("AppData"));
+        }
+        let mut system = Vec::new();
+        for variable in [
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "ProgramData",
+        ] {
+            if let Some(path) = std::env::var_os(variable) {
+                system.push(PathBuf::from(path));
+            }
+        }
+        let mut sandbox = vec![root.to_path_buf(), manifest.private_temp.clone()];
+        sandbox.extend(manifest.toolchain_roots.iter().cloned());
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        sandbox.push(PathBuf::from(format!(
+            "{drive}\\Users\\{}",
+            manifest.username
+        )));
+        Self {
+            user_profile,
+            app_data,
+            system,
+            sandbox,
+            primary_workspace: Some(manifest.workspace.clone()),
+            attached: manifest
+                .attachments
+                .iter()
+                .map(|a| a.path.clone())
+                .collect(),
+        }
+    }
+}
+
+/// Pure refusal rules on the canonical path (decisions 6 and 7).
+pub fn check_location(dir: &Path, locations: &Locations) -> Result<()> {
+    let text = dir.to_string_lossy().replace('/', "\\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
+    let bytes = text.as_bytes();
+    if text.starts_with(r"\\") || text.to_ascii_lowercase().starts_with(r"unc\") {
+        return Err(refuse("Network (UNC) folders cannot be attached"));
+    }
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err(refuse("Only a folder on a local drive can be attached"));
+    }
+    let path = norm(dir);
+    if path.trim_end_matches('\\').len() <= 2 || !path[3..].chars().any(|c| c != '\\') {
+        return Err(refuse("A drive root cannot be attached"));
+    }
+    let components: Vec<&str> = path.split('\\').collect();
+    let dangerous = [".ssh", ".aws", ".gnupg"];
+    if components.iter().any(|c| dangerous.contains(c)) {
+        return Err(refuse(
+            "Folders named .ssh, .aws or .gnupg (and everything below them) hold credentials and cannot be attached",
+        ));
+    }
+    if components.contains(&"user data")
+        || path.contains(r"\mozilla\firefox")
+        || path.contains(r"\.mozilla")
+    {
+        return Err(refuse("Browser profile folders cannot be attached"));
+    }
+    if let Some(profile) = &locations.user_profile {
+        let profile = norm(profile);
+        if path == profile {
+            return Err(refuse(
+                "Your user profile folder itself cannot be attached; attach a project folder inside it",
+            ));
+        }
+        for hidden in ["appdata", ".ssh", ".aws", ".gnupg"] {
+            if under(&path, &format!("{profile}\\{hidden}")) {
+                return Err(refuse(format!(
+                    "Folders below {hidden} in your profile cannot be attached"
+                )));
+            }
+        }
+        if under(&profile, &path) {
+            return Err(refuse("This folder contains your user profile folder"));
+        }
+    }
+    for app_data in &locations.app_data {
+        let app_data = norm(app_data);
+        if under(&path, &app_data) || under(&app_data, &path) {
+            return Err(refuse(
+                "AppData cannot be attached or contained in an attachment",
+            ));
+        }
+    }
+    for system in &locations.system {
+        let system = norm(system);
+        if under(&path, &system) || under(&system, &path) {
+            return Err(refuse(
+                "Windows, Program Files and ProgramData cannot be attached or contained in an attachment",
+            ));
+        }
+    }
+    for sandbox in &locations.sandbox {
+        let sandbox = norm(sandbox);
+        if under(&path, &sandbox) || under(&sandbox, &path) {
+            return Err(refuse(
+                "The sandbox's own folders (runtime, profile, temp, toolchains) cannot be attached",
+            ));
+        }
+    }
+    for other in locations
+        .primary_workspace
+        .iter()
+        .chain(&locations.attached)
+    {
+        let other = norm(other);
+        if under(&path, &other) || under(&other, &path) {
+            return Err(refuse(
+                "This folder overlaps the sandbox workspace or another attached folder",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Local fixed NTFS volume with ACL support.
+fn check_volume(dir: &Path) -> Result<()> {
+    let text = plain(dir).to_string_lossy().into_owned();
+    let root = format!("{}\\", &text[..2]);
+    let root = wide(&root)?;
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+        return Err(refuse(
+            "Only folders on a local fixed drive can be attached (not network, removable or mapped drives)",
+        ));
+    }
+    let mut name = [0u16; 64];
+    let mut flags = 0u32;
+    if unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } == 0
+    {
+        return Err(last("Read volume information"));
+    }
+    let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    let file_system = String::from_utf16_lossy(&name[..end]);
+    if !file_system.eq_ignore_ascii_case("NTFS") || flags & FILE_PERSISTENT_ACLS == 0 {
+        return Err(refuse(format!(
+            "The drive uses {file_system}; attaching needs NTFS with access control lists"
+        )));
+    }
+    Ok(())
+}
+
+const CLOUD_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE;
+
+// ---------------------------------------------------------------------------------------
+// Preflight
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Preflight {
+    pub directories: u64,
+    pub files: u64,
+    /// Reparse points (junctions, links): counted, never followed or changed.
+    pub links: u64,
+    pub placeholders: u64,
+    /// Files with more than one hard link: never modified (their security descriptor is
+    /// shared with the other names).
+    pub hardlinks_skipped: u64,
+    /// Up to `MAX_NOTES` of them, relative to the folder.
+    pub hardlink_files: Vec<String>,
+    /// Missing protected directories attach creates (empty, protected), parents first.
+    pub to_create: Vec<String>,
+    /// Folders that already carry the user's own inheritable Low label (relative).
+    pub prelabelled: Vec<String>,
+    pub deny: Vec<DenyTarget>,
+    pub warnings: Vec<String>,
+}
+impl Preflight {
+    pub fn objects(&self) -> u64 {
+        self.directories + self.files + self.links
+    }
+}
+
+fn is_link(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Number of names (hard links) of the file behind an open handle.
+fn link_count(file: &File) -> Result<u32> {
+    let mut info: FILE_STANDARD_INFO = unsafe { zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(last("Read link count"));
+    }
+    Ok(info.NumberOfLinks)
+}
+
+/// Link count of a path without following reparse points (`None` when it cannot be read).
+fn path_link_count(path: &Path) -> Option<u32> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    link_count(&file).ok()
+}
+
+const HARD_LINK_NOTE: &str = "not writable by the sandbox (hard link)";
+const PLACEHOLDER_NOTE: &str = "placeholder, removed on detach if empty";
+
+/// The missing directories (parents first) of a protected path below `root`, or `None` when
+/// something that is not a plain directory is in the way.
+fn missing_chain(root: &Path, relative: &str) -> Option<Vec<String>> {
+    let mut missing = Vec::new();
+    let mut current = root.to_path_buf();
+    let mut sofar = String::new();
+    for part in relative.split('\\') {
+        current.push(part);
+        if !sofar.is_empty() {
+            sofar.push('\\');
+        }
+        sofar.push_str(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(m) if m.is_dir() && !is_link(m.file_attributes()) => {
+                if !missing.is_empty() {
+                    return None;
+                }
+            }
+            Ok(_) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(sofar.clone());
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(missing)
+}
+
+/// Counts the objects below `root` and finds the deny targets. Reads only; never follows
+/// reparse points; stops with `attach_too_large` above the hard limit.
+pub fn preflight_tree(
+    root: &Path,
+    deny: &DenyList,
+    on_progress: &mut dyn FnMut(u64),
+) -> Result<Preflight> {
+    let mut result = Preflight::default();
+    // (directory, inside a protected directory that is already a target)
+    let mut pending = vec![(root.to_path_buf(), false, false)];
+    let mut secrets = Vec::new();
+    let mut nested = Vec::new();
+    while let Some((dir, inside, in_modules)) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            let attributes = metadata.file_attributes();
+            if attributes & CLOUD_ATTRIBUTES != 0 {
+                result.placeholders += 1;
+            }
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .ok()
+                .map(|r| r.to_string_lossy().into_owned());
+            if is_link(attributes) {
+                result.links += 1;
+            } else if metadata.is_dir() {
+                result.directories += 1;
+                if let Some(relative) = &relative
+                    && open_object(&path, false)
+                        .and_then(|dir| read_label(&dir))
+                        .is_ok_and(|label| {
+                            label.aces.iter().any(|a| {
+                                is_low_label(a) && !a.inherited() && a.flags & (OI | CI) != 0
+                            })
+                        })
+                {
+                    if result.prelabelled.len() >= MAX_PRELABELLED {
+                        return Err(refuse(
+                            "The folder has too many sub-folders with their own Low integrity label",
+                        ));
+                    }
+                    result.prelabelled.push(relative.clone());
+                }
+                let mut child_inside = inside;
+                if let Some(relative) = &relative
+                    && !inside
+                    && !in_modules
+                    && deny.nested_match(relative)
+                {
+                    nested.push(DenyList::target_for(relative, true));
+                    child_inside = true;
+                }
+                let child_modules = in_modules
+                    || entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("node_modules");
+                pending.push((path, child_inside, child_modules));
+            } else {
+                result.files += 1;
+                if path_link_count(&path).is_some_and(|n| n > 1) {
+                    result.hardlinks_skipped += 1;
+                    if let Some(relative) = &relative
+                        && result.hardlink_files.len() < MAX_NOTES
+                    {
+                        result.hardlink_files.push(relative.clone());
+                    }
+                } else if let Some(relative) = &relative {
+                    if !inside && !in_modules && deny.nested_match(relative) {
+                        nested.push(DenyList::target_for(relative, false));
+                    }
+                    if deny.secret_matches(&entry.file_name().to_string_lossy()) {
+                        secrets.push(DenyTarget {
+                            path: relative.clone(),
+                            dir: false,
+                            secret: true,
+                        });
+                    }
+                }
+            }
+            let total = result.objects();
+            if total > HARD_LIMIT_OBJECTS {
+                return Err(WorkerError::new(
+                    "attach_too_large",
+                    format!(
+                        "The folder has more than {HARD_LIMIT_OBJECTS} files and folders; attach a smaller project folder"
+                    ),
+                ));
+            }
+            if total.is_multiple_of(PROGRESS_EVERY) {
+                on_progress(total);
+            }
+        }
+    }
+    on_progress(result.objects());
+    if result.placeholders > 0 {
+        return Err(refuse(format!(
+            "{} files are cloud placeholders (OneDrive and similar) that are not stored locally; make the folder available offline or choose another folder",
+            result.placeholders
+        )));
+    }
+    if result.hardlinks_skipped > 0 {
+        for relative in &result.hardlink_files {
+            result
+                .warnings
+                .push(format!("{relative}: {HARD_LINK_NOTE}"));
+        }
+        if result.hardlinks_skipped > result.hardlink_files.len() as u64 {
+            result.warnings.push(format!(
+                "{} more files: {HARD_LINK_NOTE}",
+                result.hardlinks_skipped - result.hardlink_files.len() as u64
+            ));
+        }
+    }
+    // Write-protected paths at the root (links are never touched); the built-in ones are
+    // also found at every depth by the walk above.
+    let mut seen = std::collections::HashSet::new();
+    for relative in &deny.write {
+        let path = root.join(relative);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if is_link(m.file_attributes()) => result.warnings.push(format!(
+                "{relative} is a link: NOT protected (it cannot be changed; the sandbox cannot reach through it either)"
+            )),
+            Ok(m) => {
+                if seen.insert(relative.to_ascii_lowercase()) {
+                    result
+                        .deny
+                        .push(DenyList::target_for(relative, m.is_dir()));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    nested.sort_by(|a, b| a.path.cmp(&b.path));
+    for target in nested {
+        if seen.insert(target.path.to_ascii_lowercase()) {
+            result.deny.push(target);
+        }
+    }
+    // Missing built-in paths at the root become empty protected directories: otherwise the
+    // sandbox could create them itself (a `.git\config` with `core.fsmonitor` runs on the
+    // next `git status`; a `.werkworker\werk-config.json` redirects ww's endpoint).
+    for relative in &deny.nested {
+        let Some(chain) = missing_chain(root, relative) else {
+            if relative.contains('\\') {
+                result.warnings.push(format!(
+                    "{relative}: something that is not a plain folder is in the way, so this path is NOT protected"
+                ));
+            }
+            continue;
+        };
+        if chain.is_empty() {
+            continue;
+        }
+        for dir in chain {
+            if !result.to_create.contains(&dir) {
+                result.warnings.push(format!("{dir}: {PLACEHOLDER_NOTE}"));
+                result.to_create.push(dir);
+            }
+        }
+        if seen.insert(relative.to_ascii_lowercase()) {
+            result.deny.push(DenyList::target_for(relative, true));
+        }
+    }
+    secrets.sort_by(|a, b| a.path.cmp(&b.path));
+    result.deny.extend(secrets);
+    if result.deny.len() > MAX_DENY_TARGETS {
+        let secret_files = result.deny.iter().filter(|t| t.secret && !t.dir).count();
+        return Err(refuse(if secret_files * 2 > result.deny.len() {
+            format!("More than {MAX_DENY_TARGETS} protected files; narrow the secret patterns")
+        } else {
+            format!(
+                "More than {MAX_DENY_TARGETS} protected paths (nested .git, .github\\workflows, .vscode, .husky or .werkworker folders); attach a smaller folder"
+            )
+        }));
+    }
+    check_journal_budget(&result.deny, &result.prelabelled)?;
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------------------
+// Security descriptor primitives
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Ace {
+    bytes: Vec<u8>,
+    kind: u8,
+    flags: u8,
+    mask: u32,
+    /// Principal of allow/deny entries; empty for other entry kinds.
+    sid: String,
+}
+impl Ace {
+    fn inherited(&self) -> bool {
+        self.flags & INH != 0
+    }
+    fn explicit_deny(&self) -> bool {
+        self.kind == DENY_ACE && !self.inherited()
+    }
+    fn new(kind: u8, flags: u8, mask: u32, sid: &str) -> Result<Self> {
+        let parsed = parse_sid(sid)?;
+        let length = unsafe { GetLengthSid(parsed.0) } as usize;
+        let size = 8 + length;
+        let mut bytes = vec![0u8; size];
+        bytes[0] = kind;
+        bytes[1] = flags;
+        bytes[2..4].copy_from_slice(&(size as u16).to_le_bytes());
+        bytes[4..8].copy_from_slice(&mask.to_le_bytes());
+        bytes[8..]
+            .copy_from_slice(unsafe { std::slice::from_raw_parts(parsed.0.cast::<u8>(), length) });
+        Ok(Self {
+            bytes,
+            kind,
+            flags,
+            mask,
+            sid: sid.to_owned(),
+        })
+    }
+}
+
+struct Security {
+    /// Owner, group and DACL as one self-relative descriptor.
+    bytes: Vec<u8>,
+    owner: String,
+    control: u16,
+    revision: u8,
+    /// `None` for a NULL DACL (everyone has full access).
+    aces: Option<Vec<Ace>>,
+}
+
+fn read_security(file: &File) -> Result<Security> {
+    let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
+    status("Read folder security", unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        )
+    })?;
+    let _sd = Local(sd);
+    let length = unsafe { GetSecurityDescriptorLength(sd) } as usize;
+    let bytes = unsafe { std::slice::from_raw_parts(sd.cast::<u8>(), length) }.to_vec();
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+        return Err(last("Read descriptor control"));
+    }
+    let owner = sid_text(owner)?;
+    let mut acl_revision = ACL_REVISION as u8;
+    let aces = if dacl.is_null() {
+        None
+    } else {
+        acl_revision = unsafe { (*dacl).AclRevision };
+        let mut list = Vec::new();
+        for index in 0..unsafe { (*dacl).AceCount } as u32 {
+            let mut ace = null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(last("Read ACE"));
+            }
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            let raw =
+                unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), header.AceSize as usize) }
+                    .to_vec();
+            let (mask, sid) = if header.AceType <= DENY_ACE {
+                let entry = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                (
+                    entry.Mask,
+                    sid_text(std::ptr::addr_of!(entry.SidStart).cast_mut().cast())?,
+                )
+            } else {
+                (0, String::new())
+            };
+            list.push(Ace {
+                bytes: raw,
+                kind: header.AceType,
+                flags: header.AceFlags,
+                mask,
+                sid,
+            });
+        }
+        Some(list)
+    };
+    Ok(Security {
+        bytes,
+        owner,
+        control,
+        revision: acl_revision,
+        aces,
+    })
+}
+
+fn build_acl_bytes(aces: &[Ace], revision: u8) -> Result<Vec<u32>> {
+    let size = 8 + aces.iter().map(|a| a.bytes.len()).sum::<usize>();
+    let mut buffer = vec![0u32; size.div_ceil(4) + 1];
+    let acl = buffer.as_mut_ptr().cast::<ACL>();
+    if unsafe { InitializeAcl(acl, (buffer.len() * 4) as u32, revision as u32) } == 0 {
+        return Err(last("Build ACL"));
+    }
+    for ace in aces {
+        if unsafe {
+            AddAce(
+                acl,
+                revision as u32,
+                u32::MAX,
+                ace.bytes.as_ptr().cast(),
+                ace.bytes.len() as u32,
+            )
+        } == 0
+        {
+            return Err(last("Add ACE"));
+        }
+    }
+    Ok(buffer)
+}
+
+/// Replace one object's DACL (and optionally its owner) WITHOUT propagating to children and
+/// without changing the protected/auto-inherited state.
+fn write_dacl(
+    file: &File,
+    aces: &[Ace],
+    control: u16,
+    revision: u8,
+    owner: Option<&str>,
+) -> Result<()> {
+    let acl = build_acl_bytes(aces, revision)?;
+    let owner_sid = owner.map(parse_sid).transpose()?;
+    let mut descriptor: SECURITY_DESCRIPTOR = unsafe { zeroed() };
+    let psd = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+    if unsafe { InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION) } == 0
+        || unsafe { SetSecurityDescriptorDacl(psd, 1, acl.as_ptr().cast(), 0) } == 0
+    {
+        return Err(last("Build descriptor"));
+    }
+    let wanted = control & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED);
+    let request = if wanted & SE_DACL_AUTO_INHERITED != 0 {
+        SE_DACL_AUTO_INHERIT_REQ
+    } else {
+        0
+    };
+    let interest = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+    if unsafe { SetSecurityDescriptorControl(psd, interest, wanted | request) } == 0 {
+        return Err(last("Set descriptor control"));
+    }
+    let mut information = DACL_SECURITY_INFORMATION
+        | if wanted & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+    if let Some(sid) = &owner_sid {
+        if unsafe { SetSecurityDescriptorOwner(psd, sid.0, 0) } == 0 {
+            return Err(last("Set descriptor owner"));
+        }
+        information |= OWNER_SECURITY_INFORMATION;
+    }
+    if unsafe { SetKernelObjectSecurity(file.as_raw_handle(), information, psd) } == 0 {
+        return Err(last("Write folder security"));
+    }
+    Ok(())
+}
+
+/// AdjustTokenPrivileges reports success even when the privilege is not held; only the last
+/// error tells.
+fn privilege_enabled(adjusted: bool, last_error: u32) -> bool {
+    adjusted && last_error == 0
+}
+
+/// Enables backup and restore privileges (they let the elevated token open and change any
+/// object of the folder the user owns, and create objects owned by the user). Returns whether
+/// SeRestorePrivilege is really enabled.
+fn enable_privileges() -> bool {
+    let mut token = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let mut restore = false;
+    for name in ["SeRestorePrivilege", "SeBackupPrivilege"] {
+        if let Ok(wide_name) = wide(name) {
+            let mut privileges: TOKEN_PRIVILEGES = unsafe { zeroed() };
+            privileges.PrivilegeCount = 1;
+            privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if unsafe {
+                LookupPrivilegeValueW(
+                    null(),
+                    wide_name.as_ptr(),
+                    &mut privileges.Privileges[0].Luid,
+                )
+            } != 0
+            {
+                let adjusted = unsafe {
+                    SetLastError(0);
+                    AdjustTokenPrivileges(token, 0, &privileges, 0, null_mut(), null_mut())
+                } != 0;
+                let error = unsafe { GetLastError() };
+                if name == "SeRestorePrivilege" {
+                    restore = privilege_enabled(adjusted, error);
+                }
+            }
+        }
+    }
+    unsafe {
+        CloseHandle(token);
+    }
+    restore
+}
+
+/// The elevated operation a [`Context::administrator`] is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Elevated {
+    Attach,
+    Detach,
+}
+
+/// Only attach strictly needs SeRestorePrivilege (it gives new placeholders a foreign owner).
+/// Detach is the documented rollback and stays best effort: re-owning problems are reported
+/// per object instead of blocking it.
+fn require_privilege(operation: Elevated, restore_enabled: bool) -> Result<()> {
+    if operation == Elevated::Attach && !restore_enabled {
+        return Err(WorkerError::new(
+            "attach_privilege",
+            "The administrator token lacks the restore privilege (SeRestorePrivilege), which attaching needs to give new folders to your account",
+        ));
+    }
+    Ok(())
+}
+
+/// Opens an object without following a final reparse point.
+fn open_object(path: &Path, write: bool) -> Result<File> {
+    Ok(OpenOptions::new()
+        .access_mode(
+            READ_CONTROL | FILE_READ_ATTRIBUTES | if write { WRITE_DAC | WRITE_OWNER } else { 0 },
+        )
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?)
+}
+
+fn identity(file: &File) -> Result<(u64, String)> {
+    let mut info: FILE_ID_INFO = unsafe { zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(last("Read folder identity"));
+    }
+    let id: String = info
+        .FileId
+        .Identifier
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((info.VolumeSerialNumber, id))
+}
+
+fn final_path(file: &File) -> Option<String> {
+    let mut buffer = vec![0u16; 4096];
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            0,
+        )
+    } as usize;
+    (n > 0 && n < buffer.len()).then(|| norm(Path::new(&String::from_utf16_lossy(&buffer[..n]))))
+}
+
+fn sddl_of(descriptor: &[u8]) -> Result<String> {
+    let mut aligned = vec![0u64; descriptor.len().div_ceil(8)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            descriptor.as_ptr(),
+            aligned.as_mut_ptr().cast(),
+            descriptor.len(),
+        );
+    }
+    let mut text = null_mut();
+    if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            aligned.as_mut_ptr().cast(),
+            SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut text,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(last("Format descriptor"));
+    }
+    let _memory = Local(text.cast());
+    let mut length = 0;
+    unsafe {
+        while *text.add(length) != 0 {
+            length += 1;
+        }
+    }
+    Ok(String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(text, length)
+    }))
+}
+
+// ---------------------------------------------------------------------------------------
+// ACE list rules (canonical order: explicit deny, explicit allow, inherited deny, inherited allow)
+// ---------------------------------------------------------------------------------------
+
+fn has_ace(aces: &[Ace], kind: u8, sid: &str, mask: u32, explicit: Option<bool>) -> bool {
+    aces.iter().any(|a| {
+        a.kind == kind
+            && a.sid == sid
+            && a.mask & mask == mask
+            && explicit.is_none_or(|e| e != a.inherited())
+    })
+}
+fn insert_explicit_deny(aces: &mut Vec<Ace>, ace: Ace) {
+    let at = aces
+        .iter()
+        .position(|a| !a.explicit_deny())
+        .unwrap_or(aces.len());
+    aces.insert(at, ace);
+}
+fn insert_explicit_allow(aces: &mut Vec<Ace>, ace: Ace) {
+    let at = aces.iter().position(Ace::inherited).unwrap_or(aces.len());
+    aces.insert(at, ace);
+}
+fn insert_inherited_deny(aces: &mut Vec<Ace>, ace: Ace) {
+    let at = aces
+        .iter()
+        .position(|a| a.inherited() && a.kind == 0)
+        .unwrap_or(aces.len());
+    aces.insert(at, ace);
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxSids {
+    pub host: String,
+    pub account: String,
+    pub package: String,
+    pub writer: String,
+}
+impl SandboxSids {
+    fn all(&self) -> [&str; 3] {
+        [&self.account, &self.package, &self.writer]
+    }
+    fn from_manifest(manifest: &ProvisionManifest) -> Self {
+        Self {
+            host: manifest.host_sid.clone(),
+            account: manifest.user_sid.clone(),
+            package: manifest.appcontainer_sid.clone(),
+            writer: manifest.writer_sid.clone(),
+        }
+    }
+}
+
+/// Whether an object owned by `owner` must be handed back to the host after detaching.
+pub fn needs_reown(owner: &str, sids: &SandboxSids) -> bool {
+    sids.all().contains(&owner) && owner != sids.host
+}
+
+// ---------------------------------------------------------------------------------------
+// Context, journal and manifest persistence
+// ---------------------------------------------------------------------------------------
+
+/// Everything the operations need from the (privileged) environment; tests build it with
+/// synthetic SIDs and temporary folders.
+pub struct Context {
+    /// Protected provisioning root (holds the manifest and the journals).
+    pub root: PathBuf,
+    pub sids: SandboxSids,
+    pub locations: Locations,
+    /// SDDL of the journal and manifest files (host-only).
+    pub trusted_sddl: String,
+    /// Keeps the provisioning root pinned for the operation.
+    _pin: Option<Pinned>,
+}
+
+fn trusted_for(host: &str) -> String {
+    format!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{host})")
+}
+
+impl Context {
+    /// Test and library constructor: no privileged verification.
+    pub fn new(
+        root: PathBuf,
+        sids: SandboxSids,
+        locations: Locations,
+        trusted_sddl: String,
+    ) -> Self {
+        Self {
+            root,
+            sids,
+            locations,
+            trusted_sddl,
+            _pin: None,
+        }
+    }
+
+    /// The elevated path: administrator token, pinned trusted root, a complete manifest whose
+    /// account and group still resolve to the manifest SIDs.
+    fn administrator(provisioning_root: &Path, operation: Elevated) -> Result<Self> {
+        require_administrator()?;
+        require_privilege(operation, enable_privileges())?;
+        let pin = Pinned::open(provisioning_root, "provisioning root")?;
+        pin.require_trusted_owner()?;
+        let (manifest, name) = read_manifest(&pin.path)?;
+        if name != "provisioning.json" {
+            return Err(refuse(
+                "The provisioning is incomplete (provisioning.pending); attaching needs a finished setup",
+            ));
+        }
+        Self::from_verified(pin, &manifest)
+    }
+
+    pub(super) fn from_verified(pin: Pinned, manifest: &ProvisionManifest) -> Result<Self> {
+        validate_manifest(manifest, false)?;
+        let writer = appcontainer::writer_name(&manifest.username)?;
+        if !verified_account(&manifest.username, &manifest.user_sid, "Account")?
+            || !verified_account(&writer, &manifest.writer_sid, "Group")?
+        {
+            return Err(refuse(
+                "The sandbox account or its writer group no longer exists; run `ww sandbox remove`",
+            ));
+        }
+        let host_profile = profile_image_path(&manifest.host_sid).ok().flatten();
+        Ok(Self {
+            root: pin.path.clone(),
+            sids: SandboxSids::from_manifest(manifest),
+            locations: Locations::from_manifest(manifest, &pin.path, host_profile),
+            trusted_sddl: trusted_for(&manifest.host_sid),
+            _pin: Some(pin),
+        })
+    }
+
+    /// For `--deprovision`: the provisioning root is already pinned there and the account and
+    /// group were verified by its verification phase.
+    pub(super) fn from_verified_for_removal(
+        pin: &Pinned,
+        manifest: &ProvisionManifest,
+    ) -> Result<Self> {
+        enable_privileges();
+        let host_profile = profile_image_path(&manifest.host_sid).ok().flatten();
+        Ok(Self::new(
+            pin.path.clone(),
+            SandboxSids::from_manifest(manifest),
+            Locations::from_manifest(manifest, &pin.path, host_profile),
+            trusted_for(&manifest.host_sid),
+        ))
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.root.join("provisioning.json")
+    }
+
+    fn journal_path(&self, id: &str) -> PathBuf {
+        self.root.join(journal_name(id))
+    }
+
+    /// Flush the journal (temporary file with the host-only ACL, then an atomic rename).
+    fn write_journal(&self, journal: &AttachJournal) -> Result<()> {
+        write_trusted(
+            &self.journal_path(&journal.id),
+            &serde_json::to_vec_pretty(journal).map_err(|e| fail(e.to_string()))?,
+            &self.trusted_sddl,
+        )
+    }
+
+    fn find_journal(&self, canonical: &Path) -> Result<Option<AttachJournal>> {
+        let wanted = norm(canonical);
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("attachment-") && name.ends_with(".json")) {
+                continue;
+            }
+            let Ok(journal) = read_journal_file(&entry.path()) else {
+                continue;
+            };
+            if norm(&journal.path) == wanted {
+                return Ok(Some(journal));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Rewrites `provisioning.json` (the manifest is host-writable data; the new file gets
+    /// the same protected ACL and replaces the old one atomically).
+    fn update_manifest(&self, change: impl FnOnce(&mut ProvisionManifest)) -> Result<()> {
+        let path = self.manifest_path();
+        let bytes = std::fs::read(&path)?;
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(fail("Oversized provisioning manifest"));
+        }
+        let mut manifest: ProvisionManifest = serde_json::from_slice(&bytes)
+            .map_err(|e| fail(format!("Invalid provisioning manifest: {e}")))?;
+        change(&mut manifest);
+        manifest.schema_version = SCHEMA;
+        write_trusted(
+            &path,
+            &serde_json::to_vec_pretty(&manifest).map_err(|e| fail(e.to_string()))?,
+            &self.trusted_sddl,
+        )
+    }
+
+    /// A running host holds the manifest open without delete sharing.
+    fn ensure_manifest_free(&self) -> Result<()> {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(self.manifest_path())
+        {
+            Ok(_) => Ok(()),
+            Err(error) => Err(WorkerError::new(
+                "attach_in_use",
+                format!(
+                    "The provisioning manifest is in use ({error}); stop every werkWorker session that uses the sandbox, then try again"
+                ),
+            )),
+        }
+    }
+}
+
+fn write_trusted(target: &Path, bytes: &[u8], sddl: &str) -> Result<()> {
+    let mut temporary = target.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    set_acl(&temporary, sddl)?;
+    std::fs::rename(&temporary, target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })?;
+    Ok(())
+}
+
+fn read_journal_file(path: &Path) -> Result<AttachJournal> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() > MAX_JOURNAL_BYTES {
+        return Err(fail("Invalid attachment journal"));
+    }
+    let journal: AttachJournal = serde_json::from_slice(&std::fs::read(path)?)
+        .map_err(|e| fail(format!("Invalid attachment journal: {e}")))?;
+    if journal.schema != JOURNAL_SCHEMA || !valid_id(&journal.id) {
+        return Err(fail("Unsupported attachment journal"));
+    }
+    Ok(journal)
+}
+
+// ---------------------------------------------------------------------------------------
+// Tree walk
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+pub struct WalkStats {
+    pub objects: u64,
+    pub changed: u64,
+    pub links: u64,
+    /// Links met on the way (relative to the walk root, the first few).
+    pub link_notes: Vec<String>,
+    /// Files with several hard links (counted, listed, never touched).
+    pub hardlinks: u64,
+    pub hardlink_notes: Vec<String>,
+    /// Detach: hard-linked files from which sandbox grants were actually removed.
+    pub hardlinks_stripped: u64,
+    pub hardlink_stripped_notes: Vec<String>,
+    pub protected: u64,
+    /// Objects whose integrity label was left alone (own explicit label, protected SACL).
+    pub label_skipped: u64,
+    pub label_notes: Vec<String>,
+    pub failed: u64,
+    pub failures: Vec<String>,
+}
+impl WalkStats {
+    fn fail(&mut self, path: &Path, error: impl std::fmt::Display) {
+        self.failed += 1;
+        if self.failures.len() < 20 {
+            self.failures.push(format!("{}: {error}", path.display()));
+        }
+    }
+}
+
+/// Called per object: path, handle, is directory, flag from the parent, statistics; returns the
+/// flag for the children.
+type Visitor<'a> = dyn FnMut(&Path, &File, bool, bool, &mut WalkStats) -> Result<bool> + 'a;
+
+/// Pre-order walk below `root` (the root itself is not visited). Reparse points are counted
+/// and skipped; every object is opened without following and must stay inside the root.
+/// `visit(path, handle, is_dir, flag)` returns the flag passed to the children of a directory.
+fn walk(
+    root: &Path,
+    root_flag: bool,
+    write: bool,
+    tick: &mut dyn FnMut(u64),
+    visit: &mut Visitor,
+) -> WalkStats {
+    walk_with(root, root_flag, write, tick, visit, None)
+}
+
+/// Called for a file with several names (hard links): only detach uses it, to take access away.
+type MultiVisitor<'a> = dyn FnMut(&Path, &File, &mut WalkStats) -> Result<()> + 'a;
+
+fn walk_with(
+    root: &Path,
+    root_flag: bool,
+    write: bool,
+    tick: &mut dyn FnMut(u64),
+    visit: &mut Visitor,
+    multi: Option<&mut MultiVisitor>,
+) -> WalkStats {
+    walk_access(
+        root,
+        root_flag,
+        &|path| open_object(path, write),
+        tick,
+        visit,
+        multi,
+    )
+}
+
+/// [`walk_with`] with the way objects are opened chosen by the caller (the unelevated launch
+/// scan needs WRITE_DAC only, which the owner always has).
+fn walk_access(
+    root: &Path,
+    root_flag: bool,
+    open: &dyn Fn(&Path) -> Result<File>,
+    tick: &mut dyn FnMut(u64),
+    visit: &mut Visitor,
+    mut multi: Option<&mut MultiVisitor>,
+) -> WalkStats {
+    let mut stats = WalkStats::default();
+    let prefix = format!("{}\\", norm(root));
+    let mut pending = vec![(root.to_path_buf(), root_flag)];
+    while let Some((dir, flag)) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                stats.fail(&dir, error);
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                stats.failed += 1;
+                continue;
+            };
+            let path = entry.path();
+            let Ok(metadata) = entry.metadata() else {
+                stats.fail(&path, "cannot read attributes");
+                continue;
+            };
+            if is_link(metadata.file_attributes()) {
+                stats.links += 1;
+                if stats.link_notes.len() < MAX_NOTES {
+                    let relative = path.strip_prefix(root).unwrap_or(&path);
+                    stats
+                        .link_notes
+                        .push(relative.to_string_lossy().into_owned());
+                }
+                continue;
+            }
+            let is_dir = metadata.is_dir();
+            let file = match open(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    stats.fail(&path, error.message);
+                    continue;
+                }
+            };
+            // The object must be what the listing said: no link swapped in on the way.
+            let inside = final_path(&file).is_some_and(|p| p.starts_with(&prefix));
+            let still_plain = file
+                .metadata()
+                .is_ok_and(|m| !is_link(m.file_attributes()) && m.is_dir() == is_dir);
+            if !inside || !still_plain {
+                stats.fail(&path, "the object changed while it was being processed");
+                continue;
+            }
+            stats.objects += 1;
+            if stats.objects.is_multiple_of(PROGRESS_EVERY) {
+                tick(stats.objects);
+            }
+            // A file with several names shares its security descriptor with the other
+            // names (a package store, say): changing it would change files outside the
+            // folder. Counted and left alone.
+            if !is_dir {
+                match link_count(&file) {
+                    Ok(1) => {}
+                    Ok(_) => {
+                        stats.hardlinks += 1;
+                        if stats.hardlink_notes.len() < MAX_NOTES {
+                            let relative = path
+                                .strip_prefix(root)
+                                .map_or_else(|_| path.clone(), Path::to_path_buf);
+                            stats
+                                .hardlink_notes
+                                .push(relative.to_string_lossy().into_owned());
+                        }
+                        if let Some(multi) = multi.as_mut()
+                            && let Err(error) = multi(&path, &file, &mut stats)
+                        {
+                            stats.fail(&path, error.message);
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        stats.fail(&path, error.message);
+                        continue;
+                    }
+                }
+            }
+            match visit(&path, &file, is_dir, flag, &mut stats) {
+                Ok(gives) => {
+                    if is_dir {
+                        pending.push((path, gives));
+                    }
+                }
+                Err(error) => {
+                    stats.fail(&path, error.message);
+                    if is_dir {
+                        pending.push((path, false));
+                    }
+                }
+            }
+        }
+    }
+    stats
+}
+
+// ---------------------------------------------------------------------------------------
+// Attach
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct AttachReport {
+    pub id: String,
+    pub path: PathBuf,
+    pub objects: u64,
+    pub resumed: bool,
+    pub already_attached: bool,
+    pub links_skipped: u64,
+    /// Hard-linked files left alone: "not writable by the sandbox (hard link)".
+    pub hardlinks_skipped: u64,
+    pub hardlink_files: Vec<String>,
+    pub protected_skipped: u64,
+    /// Objects that keep their own integrity label (not overridden); listed in `warnings`.
+    pub label_skipped: u64,
+    pub protected_deny: Vec<String>,
+    pub deny_targets: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn grants(sids: &SandboxSids) -> Vec<(String, u32)> {
+    sids.all()
+        .iter()
+        .map(|s| ((*s).to_owned(), SANDBOX_MODIFY))
+        .collect()
+}
+
+const LABEL_ACE: u8 = 17; // SYSTEM_MANDATORY_LABEL_ACE_TYPE
+const LOW_LABEL: &str = "S-1-16-4096";
+const LABEL_NO_WRITE_UP: u32 = 1; // SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+
+/// Mandatory-label part (SACL) of one object.
+struct Label {
+    /// Self-relative descriptor holding only the label SACL.
+    bytes: Vec<u8>,
+    control: u16,
+    aces: Vec<Ace>,
+}
+
+fn read_label(file: &File) -> Result<Label> {
+    let (mut sacl, mut sd) = (null_mut(), null_mut());
+    status("Read integrity label", unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sacl,
+            &mut sd,
+        )
+    })?;
+    let _sd = Local(sd);
+    let length = unsafe { GetSecurityDescriptorLength(sd) } as usize;
+    let bytes = unsafe { std::slice::from_raw_parts(sd.cast::<u8>(), length) }.to_vec();
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+        return Err(last("Read label control"));
+    }
+    Ok(Label {
+        bytes,
+        control,
+        aces: label_aces(sacl)?,
+    })
+}
+
+fn label_aces(sacl: *mut ACL) -> Result<Vec<Ace>> {
+    let mut list = Vec::new();
+    if sacl.is_null() {
+        return Ok(list);
+    }
+    for index in 0..unsafe { (*sacl).AceCount } as u32 {
+        let mut ace = null_mut();
+        if unsafe { GetAce(sacl, index, &mut ace) } == 0 {
+            return Err(last("Read label ACE"));
+        }
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        let raw = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), header.AceSize as usize) }
+            .to_vec();
+        let (mask, sid) = if header.AceType == LABEL_ACE {
+            let entry = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+            (
+                entry.Mask,
+                sid_text(std::ptr::addr_of!(entry.SidStart).cast_mut().cast())?,
+            )
+        } else {
+            (0, String::new())
+        };
+        list.push(Ace {
+            bytes: raw,
+            kind: header.AceType,
+            flags: header.AceFlags,
+            mask,
+            sid,
+        });
+    }
+    Ok(list)
+}
+
+/// Label entries of a saved self-relative label descriptor.
+fn saved_label(bytes: &[u8]) -> Result<(Vec<Ace>, u16)> {
+    let mut aligned = vec![0u64; bytes.len().div_ceil(8).max(1)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), aligned.as_mut_ptr().cast(), bytes.len());
+    }
+    let psd = aligned.as_mut_ptr().cast::<c_void>();
+    let (mut present, mut defaulted, mut sacl) = (0, 0, null_mut());
+    if unsafe { GetSecurityDescriptorSacl(psd, &mut present, &mut sacl, &mut defaulted) } == 0 {
+        return Err(last("Read saved label"));
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(psd, &mut control, &mut revision) } == 0 {
+        return Err(last("Read saved label control"));
+    }
+    Ok((
+        if present == 0 {
+            Vec::new()
+        } else {
+            label_aces(sacl)?
+        },
+        control,
+    ))
+}
+
+/// Replace the label entries of one object (an empty list removes the label) without
+/// propagating to children.
+fn write_label(file: &File, aces: &[Ace], control: u16) -> Result<()> {
+    let acl = build_acl_bytes(aces, ACL_REVISION_DS as u8)?;
+    let mut descriptor: SECURITY_DESCRIPTOR = unsafe { zeroed() };
+    let psd = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+    if unsafe { InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION) } == 0
+        || unsafe {
+            SetSecurityDescriptorSacl(psd, i32::from(!aces.is_empty()), acl.as_ptr().cast(), 0)
+        } == 0
+    {
+        return Err(last("Build label descriptor"));
+    }
+    let protected = control & SE_SACL_PROTECTED != 0;
+    if unsafe {
+        SetSecurityDescriptorControl(
+            psd,
+            SE_SACL_PROTECTED,
+            if protected { SE_SACL_PROTECTED } else { 0 },
+        )
+    } == 0
+    {
+        return Err(last("Set label control"));
+    }
+    // Only the label part: the protected/unprotected SACL flags would need SeSecurityPrivilege.
+    let information = LABEL_SECURITY_INFORMATION;
+    if unsafe { SetKernelObjectSecurity(file.as_raw_handle(), information, psd) } == 0 {
+        return Err(last("Write integrity label"));
+    }
+    Ok(())
+}
+
+fn is_low_label(ace: &Ace) -> bool {
+    ace.kind == LABEL_ACE && ace.sid == LOW_LABEL && ace.mask == LABEL_NO_WRITE_UP
+}
+
+/// Whether the root still needs the Low label. Refuses a root with another label.
+fn root_label_needed(file: &File) -> Result<bool> {
+    let label = read_label(file)?;
+    if label.aces.is_empty() {
+        return Ok(true);
+    }
+    let already =
+        label.aces.len() == 1 && is_low_label(&label.aces[0]) && label.aces[0].flags == OI | CI;
+    if already {
+        return Ok(false);
+    }
+    Err(refuse(
+        "The folder already has an integrity label of its own; remove it or attach another folder",
+    ))
+}
+
+/// Explicit, inheritable Low label on the root. Returns whether this call added it.
+fn merge_root_label(file: &File) -> Result<bool> {
+    if !root_label_needed(file)? {
+        return Ok(false);
+    }
+    let control = read_label(file)?.control;
+    let ace = Ace::new(LABEL_ACE, OI | CI, LABEL_NO_WRITE_UP, LOW_LABEL)?;
+    write_label(file, &[ace], control)?;
+    Ok(true)
+}
+
+/// What `inherit_label` did with one descendant.
+enum LabelAction {
+    /// The object now carries (or already carried) the inherited Low label.
+    Done,
+    /// Left alone, with the reason.
+    Skipped(&'static str),
+    /// A folder of the user that carries its own inheritable Low label: attach adds nothing
+    /// below it, and detach must not remove what is inherited from it.
+    UserLow,
+}
+
+/// Gives one descendant the inherited Low label, unless it has its own label or a protected
+/// SACL.
+fn inherit_label(file: &File, is_dir: bool) -> Result<LabelAction> {
+    let label = read_label(file)?;
+    if label.control & SE_SACL_PROTECTED != 0 {
+        return Ok(LabelAction::Skipped("protected label"));
+    }
+    if label.aces.iter().any(|a| !is_low_label(a)) {
+        return Ok(LabelAction::Skipped("own integrity label"));
+    }
+    if is_dir
+        && label
+            .aces
+            .iter()
+            .any(|a| !a.inherited() && a.flags & (OI | CI) != 0)
+    {
+        return Ok(LabelAction::UserLow);
+    }
+    if label.aces.is_empty() {
+        let flags = INH | if is_dir { OI | CI } else { 0 };
+        let ace = Ace::new(LABEL_ACE, flags, LABEL_NO_WRITE_UP, LOW_LABEL)?;
+        write_label(file, &[ace], label.control)?;
+    }
+    Ok(LabelAction::Done)
+}
+
+/// Removes an inherited Low label (the one attach applied). Returns whether it did.
+fn strip_label(file: &File) -> Result<bool> {
+    let label = read_label(file)?;
+    if label.control & SE_SACL_PROTECTED != 0 {
+        return Ok(false);
+    }
+    let kept: Vec<Ace> = label
+        .aces
+        .iter()
+        .filter(|a| !(is_low_label(a) && a.inherited()))
+        .cloned()
+        .collect();
+    if kept.len() == label.aces.len() {
+        return Ok(false);
+    }
+    write_label(file, &kept, label.control)?;
+    Ok(true)
+}
+
+/// Puts the root's label back as saved; returns whether it is byte-identical afterwards.
+fn restore_label(file: &File, journal: &AttachJournal) -> Result<bool> {
+    if journal.original_label.is_empty() {
+        return Ok(true);
+    }
+    let original = base64::engine::general_purpose::STANDARD
+        .decode(&journal.original_label)
+        .map_err(|e| fail(format!("Invalid saved label: {e}")))?;
+    // Compared by label entries: the kernel marks an object that ever had a SACL written as
+    // "SACL present" even when it holds no entry, which carries no label.
+    let (aces, control) = saved_label(&original)?;
+    let entries = |list: &[Ace]| list.iter().map(|a| a.bytes.clone()).collect::<Vec<_>>();
+    if entries(&read_label(file)?.aces) == entries(&aces) {
+        return Ok(true);
+    }
+    write_label(file, &aces, control)?;
+    Ok(entries(&read_label(file)?.aces) == entries(&aces))
+}
+
+/// Explicit, inheritable Modify entries for the three sandbox SIDs, merged into the DACL.
+fn merge_root_allow(file: &File, sids: &SandboxSids) -> Result<Vec<JournalAce>> {
+    let security = read_security(file)?;
+    let Some(mut aces) = security.aces.clone() else {
+        return Err(refuse(
+            "The folder has no access list (everyone has full access); set one first, then attach",
+        ));
+    };
+    let mut added = Vec::new();
+    for (sid, mask) in grants(sids) {
+        let present = aces.iter().any(|a| {
+            a.kind == 0
+                && a.sid == sid
+                && a.mask & mask == mask
+                && !a.inherited()
+                && a.flags & (OI | CI) == OI | CI
+        });
+        if !present {
+            insert_explicit_allow(&mut aces, Ace::new(0, OI | CI, mask, &sid)?);
+        }
+        added.push(JournalAce {
+            sid,
+            mask,
+            flags: OI | CI,
+            kind: "allow".into(),
+        });
+    }
+    if aces.len() != security.aces.as_ref().map_or(0, Vec::len) {
+        write_dacl(file, &aces, security.control, security.revision, None)?;
+    }
+    Ok(added)
+}
+
+/// Gives one descendant the inherited Modify entries when its parent passes them on. Returns
+/// (whether its children get them, whether this object has them): an object behind a protected
+/// DACL has them not, and is left without the Low label too.
+fn inherit_allow(
+    file: &File,
+    is_dir: bool,
+    parent_gives: bool,
+    sids: &SandboxSids,
+    stats: &mut WalkStats,
+) -> Result<(bool, bool)> {
+    let security = read_security(file)?;
+    if security.control & SE_DACL_PROTECTED != 0 {
+        stats.protected += 1;
+        return Ok((false, false));
+    }
+    if !parent_gives {
+        return Ok((false, false));
+    }
+    let Some(mut aces) = security.aces.clone() else {
+        return Ok((false, false));
+    };
+    let flags = INH | if is_dir { OI | CI } else { 0 };
+    let before = aces.len();
+    for (sid, mask) in grants(sids) {
+        if !has_ace(&aces, 0, &sid, mask, None) {
+            aces.push(Ace::new(0, flags, mask, &sid)?);
+        }
+    }
+    if aces.len() != before {
+        write_dacl(file, &aces, security.control, security.revision, None)?;
+        stats.changed += 1;
+    }
+    Ok((is_dir, true))
+}
+
+/// Explicit deny entries on one target (a protected descendant counts as a target too).
+fn ensure_explicit_deny(file: &File, is_dir: bool, mask: u32, sids: &SandboxSids) -> Result<bool> {
+    ensure_deny_flags(file, if is_dir { OI | CI } else { 0 }, mask, sids)
+}
+
+/// Explicit deny entries with the given inheritance flags.
+fn ensure_deny_flags(file: &File, flags: u8, mask: u32, sids: &SandboxSids) -> Result<bool> {
+    let security = read_security(file)?;
+    let Some(mut aces) = security.aces.clone() else {
+        return Err(refuse("The object has no access list"));
+    };
+    let mut changed = false;
+    for sid in sids.all() {
+        if has_ace(&aces, DENY_ACE, sid, mask, Some(true)) {
+            continue;
+        }
+        // A narrower entry of ours with the same inheritance (the delete deny of an existing
+        // folder, below an ancestor deny) is widened instead of doubled.
+        let narrower = aces
+            .iter()
+            .position(|a| a.kind == DENY_ACE && a.sid == sid && !a.inherited() && a.flags == flags);
+        match narrower {
+            Some(index) => {
+                let widened = aces[index].mask | mask;
+                aces[index] = Ace::new(DENY_ACE, flags, widened, sid)?;
+            }
+            None => insert_explicit_deny(&mut aces, Ace::new(DENY_ACE, flags, mask, sid)?),
+        }
+        changed = true;
+    }
+    if changed {
+        write_dacl(file, &aces, security.control, security.revision, None)?;
+    }
+    Ok(changed)
+}
+
+fn inherit_deny(
+    file: &File,
+    is_dir: bool,
+    mask: u32,
+    sids: &SandboxSids,
+    stats: &mut WalkStats,
+) -> Result<bool> {
+    let security = read_security(file)?;
+    let Some(mut aces) = security.aces.clone() else {
+        return Ok(false);
+    };
+    if security.control & SE_DACL_PROTECTED != 0 {
+        // Inheritance is blocked here: the deny must be explicit to cover this subtree.
+        stats.protected += 1;
+        ensure_explicit_deny(file, is_dir, mask, sids)?;
+        return Ok(is_dir);
+    }
+    let flags = INH | if is_dir { OI | CI } else { 0 };
+    let before = aces.len();
+    for sid in sids.all() {
+        if !has_ace(&aces, DENY_ACE, sid, mask, None) {
+            insert_inherited_deny(&mut aces, Ace::new(DENY_ACE, flags, mask, sid)?);
+        }
+    }
+    if aces.len() != before {
+        write_dacl(file, &aces, security.control, security.revision, None)?;
+        stats.changed += 1;
+    }
+    Ok(is_dir)
+}
+
+/// Validate, then check that nothing else is wrong before the first change.
+fn prepare_target(ctx: &Context, dir: &Path) -> Result<(PathBuf, File)> {
+    if dir.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(refuse("The path contains . or .."));
+    }
+    let mut guards = Vec::new();
+    let canonical = pin_chain(dir, &mut guards)
+        .map_err(|e| refuse(format!("{}: {}", dir.display(), e.message)))?;
+    check_location(&canonical, &ctx.locations)?;
+    check_volume(&canonical)?;
+    let file = open_object(&canonical, true)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || is_link(metadata.file_attributes()) {
+        return Err(refuse(
+            "The folder is a link or not a plain directory; attach the real folder",
+        ));
+    }
+    if metadata.file_attributes() & CLOUD_ATTRIBUTES != 0 {
+        return Err(refuse("Cloud placeholder folders cannot be attached"));
+    }
+    let owner = read_security(&file)?.owner;
+    if owner != ctx.sids.host {
+        return Err(refuse(format!(
+            "The folder is owned by {owner}, not by you; only folders you own can be attached"
+        )));
+    }
+    Ok((canonical, file))
+}
+
+/// The attach logic around the privileged calls; every mutation is journalled first.
+pub fn attach_with(
+    ctx: &Context,
+    dir: &Path,
+    deny: &DenyList,
+    accept_large: bool,
+) -> Result<AttachReport> {
+    // No sandbox run of the provisioning may be active (it would write into the folder while
+    // its checks do not cover it), crashed, or still unchecked.
+    let _lock = hold_invocation_lock(&ctx.root)?;
+    if std::fs::symlink_metadata(ctx.root.join("incomplete-run.json")).is_ok() {
+        return Err(WorkerError::new(
+            "cleanup_required",
+            "A sandbox run did not finish cleanly (incomplete-run.json); no folder is attached until that is cleaned up. Run `ww sandbox status` to see it",
+        ));
+    }
+    let (canonical, root_file) = prepare_target(ctx, dir)?;
+    // Only a NEW folder waits for an open check (that check would not cover it); completing
+    // the interrupted attach of a journalled folder adds nothing.
+    if ctx.find_journal(&canonical)?.is_none() && run_unchecked(&ctx.root) {
+        return Err(WorkerError::new(
+            "attach_run_unchecked",
+            "The check after the last sandbox run has not run yet (the run may have been stopped); a folder attached now would not be covered by it. Start any sandbox run once (it runs that check first), reconnect an attached folder that is missing, or detach it with `ww sandbox detach <folder>`; then attach the folder",
+        ));
+    }
+    let (existing, resumed) = match ctx.find_journal(&canonical)? {
+        Some(journal) if journal.status == AttachmentState::Attached => {
+            return Ok(AttachReport {
+                id: journal.id,
+                path: journal.path,
+                objects: journal.objects_total,
+                resumed: false,
+                already_attached: true,
+                links_skipped: 0,
+                hardlinks_skipped: 0,
+                hardlink_files: Vec::new(),
+                protected_skipped: 0,
+                label_skipped: 0,
+                protected_deny: Vec::new(),
+                deny_targets: journal
+                    .deny_targets
+                    .iter()
+                    .map(|t| t.path.clone())
+                    .collect(),
+                warnings: vec!["Already attached; nothing was changed".into()],
+            });
+        }
+        Some(journal) if journal.status == AttachmentState::Detaching => {
+            return Err(WorkerError::new(
+                "attach_pending",
+                "This folder is being detached; finish with `ww sandbox detach` first",
+            ));
+        }
+        Some(journal) => {
+            // Completing an interrupted attach: only for the very folder that was started.
+            let (serial, id) = identity(&root_file)?;
+            if (serial, id.as_str()) != (journal.volume_serial, journal.file_id.as_str()) {
+                return Err(WorkerError::new(
+                    "attach_identity_mismatch",
+                    format!(
+                        "{} is not the folder whose attach was interrupted (it was replaced or moved since); nothing was changed. Put the original folder back and attach again to complete it; if the original is gone, move this folder aside and run `ww sandbox detach <folder>`, which then only removes the record",
+                        plain(&canonical).display()
+                    ),
+                ));
+            }
+            // A check the folder owes (it was away, or a run never finished) runs BEFORE this
+            // attach protects anything: protection would make what the sandbox planted look
+            // like the user's. Findings then block launches as usual.
+            if let Some(baseline) = pending_baseline(&ctx.root, &journal.id) {
+                let known = verified_known(&canonical, &journal.deny_targets, &ctx.sids);
+                compare_and_record(
+                    &ctx.root,
+                    &canonical,
+                    &ctx.sids,
+                    &journal.id,
+                    &known,
+                    &baseline,
+                )?;
+                drop_pending(&ctx.root, &journal.id)?;
+            }
+            (Some(journal), true)
+        }
+        None => (None, false),
+    };
+    progress("Counting files and folders...");
+    let mut last_report = 0;
+    let preflight = preflight_tree(&canonical, deny, &mut |n| {
+        if n >= last_report + 10_000 || n < 10_000 && n > last_report {
+            last_report = n;
+            progress(format!("Counting... {n} objects"));
+        }
+    })?;
+    if preflight.objects() > CONFIRM_OBJECTS && !accept_large {
+        return Err(WorkerError::new(
+            "attach_confirmation_required",
+            format!(
+                "The folder has {} files and folders (more than {CONFIRM_OBJECTS}); confirm explicitly to attach it",
+                preflight.objects()
+            ),
+        ));
+    }
+    ctx.ensure_manifest_free()?;
+    let mut journal = match existing {
+        Some(journal) => journal,
+        None => {
+            let security = read_security(&root_file)?;
+            if security.aces.is_none() {
+                return Err(refuse(
+                    "The folder has no access list (everyone has full access); set one first, then attach",
+                ));
+            }
+            let (volume_serial, file_id) = identity(&root_file)?;
+            AttachJournal {
+                schema: JOURNAL_SCHEMA,
+                id: uuid::Uuid::new_v4().simple().to_string()[..12].to_owned(),
+                path: plain(&canonical),
+                status: AttachmentState::Attaching,
+                volume_serial,
+                file_id,
+                host_sid: ctx.sids.host.clone(),
+                account_sid: ctx.sids.account.clone(),
+                package_sid: ctx.sids.package.clone(),
+                writer_sid: ctx.sids.writer.clone(),
+                original_owner: security.owner.clone(),
+                original_descriptor: base64::engine::general_purpose::STANDARD
+                    .encode(&security.bytes),
+                original_sddl: sddl_of(&security.bytes)?,
+                original_label: base64::engine::general_purpose::STANDARD
+                    .encode(read_label(&root_file)?.bytes),
+                label_added: false,
+                added_aces: grants(&ctx.sids)
+                    .into_iter()
+                    .map(|(sid, mask)| JournalAce {
+                        sid,
+                        mask,
+                        flags: OI | CI,
+                        kind: "allow".into(),
+                    })
+                    .collect(),
+                deny_targets: preflight.deny.clone(),
+                created_placeholders: Vec::new(),
+                prelabelled: Vec::new(),
+                ancestors_denied: false,
+                dirs_delete_denied: false,
+                phase: "journal".into(),
+                objects_total: preflight.objects(),
+                objects_done: 0,
+            }
+        }
+    };
+    // Resumed attachments keep their original descriptor; deny targets are refreshed from the
+    // tree so files created meanwhile are covered too.
+    if resumed {
+        journal.deny_targets = preflight.deny.clone();
+        journal.objects_total = preflight.objects();
+    }
+    // Directories this attach will create (empty, protected) are journalled before they
+    // exist, so detach can take them away again.
+    for dir in &preflight.to_create {
+        if !journal.created_placeholders.contains(dir) {
+            journal.created_placeholders.push(dir.clone());
+        }
+    }
+    journal.ancestors_denied = true;
+    journal.dirs_delete_denied = true;
+    if serde_json::to_vec_pretty(&journal).map_or(usize::MAX, |b| b.len()) > MAX_DENY_JSON_BYTES {
+        return Err(refuse(
+            "The journal for this folder would be too large to record safely; attach a smaller folder",
+        ));
+    }
+    // 1. Journal first: nothing has changed on the folder yet (or not more than before).
+    ctx.write_journal(&journal)?;
+    let manifest_entry = |journal: &AttachJournal, state| Attachment {
+        id: journal.id.clone(),
+        path: journal.path.clone(),
+        volume_serial: journal.volume_serial,
+        file_id: journal.file_id.clone(),
+        deny_paths: deny_summary(&journal.deny_targets),
+        state,
+    };
+    let entry = manifest_entry(&journal, AttachmentState::Attaching);
+    ctx.update_manifest(|m| upsert(&mut m.attachments, entry))?;
+    // 2a. Placeholders FIRST, before the sandbox has any right on the folder: created with the
+    // user as owner, with their denies already in place.
+    journal.phase = "placeholders".into();
+    for dir in journal.created_placeholders.clone() {
+        create_placeholder(
+            &canonical,
+            &dir,
+            &ctx.sids.host,
+            &journal.deny_targets,
+            &ctx.sids,
+        )?;
+    }
+    crash_point("after_placeholders")?;
+    // 2b. Root entries, merged into the existing DACL.
+    progress("Granting access on the folder...");
+    journal.phase = "root".into();
+    journal.added_aces = merge_root_allow(&root_file, &ctx.sids)?;
+    // The root itself may not be renamed either (the grant includes DELETE on it, and a rename
+    // inside its parent needs nothing else): `project` -> `.git` next to the user's other
+    // folders would be user-owned metadata the sandbox filled. Restored with the descriptor.
+    ensure_deny_flags(&root_file, 0, DIR_DENY, &ctx.sids)?;
+    // The AppContainer payload runs at Low integrity: without a Low label the mandatory
+    // no-write-up rule would block every write to existing Medium files. A resumed attach
+    // keeps the "added" mark of the first run.
+    // The intent goes to disk BEFORE the label is written: a crash in between must not leave
+    // Low labels that detach would not know to remove.
+    if root_label_needed(&root_file)? && !journal.label_added {
+        journal.label_added = true;
+        ctx.write_journal(&journal)?;
+    }
+    crash_point("before_label")?;
+    merge_root_label(&root_file)?;
+    crash_point("after_label")?;
+    ctx.write_journal(&journal)?;
+    // 3. Inheritance walk (idempotent, so a crash simply reruns it).
+    journal.phase = "inherit".into();
+    let total = journal.objects_total;
+    let mut tick = |n: u64| progress(format!("Applying permissions... {n}/{total}"));
+    let sids = ctx.sids.clone();
+    let mut label_skipped_dirs = std::collections::HashSet::new();
+    // No label inside protected paths and below the user's own Low labels.
+    let mut no_label_below = std::collections::HashSet::new();
+    // Pre-existing folders cannot be renamed or deleted by the sandbox (a rename to `.git`
+    // would keep the user as owner): not below node_modules, not inside protected paths
+    // (they have their own, inheritable denies).
+    let mut modules_below = std::collections::HashSet::<PathBuf>::new();
+    let mut protected_below = std::collections::HashSet::<PathBuf>::new();
+    let deny_keys: std::collections::HashSet<String> = journal
+        .deny_targets
+        .iter()
+        .map(|t| norm(&canonical.join(&t.path)))
+        .collect();
+    let inherited = walk(
+        &canonical,
+        true,
+        true,
+        &mut tick,
+        &mut |path, file, is_dir, flag, stats| {
+            let (gives, granted) = inherit_allow(file, is_dir, flag, &sids, stats)?;
+            let protected_path = !deny_keys.is_empty() && deny_keys.contains(&norm(path));
+            let below_quiet = path
+                .parent()
+                .is_some_and(|parent| no_label_below.contains(parent));
+            if is_dir {
+                let parent = path.parent();
+                let in_modules = parent.is_some_and(|p| modules_below.contains(p));
+                if in_modules
+                    || path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("node_modules"))
+                {
+                    modules_below.insert(path.to_path_buf());
+                }
+                let in_protected =
+                    protected_path || parent.is_some_and(|p| protected_below.contains(p));
+                if in_protected {
+                    protected_below.insert(path.to_path_buf());
+                }
+                if granted && !in_modules && !in_protected {
+                    ensure_deny_flags(file, 0, DIR_DENY, &sids)?;
+                }
+            }
+            if !granted || protected_path || below_quiet {
+                if is_dir && (protected_path || below_quiet) {
+                    no_label_below.insert(path.to_path_buf());
+                }
+                return Ok(gives);
+            }
+            // Below a directory that keeps its own label the children inherit that one.
+            let reason = if path
+                .parent()
+                .is_some_and(|parent| label_skipped_dirs.contains(parent))
+            {
+                Some("below an object with its own label")
+            } else {
+                match inherit_label(file, is_dir)? {
+                    LabelAction::Done => None,
+                    LabelAction::Skipped(reason) => Some(reason),
+                    LabelAction::UserLow => {
+                        no_label_below.insert(path.to_path_buf());
+                        let relative = path
+                            .strip_prefix(&canonical)
+                            .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
+                            .to_string_lossy()
+                            .into_owned();
+                        if !journal.prelabelled.contains(&relative) {
+                            if journal.prelabelled.len() >= MAX_PRELABELLED {
+                                return Err(refuse(
+                                    "The folder has too many sub-folders with their own Low integrity label",
+                                ));
+                            }
+                            journal.prelabelled.push(relative);
+                            ctx.write_journal(&journal)?;
+                        }
+                        None
+                    }
+                }
+            };
+            if let Some(reason) = reason {
+                stats.label_skipped += 1;
+                if stats.label_notes.len() < MAX_NOTES {
+                    stats
+                        .label_notes
+                        .push(format!("{} ({reason})", path.display()));
+                }
+                if is_dir {
+                    label_skipped_dirs.insert(path.to_path_buf());
+                }
+            }
+            Ok(gives)
+        },
+    );
+    if inherited.failed > 0 {
+        return Err(incomplete("apply the permissions", &inherited, &journal));
+    }
+    journal.objects_done = inherited.objects;
+    ctx.write_journal(&journal)?;
+    // 4. Deny entries.
+    journal.phase = "deny".into();
+    let mut warnings = preflight.warnings.clone();
+    if inherited.label_skipped > 0 {
+        warnings.push(format!(
+            "{} objects keep their own integrity label and stay closed to the sandbox, for example {}",
+            inherited.label_skipped,
+            inherited.label_notes.first().map_or("", String::as_str)
+        ));
+    }
+    let mut protected_deny = Vec::new();
+    let mut applied = Vec::new();
+    for target in journal.deny_targets.clone() {
+        progress(format!("Protecting {}...", target.path));
+        let path = canonical.join(&target.path);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            warnings.push(format!("{} no longer exists; skipped", target.path));
+            continue;
+        };
+        if is_link(metadata.file_attributes()) {
+            warnings.push(format!("{} is a link: NOT protected; skipped", target.path));
+            continue;
+        }
+        let is_dir = metadata.is_dir();
+        let live = DenyTarget {
+            dir: is_dir,
+            ..target.clone()
+        };
+        let mask = live.mask();
+        let file = open_object(&path, true)?;
+        if !is_dir && link_count(&file)? > 1 {
+            warnings.push(format!("{}: {HARD_LINK_NOTE}; skipped", target.path));
+            continue;
+        }
+        ensure_explicit_deny(&file, is_dir, mask, &ctx.sids)?;
+        if is_dir {
+            let sids = ctx.sids.clone();
+            let below = walk(
+                &path,
+                true,
+                true,
+                &mut |_| {},
+                &mut |_, file, is_dir, _, stats| inherit_deny(file, is_dir, mask, &sids, stats),
+            );
+            if below.failed > 0 {
+                return Err(incomplete("protect the folder", &below, &journal));
+            }
+            if below.protected > 0 {
+                protected_deny.push(target.path.clone());
+            }
+        }
+        applied.push(target.path.clone());
+    }
+    // The directories above protected paths may not be deleted or renamed, or the protected
+    // path could be recreated empty under the same name (`.github` renamed, then a new
+    // `.github\workflows\x.yml`). Creating other files inside them stays allowed.
+    for relative in ancestors_of(&journal.deny_targets) {
+        let path = canonical.join(&relative);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link(metadata.file_attributes()) || !metadata.is_dir() {
+            warnings.push(format!("{relative} is not a plain folder; skipped"));
+            continue;
+        }
+        progress(format!("Protecting {relative} against deletion..."));
+        let file = open_object(&path, true)?;
+        ensure_deny_flags(&file, 0, ANCESTOR_DENY, &ctx.sids)?;
+    }
+    // 5. Done: the journal says attached before the manifest does.
+    journal.status = AttachmentState::Attached;
+    journal.phase = "done".into();
+    ctx.write_journal(&journal)?;
+    let entry = manifest_entry(&journal, AttachmentState::Attached);
+    ctx.update_manifest(|m| upsert(&mut m.attachments, entry))?;
+    Ok(AttachReport {
+        id: journal.id,
+        path: journal.path,
+        objects: inherited.objects,
+        resumed,
+        already_attached: false,
+        links_skipped: inherited.links,
+        hardlinks_skipped: inherited.hardlinks,
+        hardlink_files: inherited.hardlink_notes.clone(),
+        protected_skipped: inherited.protected,
+        label_skipped: inherited.label_skipped,
+        protected_deny,
+        deny_targets: applied,
+        warnings,
+    })
+}
+
+/// Every directory between the root (exclusive) and each protected path (exclusive), once.
+fn ancestors_of(targets: &[DenyTarget]) -> Vec<String> {
+    let own: std::collections::HashSet<String> = targets
+        .iter()
+        .map(|t| t.path.to_ascii_lowercase())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for target in targets.iter().filter(|t| t.guards_ancestors()) {
+        let parts: Vec<&str> = target.path.split('\\').collect();
+        for end in 1..parts.len() {
+            let ancestor = parts[..end].join("\\");
+            let key = ancestor.to_ascii_lowercase();
+            if !own.contains(&key) && seen.insert(key) {
+                result.push(ancestor);
+            }
+        }
+    }
+    result.sort();
+    result
+}
+
+/// Whether a folder has no entries. Enumerated on a second handle (opened without following a
+/// reparse point) that must be the very object `expected` was opened on, so a swapped-in
+/// junction is never listed.
+fn dir_is_empty(path: &Path, expected: &File) -> Result<bool> {
+    let list = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = list.metadata()?;
+    if !metadata.is_dir()
+        || is_link(metadata.file_attributes())
+        || identity(&list)? != identity(expected)?
+    {
+        return Err(refuse("A folder changed while it was being checked"));
+    }
+    let mut buffer = vec![0u64; 4096];
+    let mut first = true;
+    loop {
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                list.as_raw_handle(),
+                if first {
+                    FileIdBothDirectoryRestartInfo
+                } else {
+                    FileIdBothDirectoryInfo
+                },
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+            )
+        };
+        first = false;
+        if ok == 0 {
+            return if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
+                Ok(true)
+            } else {
+                Err(last("List folder"))
+            };
+        }
+        let mut offset = 0usize;
+        loop {
+            let entry = unsafe {
+                &*buffer
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<FILE_ID_BOTH_DIR_INFO>()
+            };
+            let length = (entry.FileNameLength / 2) as usize;
+            let name = unsafe { std::slice::from_raw_parts(entry.FileName.as_ptr(), length) };
+            if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                return Ok(false);
+            }
+            if entry.NextEntryOffset == 0 {
+                break;
+            }
+            offset += entry.NextEntryOffset as usize;
+        }
+    }
+}
+
+/// A folder with the given owner, created in one call (the owner is part of the creation, so
+/// there is no moment where an elevated creator owns it).
+fn create_dir_owned(path: &Path, owner: &str) -> Result<()> {
+    let sid = parse_sid(owner)?;
+    let mut descriptor: SECURITY_DESCRIPTOR = unsafe { zeroed() };
+    let psd = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+    if unsafe { InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION) } == 0
+        || unsafe { SetSecurityDescriptorOwner(psd, sid.0, 0) } == 0
+    {
+        return Err(last("Build placeholder descriptor"));
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: psd,
+        bInheritHandle: 0,
+    };
+    let wide_path = wide(path)?;
+    if unsafe { CreateDirectoryW(wide_path.as_ptr(), &attributes) } == 0 {
+        return Err(last("Create placeholder folder"));
+    }
+    Ok(())
+}
+
+fn placeholder_problem(relative: &str, why: &str) -> WorkerError {
+    WorkerError::new(
+        "attach_placeholder",
+        format!(
+            "The protected folder {relative} {why}. Nothing was handed over; review it, then run `ww sandbox detach` and attach again"
+        ),
+    )
+}
+
+/// Creates one placeholder directory below the (canonical) root, owned by the user from the
+/// start, with its deny entries applied before anything is granted to the sandbox. An
+/// existing placeholder (resume) is accepted only if it is a plain, empty folder owned by the
+/// user; anything else may have been made by the sandbox and is refused, never re-owned.
+fn create_placeholder(
+    root: &Path,
+    relative: &str,
+    host: &str,
+    targets: &[DenyTarget],
+    sids: &SandboxSids,
+) -> Result<()> {
+    normalize_relative(relative)?;
+    let path = root.join(relative);
+    let existed = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_dir() && !is_link(m.file_attributes()) => true,
+        Ok(_) => {
+            return Err(placeholder_problem(
+                relative,
+                "is now a file or a link instead of a folder",
+            ));
+        }
+        Err(_) => {
+            let parent = path.parent().unwrap_or(root);
+            if !std::fs::symlink_metadata(parent)
+                .is_ok_and(|m| m.is_dir() && !is_link(m.file_attributes()))
+            {
+                return Err(placeholder_problem(
+                    relative,
+                    "cannot be created: its parent is not a plain folder",
+                ));
+            }
+            create_dir_owned(&path, host)?;
+            false
+        }
+    };
+    let file = open_object(&path, true)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || is_link(metadata.file_attributes()) {
+        return Err(placeholder_problem(
+            relative,
+            "was replaced while it was created",
+        ));
+    }
+    if read_security(&file)?.owner != host {
+        return Err(placeholder_problem(
+            relative,
+            "is not owned by you (the sandbox may have created it)",
+        ));
+    }
+    let leaf = targets
+        .iter()
+        .find(|t| t.path.eq_ignore_ascii_case(relative));
+    // A guard-only placeholder (`.github` above `.github\workflows`) may hold other
+    // placeholders and files (its deny only forbids delete/rename); a leaf must be empty.
+    if existed && leaf.is_some() && !dir_is_empty(&path, &file)? {
+        return Err(placeholder_problem(relative, "is not empty"));
+    }
+    if let Some(target) = leaf {
+        let mask = DenyTarget {
+            dir: true,
+            ..target.clone()
+        }
+        .mask();
+        ensure_explicit_deny(&file, true, mask, sids)?;
+    } else if ancestors_of(targets)
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(relative))
+    {
+        ensure_deny_flags(&file, 0, ANCESTOR_DENY, sids)?;
+    }
+    Ok(())
+}
+
+fn upsert(list: &mut Vec<Attachment>, entry: Attachment) {
+    match list.iter_mut().find(|a| a.id == entry.id) {
+        Some(slot) => *slot = entry,
+        None => list.push(entry),
+    }
+}
+
+fn incomplete(what: &str, stats: &WalkStats, journal: &AttachJournal) -> WorkerError {
+    WorkerError::new(
+        "attach_failed",
+        format!(
+            "Could not {what} for {} objects (for example {}). The journal {} was kept: run `ww sandbox attach` again to resume or `ww sandbox detach` to roll back.",
+            stats.failed,
+            stats.failures.first().map_or("no detail", String::as_str),
+            journal_name(&journal.id)
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Detach
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct DetachReport {
+    pub id: String,
+    pub path: PathBuf,
+    pub folder_missing: bool,
+    /// The root's descriptor is byte-identical to the one saved at attach time.
+    pub root_restored_exactly: bool,
+    pub objects: u64,
+    pub stripped: u64,
+    pub reowned: u64,
+    /// Inherited Low labels (applied by attach) removed below the root.
+    pub labels_removed: u64,
+    pub links_skipped: u64,
+    /// Hard-linked files detach found (their label and owner are never changed).
+    pub hardlinks_skipped: u64,
+    /// Of those, the ones from which sandbox grants were removed.
+    pub hardlinks_stripped: u64,
+    /// Placeholder directories removed again (they were empty).
+    pub placeholders_removed: u64,
+    /// Objects below `.git`, `.husky`, `.vscode`, `.werkworker` created by the sandbox that
+    /// were NOT handed over to the user.
+    pub left_sandbox_owned: u64,
+    /// Host-owned `.git`, `.husky`, `.vscode`, `.werkworker` or `.github\workflows` objects found
+    /// without the sandbox deny entries (created after the attach, never protected): review them.
+    pub unprotected_metadata: Vec<String>,
+    /// Everything that could not be restored exactly.
+    pub problems: Vec<String>,
+    pub journal_removed: bool,
+}
+
+/// Remove the three sandbox SIDs' entries from one object and hand sandbox-owned objects
+/// back to the host. Returns (changed, reowned).
+#[cfg(test)]
+fn strip_object(file: &File, sids: &SandboxSids) -> Result<(bool, bool)> {
+    strip_with(file, sids, false).map(|(stripped, reowned, _)| (stripped, reowned))
+}
+
+/// Whether an object at this path (relative to the folder) is one the sandbox could have
+/// created to run code with the user's rights later: `.git`, `.husky`, `.vscode`, `.werkworker`
+/// or anything below them, at any depth.
+fn arming_path(relative: &Path) -> bool {
+    relative.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        ARMING_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+    })
+}
+
+/// Removes only the sandbox SIDs' entries (a hard-linked file: access is taken away, nothing
+/// else is changed).
+fn strip_sandbox_aces(file: &File, sids: &SandboxSids) -> Result<bool> {
+    let security = read_security(file)?;
+    let Some(aces) = &security.aces else {
+        return Ok(false);
+    };
+    // Only grants go: the descriptor is shared with the other names, which may belong to
+    // another attached folder whose deny entries (a hard-linked `.env`) must stay.
+    let kept: Vec<Ace> = aces
+        .iter()
+        .filter(|a| !(a.kind == 0 && sids.all().contains(&a.sid.as_str())))
+        .cloned()
+        .collect();
+    if kept.len() == aces.len() {
+        return Ok(false);
+    }
+    write_dacl(file, &kept, security.control, security.revision, None)?;
+    Ok(true)
+}
+
+/// Like `strip_object`; with `keep_owner` a sandbox-owned object stays owned by the sandbox
+/// account. Returns (changed, reowned, left owned by the sandbox).
+fn strip_with(file: &File, sids: &SandboxSids, keep_owner: bool) -> Result<(bool, bool, bool)> {
+    let security = read_security(file)?;
+    let sandbox_owned = needs_reown(&security.owner, sids);
+    let reown = sandbox_owned && !keep_owner;
+    let Some(aces) = &security.aces else {
+        return Ok((false, false, false));
+    };
+    let kept: Vec<Ace> = aces
+        .iter()
+        .filter(|a| !sids.all().contains(&a.sid.as_str()))
+        .cloned()
+        .collect();
+    let stripped = kept.len() != aces.len();
+    if stripped || reown {
+        write_dacl(
+            file,
+            &kept,
+            security.control,
+            security.revision,
+            reown.then_some(sids.host.as_str()),
+        )?;
+    }
+    Ok((stripped, reown, sandbox_owned && keep_owner))
+}
+
+fn restore_root(file: &File, journal: &AttachJournal) -> Result<bool> {
+    let original = base64::engine::general_purpose::STANDARD
+        .decode(&journal.original_descriptor)
+        .map_err(|e| fail(format!("Invalid saved descriptor: {e}")))?;
+    let current = read_security(file)?;
+    if current.bytes == original {
+        return Ok(true);
+    }
+    if current.owner != journal.original_owner {
+        return Err(WorkerError::new(
+            "detach_failed",
+            "The folder has a different owner than before attaching; its permissions were not restored",
+        ));
+    }
+    let mut aligned = vec![0u64; original.len().div_ceil(8)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            original.as_ptr(),
+            aligned.as_mut_ptr().cast(),
+            original.len(),
+        );
+    }
+    let psd = aligned.as_mut_ptr().cast::<c_void>();
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(psd, &mut control, &mut revision) } == 0 {
+        return Err(last("Read saved descriptor"));
+    }
+    // The kernel keeps the auto-inherited mark only when the request bit accompanies it.
+    if control & SE_DACL_AUTO_INHERITED != 0
+        && unsafe {
+            SetSecurityDescriptorControl(psd, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERIT_REQ)
+        } == 0
+    {
+        return Err(last("Prepare saved descriptor"));
+    }
+    let information = DACL_SECURITY_INFORMATION
+        | if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+    if unsafe { SetKernelObjectSecurity(file.as_raw_handle(), information, psd) } == 0 {
+        return Err(last("Restore folder security"));
+    }
+    Ok(read_security(file)?.bytes == original)
+}
+
+/// Takes the placeholder directories attach created away again, but only while they are
+/// still empty plain folders. Anything else stays and is reported.
+fn remove_placeholders(root: &Path, journal: &AttachJournal, report: &mut DetachReport) {
+    for relative in journal.created_placeholders.iter().rev() {
+        // The journal is host-writable: only plain relative paths below the folder count.
+        if normalize_relative(relative).is_err() {
+            report.problems.push(format!(
+                "{relative}: not a valid folder name in the journal; left in place"
+            ));
+            continue;
+        }
+        let mut current = root.to_path_buf();
+        let mut missing = false;
+        let mut plain_chain = true;
+        for part in relative.split('\\') {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(m) if m.is_dir() && !is_link(m.file_attributes()) => {}
+                Ok(_) => plain_chain = false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
+                Err(_) => plain_chain = false,
+            }
+        }
+        if missing {
+            continue;
+        }
+        if !plain_chain {
+            report.problems.push(format!(
+                "{relative} is no longer a plain folder (link or file); left in place"
+            ));
+            continue;
+        }
+        match std::fs::remove_dir(&current) {
+            Ok(()) => report.placeholders_removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                report.problems.push(format!(
+                    "{relative} was created by the attach but is not empty; it was left in place"
+                ));
+            }
+            Err(error) => report.problems.push(format!(
+                "{relative} was created by the attach but could not be removed ({error}); it was left in place"
+            )),
+        }
+    }
+}
+
+/// Detach logic around the privileged calls. Idempotent; resumable from the journal.
+pub fn detach_with(ctx: &Context, dir: &Path) -> Result<DetachReport> {
+    // Not while a sandbox run of the provisioning is active (it uses the folder, and its
+    // post-run check rewrites the scan marker).
+    let _lock = hold_invocation_lock(&ctx.root)?;
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Some(mut journal) = ctx.find_journal(&canonical)? else {
+        return Err(WorkerError::new(
+            "detach_failed",
+            format!(
+                "{} is not attached (no journal found in the provisioning root)",
+                dir.display()
+            ),
+        ));
+    };
+    detach_journal(ctx, &mut journal)
+}
+
+fn detach_journal(ctx: &Context, journal: &mut AttachJournal) -> Result<DetachReport> {
+    // The journal is host-writable: its path and descriptor are only used for a folder that
+    // the host owns, that passes the location rules and whose identity matches.
+    if journal.account_sid != ctx.sids.account
+        || journal.package_sid != ctx.sids.package
+        || journal.writer_sid != ctx.sids.writer
+        || journal.host_sid != ctx.sids.host
+    {
+        return Err(WorkerError::new(
+            "detach_failed",
+            "The journal belongs to another sandbox account; it was not used",
+        ));
+    }
+    journal.status = AttachmentState::Detaching;
+    ctx.write_journal(journal)?;
+    let mut report = DetachReport {
+        id: journal.id.clone(),
+        path: journal.path.clone(),
+        folder_missing: false,
+        root_restored_exactly: false,
+        objects: 0,
+        stripped: 0,
+        reowned: 0,
+        labels_removed: 0,
+        links_skipped: 0,
+        hardlinks_skipped: 0,
+        hardlinks_stripped: 0,
+        placeholders_removed: 0,
+        left_sandbox_owned: 0,
+        unprotected_metadata: Vec::new(),
+        problems: Vec::new(),
+        journal_removed: false,
+    };
+    let folder = journal.path.clone();
+    let present = std::fs::symlink_metadata(&folder).is_ok();
+    let mut manifest_note = Ok(());
+    if !present {
+        report.folder_missing = true;
+        report.problems.push(format!(
+            "{} no longer exists; nothing to restore",
+            folder.display()
+        ));
+    } else {
+        let mut guards = Vec::new();
+        let resolved = pin_chain(&folder, &mut guards)?;
+        check_location(
+            &resolved,
+            &Locations {
+                attached: Vec::new(),
+                primary_workspace: None,
+                ..ctx.locations.clone()
+            },
+        )
+        .map_err(|e| WorkerError::new("detach_failed", e.message))?;
+        let root_file = open_object(&resolved, true)?;
+        let (serial, id) = identity(&root_file)?;
+        if (serial, &id) != (journal.volume_serial, &journal.file_id)
+            || is_link(root_file.metadata()?.file_attributes())
+        {
+            return Err(WorkerError::new(
+                "attach_identity_mismatch",
+                format!(
+                    "{} is not the folder that was attached (it was replaced or moved); nothing was changed. Original permissions (SDDL): {}",
+                    folder.display(),
+                    journal.original_sddl
+                ),
+            ));
+        }
+        if read_security(&root_file)?.owner != journal.original_owner
+            || journal.original_owner != ctx.sids.host
+        {
+            return Err(WorkerError::new(
+                "detach_failed",
+                "The folder is not owned by the user who attached it; nothing was changed",
+            ));
+        }
+        // Before anything is stripped: host-owned repository metadata that appeared after the
+        // attach and was never write-protected (the launch scan protects it, but only when a
+        // run is started) is reported, so the user reviews it before using the folder again.
+        progress("Looking for repository metadata created while attached...");
+        // Folders a junction with a protected name leads to are never handed over either:
+        // re-owned, the junction would point git or the editor at user-owned content the
+        // sandbox wrote.
+        let mut keep_dirs = std::collections::HashSet::<String>::new();
+        // Nothing verified the journal's deny targets here (the attach may have been
+        // interrupted before it denied them): only those whose protection is in place are
+        // skipped by the scan and the comparison below.
+        let known = verified_known(&resolved, &journal.deny_targets, &ctx.sids);
+        match scan::scan_protected_names(
+            &resolved,
+            &ctx.sids,
+            &known,
+            scan::ScanMode::Report,
+            scan::ScanLimits::default(),
+            false,
+        ) {
+            Ok(found) => {
+                for relative in found.unprotected {
+                    report.problems.push(format!(
+                        "{relative}: repository metadata created while the folder was attached, never write-protected; review it before using git or the editor here"
+                    ));
+                    report.unprotected_metadata.push(relative);
+                }
+                for relative in found.foreign {
+                    report.problems.push(format!(
+                        "{relative}: a link, multi-link file or object of another owner named like repository metadata; review it before using git or the editor here"
+                    ));
+                }
+                for target in found.link_targets {
+                    report.problems.push(format!(
+                        "{} is the target of a link named like repository metadata; it is not handed over to you",
+                        target.display()
+                    ));
+                    keep_dirs.insert(norm(&target));
+                }
+            }
+            Err(error) => report.problems.push(format!(
+                "Repository metadata created while attached could not be checked: {}",
+                error.message
+            )),
+        }
+        // A run whose post-run check never completed (marker): compare now, while the denies
+        // the comparison relies on are still there; what is new is listed below.
+        if let Some(baseline) = pending_baseline(&ctx.root, &journal.id)
+            && let Err(error) = compare_and_record(
+                &ctx.root,
+                &resolved,
+                &ctx.sids,
+                &journal.id,
+                &known,
+                &baseline,
+            )
+        {
+            report.problems.push(format!(
+                "The check of the last run could not be recorded: {}",
+                error.message
+            ));
+        }
+        let total = journal.objects_total;
+        let sids = ctx.sids.clone();
+        let mut tick = |n: u64| progress(format!("Restoring permissions... {n}/{total}"));
+        let (mut stripped, mut reowned, mut labels) = (0u64, 0u64, 0u64);
+        let (mut left_owned, mut left_notes) = (0u64, Vec::<String>::new());
+
+        let remove_labels = journal.label_added;
+        // Folders that carried their own Low label before: what is inherited from them is
+        // the user's, not attach's.
+        let prelabelled: std::collections::HashSet<String> = journal
+            .prelabelled
+            .iter()
+            .map(|relative| norm(&resolved.join(relative)))
+            .collect();
+        let mut keep_labels_below = std::collections::HashSet::new();
+        let mut keep_owner_below = std::collections::HashSet::<PathBuf>::new();
+        let mut strip_multi = |path: &Path, file: &File, stats: &mut WalkStats| -> Result<()> {
+            if strip_sandbox_aces(file, &sids)? {
+                stats.hardlinks_stripped += 1;
+                if stats.hardlink_stripped_notes.len() < MAX_NOTES {
+                    stats.hardlink_stripped_notes.push(
+                        path.strip_prefix(&resolved)
+                            .unwrap_or(path)
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+            Ok(())
+        };
+        let stats = walk_with(
+            &resolved,
+            true,
+            true,
+            &mut tick,
+            &mut |path, file, is_dir, _, _| {
+                let relative = path.strip_prefix(&resolved).unwrap_or(path);
+                // The sandbox can build a bare repository (HEAD, objects, refs) out of any
+                // folder: such folders, link targets and everything below stay sandbox-owned.
+                let marked = is_dir
+                    && (keep_dirs.contains(&norm(path)) || scan::bare_repository_shaped(path));
+                let keep = arming_path(relative)
+                    || marked
+                    || path
+                        .parent()
+                        .is_some_and(|parent| keep_owner_below.contains(parent));
+                if is_dir && keep {
+                    keep_owner_below.insert(path.to_path_buf());
+                }
+                let (changed, owned, left) = strip_with(file, &sids, keep)?;
+                stripped += u64::from(changed);
+                reowned += u64::from(owned);
+                if left {
+                    left_owned += 1;
+                    if left_notes.len() < MAX_NOTES
+                        && (marked
+                            || relative.file_name().is_some_and(|n| {
+                                ARMING_NAMES
+                                    .iter()
+                                    .any(|a| n.to_string_lossy().eq_ignore_ascii_case(a))
+                            }))
+                    {
+                        left_notes.push(relative.to_string_lossy().into_owned());
+                    }
+                }
+                if remove_labels {
+                    let keep = prelabelled.contains(&norm(path))
+                        || path
+                            .parent()
+                            .is_some_and(|parent| keep_labels_below.contains(parent));
+                    if keep {
+                        if is_dir {
+                            keep_labels_below.insert(path.to_path_buf());
+                        }
+                    } else {
+                        labels += u64::from(strip_label(file)?);
+                    }
+                }
+                Ok(true)
+            },
+            Some(&mut strip_multi),
+        );
+        report.labels_removed = labels;
+        report.left_sandbox_owned = left_owned;
+        for note in &left_notes {
+            report.problems.push(format!(
+                "{note}: created by the sandbox, left owned by the sandbox account; review before use"
+            ));
+        }
+        if left_owned > left_notes.len() as u64 {
+            report.problems.push(format!(
+                "{} more objects inside such folders were created by the sandbox and are left owned by the sandbox account; review before use",
+                left_owned - left_notes.len() as u64
+            ));
+        }
+        report.hardlinks_stripped = stats.hardlinks_stripped;
+        for note in &stats.hardlink_stripped_notes {
+            report.problems.push(format!(
+                "{note} has several names; sandbox entries removed, label left"
+            ));
+        }
+        if stats.hardlinks_stripped > stats.hardlink_stripped_notes.len() as u64 {
+            report.problems.push(format!(
+                "{} more files have several names; sandbox entries removed, label left",
+                stats.hardlinks_stripped - stats.hardlink_stripped_notes.len() as u64
+            ));
+        }
+        report.objects = stats.objects;
+        report.stripped = stripped;
+        report.reowned = reowned;
+        report.links_skipped = stats.links;
+        report.hardlinks_skipped = stats.hardlinks;
+        for failure in &stats.failures {
+            report.problems.push(format!("Could not restore {failure}"));
+        }
+        if stats.failed > stats.failures.len() as u64 {
+            report.problems.push(format!(
+                "{} more objects could not be restored",
+                stats.failed - stats.failures.len() as u64
+            ));
+        }
+        if stats.failed > 0 {
+            report.problems.push(format!(
+                "The journal {} was kept so `ww sandbox detach` can be repeated",
+                journal_name(&journal.id)
+            ));
+            return Err(WorkerError::new(
+                "detach_failed",
+                format!(
+                    "{} objects could not be restored: {}",
+                    stats.failed,
+                    report.problems.join("; ")
+                ),
+            ));
+        }
+        progress("Restoring the folder's original permissions...");
+        report.root_restored_exactly = restore_root(&root_file, journal)?;
+        let label_exact = restore_label(&root_file, journal)?;
+        if !label_exact {
+            report.root_restored_exactly = false;
+            report.problems.push(
+                "The folder's integrity label is not byte-identical to the original".to_owned(),
+            );
+        }
+        if !report.root_restored_exactly {
+            report.problems.push(format!(
+                "The folder's descriptor is not byte-identical to the original; original SDDL: {}",
+                journal.original_sddl
+            ));
+        }
+        // The sandbox SIDs' entries on the root were removed with the descriptor restore;
+        // ownership of sandbox-created children went back in the walk.
+        drop(root_file);
+        remove_placeholders(&resolved, journal, &mut report);
+    }
+    // The findings file goes with the journal; what it still holds is said first.
+    for finding in read_findings(&ctx.root, &journal.id) {
+        report.problems.push(crate::runtime::attach_notes::sanitize_full(&format!(
+            "{} ({}, owned by {}) was created by the sandbox and was not reviewed; look at it before using git or the editor here",
+            plain(&finding_full(&journal.path, &finding.path)).display(),
+            finding.kind,
+            finding.owner
+        )));
+    }
+    let id = journal.id.clone();
+    if let Err(error) = ctx.update_manifest(|m| m.attachments.retain(|a| a.id != id)) {
+        manifest_note = Err(error);
+    }
+    manifest_note.map_err(|e| {
+        WorkerError::new(
+            "detach_failed",
+            format!(
+                "Permissions are restored, but the manifest could not be updated ({}); run the command again",
+                e.message
+            ),
+        )
+    })?;
+    std::fs::remove_file(ctx.journal_path(&journal.id))?;
+    let _ = drop_pending(&ctx.root, &journal.id);
+    let _ = std::fs::remove_file(findings_path(&ctx.root, &journal.id));
+    report.journal_removed = true;
+    Ok(report)
+}
+
+/// Detach every journal-recorded attachment. Used by `--deprovision`. Returns what could not be
+/// detached (the caller refuses unless told to keep them).
+pub(super) fn detach_all(
+    ctx: &Context,
+) -> Vec<(PathBuf, std::result::Result<DetachReport, WorkerError>)> {
+    let mut results = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&ctx.root) else {
+        return results;
+    };
+    let mut journals: Vec<AttachJournal> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("attachment-") && name.ends_with(".json")
+        })
+        .filter_map(|e| read_journal_file(&e.path()).ok())
+        .collect();
+    journals.sort_by(|a, b| a.id.cmp(&b.id));
+    for mut journal in journals {
+        let path = journal.path.clone();
+        let outcome = detach_journal(ctx, &mut journal);
+        results.push((path, outcome));
+    }
+    results
+}
+
+/// Journals in the root (for the dry run and for the attachment count).
+pub(super) fn journal_paths(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| read_journal_file(&e.path()).ok())
+        .map(|j| j.path)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// Verification (launch check) and listing; no administrator rights
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Fault {
+    health: AttachmentHealth,
+    message: String,
+}
+fn drift(message: impl Into<String>) -> Fault {
+    Fault {
+        health: AttachmentHealth::Drift,
+        message: message.into(),
+    }
+}
+
+/// Opens a path component by component, refusing reparse points anywhere below `root`.
+fn open_below(root: &Path, relative: &str) -> std::result::Result<Option<File>, Fault> {
+    if normalize_relative(relative).is_err() {
+        return Err(drift(format!("Invalid protected path {relative}")));
+    }
+    let mut current = root.to_path_buf();
+    for part in relative.split('\\') {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(m) if is_link(m.file_attributes()) => {
+                return Err(drift(format!("{relative} is now a link")));
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(None),
+        }
+    }
+    open_object(&current, false)
+        .map(Some)
+        .map_err(|e| drift(format!("Cannot open {relative}: {}", e.message)))
+}
+
+/// Verify one attachment against the real folder. `guards` receives the pinned root and
+/// journal so the state cannot change under a running session.
+fn check_attachment(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+    entry: &Attachment,
+    host: &str,
+    guards: &mut Vec<File>,
+) -> std::result::Result<(PathBuf, Vec<DenyTarget>), Fault> {
+    if !valid_id(&entry.id) {
+        return Err(drift("Invalid attachment id"));
+    }
+    let journal_path = provisioning_root.join(journal_name(&entry.id));
+    let pending = |message: &str| Fault {
+        health: AttachmentHealth::JournalPending,
+        message: message.to_owned(),
+    };
+    let mut journal_file = match trusted_file(&journal_path, host, &[], guards) {
+        Ok(file) => file,
+        Err(error) => {
+            return Err(if journal_path.exists() {
+                drift(format!(
+                    "The attachment journal is not trusted: {}",
+                    error.message
+                ))
+            } else {
+                drift("The attachment journal is missing")
+            });
+        }
+    };
+    if journal_file
+        .metadata()
+        .map_or(true, |m| m.len() > MAX_JOURNAL_BYTES)
+    {
+        return Err(drift("Oversized attachment journal"));
+    }
+    let mut bytes = Vec::new();
+    journal_file
+        .read_to_end(&mut bytes)
+        .map_err(|e| drift(e.to_string()))?;
+    let journal: AttachJournal = serde_json::from_slice(&bytes)
+        .map_err(|e| drift(format!("Invalid attachment journal: {e}")))?;
+    guards.push(journal_file);
+    if journal.schema != JOURNAL_SCHEMA
+        || journal.id != entry.id
+        || journal.host_sid != host
+        || journal.account_sid != manifest.user_sid
+        || journal.package_sid != manifest.appcontainer_sid
+        || journal.writer_sid != manifest.writer_sid
+        || norm(&journal.path) != norm(&entry.path)
+        || journal.volume_serial != entry.volume_serial
+        || journal.file_id != entry.file_id
+    {
+        return Err(drift("The journal and the manifest disagree"));
+    }
+    if journal.status != AttachmentState::Attached || entry.state != AttachmentState::Attached {
+        return Err(pending(&format!(
+            "The attachment is {:?}; finish it with `ww sandbox attach` or roll it back with `ww sandbox detach`",
+            journal.status
+        )));
+    }
+    // The folder itself.
+    let canonical = pin_chain(&journal.path, guards)
+        .map_err(|e| drift(format!("The folder cannot be opened: {}", e.message)))?;
+    let locations = Locations {
+        user_profile: None,
+        app_data: Vec::new(),
+        system: Vec::new(),
+        sandbox: std::iter::once(provisioning_root.to_path_buf())
+            .chain([manifest.private_temp.clone()])
+            .collect(),
+        primary_workspace: None,
+        attached: Vec::new(),
+    };
+    check_location(&canonical, &locations).map_err(|e| drift(e.message))?;
+    let root_file = OpenOptions::new()
+        .access_mode(FILE_TRAVERSE | READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&canonical)
+        .map_err(|e| drift(format!("The folder cannot be opened: {e}")))?;
+    let metadata = root_file.metadata().map_err(|e| drift(e.to_string()))?;
+    if !metadata.is_dir() || is_link(metadata.file_attributes()) {
+        return Err(drift("The folder is now a link or not a directory"));
+    }
+    let (serial, id) = identity(&root_file).map_err(|e| drift(e.message))?;
+    if serial != journal.volume_serial || id != journal.file_id {
+        return Err(drift(
+            "The folder is not the one that was attached (replaced or moved)",
+        ));
+    }
+    let security = read_security(&root_file).map_err(|e| drift(e.message))?;
+    let Some(aces) = &security.aces else {
+        return Err(drift("The folder has no access list"));
+    };
+    for sid in [
+        &manifest.user_sid,
+        &manifest.appcontainer_sid,
+        &manifest.writer_sid,
+    ] {
+        let granted = aces.iter().any(|a| {
+            a.kind == 0
+                && a.sid == *sid
+                && !a.inherited()
+                && a.mask & SANDBOX_MODIFY == SANDBOX_MODIFY
+                && a.flags & (OI | CI) == OI | CI
+        });
+        if !granted {
+            return Err(drift(
+                "The folder no longer grants the sandbox account, package and writer group modify access",
+            ));
+        }
+    }
+    // The Low label the AppContainer payload needs to write at all.
+    super::appcontainer::verify_low_directory(root_file.as_raw_handle())
+        .map_err(|_| drift("The folder no longer carries the inheritable Low integrity label"))?;
+    if !journal.dirs_delete_denied
+        || ![
+            &manifest.user_sid,
+            &manifest.appcontainer_sid,
+            &manifest.writer_sid,
+        ]
+        .iter()
+        .all(|sid| has_ace(aces, DENY_ACE, sid, DIR_DENY, Some(true)))
+    {
+        return Err(Fault {
+            health: AttachmentHealth::Partial,
+            message: format!(
+                "attached by an older version or the folder lost its rename protection; run `ww sandbox detach {0}` and `ww sandbox attach {0}` again",
+                entry.path.display()
+            ),
+        });
+    }
+    // Deny entries on every recorded target that still exists.
+    for target in &journal.deny_targets {
+        let Some(file) = open_below(&canonical, &target.path)? else {
+            continue;
+        };
+        let live = file.metadata().map_err(|e| drift(e.to_string()))?;
+        let mask = DenyTarget {
+            dir: live.is_dir(),
+            ..target.clone()
+        }
+        .mask();
+        let denied = read_security(&file).map_err(|e| drift(e.message))?;
+        let present = denied.aces.as_ref().is_some_and(|list| {
+            [
+                &manifest.user_sid,
+                &manifest.appcontainer_sid,
+                &manifest.writer_sid,
+            ]
+            .iter()
+            .all(|sid| has_ace(list, DENY_ACE, sid, mask, Some(true)))
+        });
+        if !present {
+            return Err(Fault {
+                health: AttachmentHealth::Partial,
+                message: format!("{} lost its protection", target.path),
+            });
+        }
+    }
+    // The directories above protected paths cannot be deleted or renamed. A journal from before
+    // that was added means the folder lacks the review R0 protections: not accepted.
+    // Same for the delete deny on pre-existing folders (renaming one to `.git` would make
+    // user-owned repository metadata the sandbox wrote).
+    if !journal.ancestors_denied || !journal.dirs_delete_denied {
+        return Err(Fault {
+            health: AttachmentHealth::Partial,
+            message: format!(
+                "attached by an older version; run `ww sandbox detach {0}` and `ww sandbox attach {0}` again",
+                entry.path.display()
+            ),
+        });
+    }
+    {
+        for relative in ancestors_of(&journal.deny_targets) {
+            let Some(file) = open_below(&canonical, &relative)? else {
+                continue;
+            };
+            if !file.metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let denied = read_security(&file).map_err(|e| drift(e.message))?;
+            let present = denied.aces.as_ref().is_some_and(|list| {
+                [
+                    &manifest.user_sid,
+                    &manifest.appcontainer_sid,
+                    &manifest.writer_sid,
+                ]
+                .iter()
+                .all(|sid| has_ace(list, DENY_ACE, sid, ANCESTOR_DENY, Some(true)))
+            });
+            if !present {
+                return Err(Fault {
+                    health: AttachmentHealth::Partial,
+                    message: format!("{relative} lost its protection"),
+                });
+            }
+        }
+    }
+    guards.push(root_file);
+    Ok((canonical, journal.deny_targets))
+}
+
+/// Launch check: the folder is a verified attachment of this provisioning. Returns its
+/// canonical path.
+pub(super) fn verify_attachment(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+    entry: &Attachment,
+    host: &str,
+    guards: &mut Vec<File>,
+) -> Result<(PathBuf, Vec<DenyTarget>)> {
+    check_attachment(provisioning_root, manifest, entry, host, guards).map_err(|fault| {
+        WorkerError::new(
+            "attachment_invalid",
+            format!(
+                "Attached folder {} is not usable ({}): {}",
+                entry.path.display(),
+                fault.health.label(),
+                fault.message
+            ),
+        )
+    })
+}
+
+/// Whether `workspace` is a verified attachment of the provisioning at `manifest_path`
+/// (no administrator rights; any failure counts as "no"). Independent of what the
+/// manifest claims: the real folder and the journal decide.
+pub fn attachment_admits(manifest_path: &Path, workspace: &Path) -> bool {
+    let Ok(host) = current_sid() else {
+        return false;
+    };
+    let Some(root) = manifest_path.parent() else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(manifest_path) else {
+        return false;
+    };
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return false;
+    }
+    let Ok(manifest) = serde_json::from_slice::<ProvisionManifest>(&bytes) else {
+        return false;
+    };
+    let Ok(wanted) = std::fs::canonicalize(workspace) else {
+        return false;
+    };
+    let Some(entry) = manifest
+        .attachments
+        .iter()
+        .find(|a| std::fs::canonicalize(&a.path).is_ok_and(|p| norm(&p) == norm(&wanted)))
+    else {
+        return false;
+    };
+    let mut guards = Vec::new();
+    check_attachment(root, &manifest, entry, &host, &mut guards).is_ok()
+}
+
+// ---------------------------------------------------------------------------------------
+// Launch scans and findings (see `windows_attach_scan.rs`)
+// ---------------------------------------------------------------------------------------
+
+pub use scan::Finding;
+
+/// What the pre-run scan hands to the launch.
+#[derive(Debug, Default)]
+pub(super) struct PreRun {
+    /// Receipt lines.
+    pub notes: Vec<String>,
+    /// The attached folders this launch checked, for the post-run scan.
+    pub folders: Vec<ScannedFolder>,
+}
+
+/// One attached folder a launch checked.
+#[derive(Debug, Clone)]
+pub(super) struct ScannedFolder {
+    pub id: String,
+    pub root: PathBuf,
+    pub denied: Vec<DenyTarget>,
+    /// Identity of every candidate seen (also kept on disk).
+    pub baseline: std::collections::HashMap<String, String>,
+}
+
+const MAX_FINDINGS_BYTES: u64 = 1024 * 1024;
+/// The persisted baseline must stay readable; more candidates than this refuse the launch.
+const MAX_BASELINE_BYTES: usize = 768 * 1024;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FindingsFile {
+    attachment: String,
+    findings: Vec<Finding>,
+}
+
+/// Written before a payload may start, removed only after its post-run check ran AND its
+/// findings are on disk. A launch that finds it (the host died, the check failed, a panic
+/// unwound) runs that check first. One marker covers every attached folder of the
+/// provisioning (any run can write into any of them), with a baseline per folder. The part of a
+/// folder that was missing when it should have been compared is carried on (with its baseline,
+/// or an empty one when it had none) until the folder is present again and compared.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ScanPending {
+    folders: Vec<PendingFolder>,
+    /// A run may have started since the marker was written (set by the pre-run scan, cleared
+    /// when the post-run scan rewrites the marker with only the carried parts).
+    #[serde(default = "marker_open")]
+    open: bool,
+}
+fn marker_open() -> bool {
+    true
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct PendingFolder {
+    attachment: String,
+    baseline: std::collections::HashMap<String, String>,
+    /// The folder was missing at a launch since this baseline was taken: it is compared
+    /// against it when it is back (otherwise the part is only its last known state).
+    #[serde(default)]
+    away: bool,
+}
+/// What older versions wrote: one marker per attached folder.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LegacyScanPending {
+    attachment: String,
+    baseline: std::collections::HashMap<String, String>,
+}
+
+/// Host-only state files next to the journal. The provisioning root is closed to the sandbox,
+/// so they are the host's alone.
+fn findings_path(provisioning_root: &Path, id: &str) -> PathBuf {
+    provisioning_root.join(format!("findings-{id}.json"))
+}
+fn scan_pending_path(provisioning_root: &Path) -> PathBuf {
+    provisioning_root.join("scan-pending.json")
+}
+fn legacy_scan_pending_path(provisioning_root: &Path, id: &str) -> PathBuf {
+    provisioning_root.join(format!("scan-pending-{id}.json"))
+}
+
+/// A finding's path on disk (`.` is the attached folder itself).
+fn finding_full(folder: &Path, relative: &str) -> PathBuf {
+    if relative == "." {
+        folder.to_path_buf()
+    } else {
+        folder.join(relative)
+    }
+}
+
+/// The unreviewed findings of one attachment; an unreadable file counts as one (fails closed).
+fn read_findings(provisioning_root: &Path, id: &str) -> Vec<Finding> {
+    let path = findings_path(provisioning_root, id);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    let broken = || {
+        vec![Finding {
+            path: ".".into(),
+            kind: format!("the findings file {} cannot be read", path.display()),
+            owner: "unknown".into(),
+            via: None,
+            shape: false,
+        }]
+    };
+    if !metadata.is_file() || metadata.len() > MAX_FINDINGS_BYTES {
+        return broken();
+    }
+    match std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<FindingsFile>(&bytes).ok())
+    {
+        Some(file) if file.attachment == id => file.findings,
+        _ => broken(),
+    }
+}
+
+/// Findings whose object is gone carry no risk any more (the folder itself and the findings
+/// about the check as a whole are kept), nor does a commondir target whose git dir is gone or
+/// no longer opens as a repository.
+fn still_there(folder: &Path, findings: Vec<Finding>) -> Vec<Finding> {
+    findings
+        .into_iter()
+        .filter(|f| {
+            f.path == "."
+                || (std::fs::symlink_metadata(finding_full(folder, &f.path)).is_ok()
+                    && (!f.shape || scan::still_shaped(&finding_full(folder, &f.path)))
+                    && f.via
+                        .as_ref()
+                        .is_none_or(|via| scan::bare_repository_shaped(&finding_full(folder, via))))
+        })
+        .collect()
+}
+
+fn write_findings(provisioning_root: &Path, id: &str, findings: &[Finding]) -> Result<()> {
+    let path = findings_path(provisioning_root, id);
+    if findings.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    let bytes = serde_json::to_vec_pretty(&FindingsFile {
+        attachment: id.to_owned(),
+        findings: findings.to_vec(),
+    })
+    .map_err(|e| fail(e.to_string()))?;
+    write_private(&path, &bytes)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })?;
+    Ok(())
+}
+
+fn finding_note(root: &Path, finding: &Finding) -> String {
+    format!(
+        "the sandbox created repository/config metadata that your own git or editor could run: {} ({}, owned by {}) - review it with `ww sandbox review`",
+        plain(&finding_full(root, &finding.path)).display(),
+        finding.kind,
+        finding.owner
+    )
+}
+
+/// Runs the post-run comparison against a baseline and records the result on disk. Findings
+/// (plus what was already recorded) are persisted before anything is cleared; a write that
+/// fails is an error, so the caller keeps the scan-pending marker. Returns the receipt lines.
+fn compare_and_record(
+    provisioning_root: &Path,
+    root: &Path,
+    sids: &SandboxSids,
+    id: &str,
+    denied: &[DenyTarget],
+    baseline: &std::collections::HashMap<String, String>,
+) -> Result<(Vec<String>, std::collections::HashMap<String, String>)> {
+    let (found, report_only, seen) =
+        match scan::post_run_scan(root, sids, denied, baseline, scan::ScanLimits::default()) {
+            Ok(result) => (result.findings, result.report_only, result.seen),
+            // An unfinished check verifies nothing: it blocks like a finding.
+            Err(error) => (
+                vec![Finding {
+                    path: ".".into(),
+                    kind: format!(
+                        "the folder could not be checked after the run ({})",
+                        error.message
+                    ),
+                    owner: "unknown".into(),
+                    via: None,
+                    shape: false,
+                }],
+                Vec::new(),
+                Default::default(),
+            ),
+        };
+    let mut notes: Vec<String> = report_only
+        .iter()
+        .map(|(path, kind)| {
+            format!(
+                "the sandbox created {} ({kind}, owned by the sandbox account); it does not block further runs, review it before you use it",
+                plain(&finding_full(root, path)).display()
+            )
+        })
+        .collect();
+    if !found.is_empty() {
+        let mut all = read_findings(provisioning_root, id);
+        for finding in &found {
+            if !all
+                .iter()
+                .any(|f| f.path.eq_ignore_ascii_case(&finding.path))
+            {
+                all.push(finding.clone());
+            }
+        }
+        write_findings(provisioning_root, id, &all)?;
+        notes.extend(found.iter().map(|f| finding_note(root, f)));
+    }
+    Ok((notes, seen))
+}
+
+/// The marker holds the baselines of all attached folders together; `parts` are (folder,
+/// size of its baseline), so the refusal names the largest contributors.
+fn check_baseline_size(bytes: usize, parts: &[(PathBuf, usize)]) -> Result<()> {
+    if bytes > MAX_BASELINE_BYTES {
+        let mut parts = parts.to_vec();
+        parts.sort_by_key(|part| std::cmp::Reverse(part.1));
+        let largest: Vec<String> = parts
+            .iter()
+            .take(3)
+            .map(|(folder, size)| {
+                format!("{} (about {} KiB)", plain(folder).display(), size / 1024)
+            })
+            .collect();
+        return Err(WorkerError::new(
+            "attach_baseline_large",
+            format!(
+                "The attached folders together hold too many repository-like objects (for example git dependencies inside node_modules) for the sandbox to record before a run; the largest parts: {}. Remove what you do not need there, or detach a folder",
+                if largest.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    largest.join(", ")
+                }
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn read_marker<T: serde::de::DeserializeOwned>(path: &Path) -> Option<std::result::Result<T, ()>> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some(
+        (metadata.is_file() && metadata.len() <= MAX_FINDINGS_BYTES)
+            .then(|| std::fs::read(path).ok())
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<T>(&bytes).ok())
+            .ok_or(()),
+    )
+}
+
+/// The baseline of a check of folder `id` that is owed (a run that never finished, or a folder
+/// that was away), if a marker names it. A marker that cannot be read counts for every folder,
+/// with an empty baseline (everything new and unprotected is then a finding: fails closed).
+fn pending_baseline(
+    provisioning_root: &Path,
+    id: &str,
+) -> Option<std::collections::HashMap<String, String>> {
+    let shared = match read_marker::<ScanPending>(&scan_pending_path(provisioning_root)) {
+        Some(Ok(marker)) => {
+            let open = marker.open;
+            marker
+                .folders
+                .into_iter()
+                .find(|f| f.attachment == id && (open || f.away))
+                .map(|f| f.baseline)
+        }
+        Some(Err(())) => Some(Default::default()),
+        None => None,
+    };
+    let legacy =
+        match read_marker::<LegacyScanPending>(&legacy_scan_pending_path(provisioning_root, id)) {
+            Some(Ok(marker)) if marker.attachment == id => Some(marker.baseline),
+            Some(_) => Some(Default::default()),
+            None => None,
+        };
+    match (shared, legacy) {
+        (Some(mut a), Some(b)) => {
+            a.extend(b);
+            Some(a)
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+/// The parts of the markers (the shared one and older per-folder ones of the manifest's
+/// attachments, which always count as open) and whether a run may have started since (open).
+/// `Err`: a marker cannot be read; every folder then counts as owed with an empty baseline.
+fn read_parts(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+) -> std::result::Result<(Vec<PendingFolder>, bool), ()> {
+    let (mut parts, mut open) =
+        match read_marker::<ScanPending>(&scan_pending_path(provisioning_root)) {
+            Some(Ok(marker)) => (marker.folders, marker.open),
+            Some(Err(())) => return Err(()),
+            None => (Vec::new(), false),
+        };
+    for entry in &manifest.attachments {
+        match read_marker::<LegacyScanPending>(&legacy_scan_pending_path(
+            provisioning_root,
+            &entry.id,
+        )) {
+            Some(Ok(marker)) if marker.attachment == entry.id => {
+                open = true;
+                match parts.iter_mut().find(|part| part.attachment == entry.id) {
+                    Some(part) => part.baseline.extend(marker.baseline),
+                    None => parts.push(PendingFolder {
+                        attachment: entry.id.clone(),
+                        baseline: marker.baseline,
+                        away: false,
+                    }),
+                }
+            }
+            Some(_) => return Err(()),
+            None => {}
+        }
+    }
+    Ok((parts, open))
+}
+
+/// Older per-folder markers in the provisioning root, as (id, path).
+fn legacy_markers(provisioning_root: &Path) -> Vec<(String, PathBuf)> {
+    std::fs::read_dir(provisioning_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.strip_prefix("scan-pending-")?.strip_suffix(".json")?;
+            Some((id.to_owned(), e.path()))
+        })
+        .collect()
+}
+
+/// Ids of the attachments the provisioning root holds journals for.
+fn journal_ids(provisioning_root: &Path) -> Vec<String> {
+    std::fs::read_dir(provisioning_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("attachment-") && name.ends_with(".json")
+        })
+        .filter_map(|e| read_journal_file(&e.path()).ok())
+        .map(|journal| journal.id)
+        .collect()
+}
+
+/// Replaces the markers with `parts` (none and not open: no marker at all). Every older
+/// per-folder marker goes: those of the manifest's folders were read into `parts`, and the
+/// others belong to no folder any more.
+fn write_marker(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+    parts: Vec<PendingFolder>,
+    open: bool,
+) -> Result<()> {
+    let path = scan_pending_path(provisioning_root);
+    if parts.is_empty() && !open {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+    } else {
+        let sizes: Vec<(PathBuf, usize)> = parts
+            .iter()
+            .map(|part| {
+                let folder = manifest
+                    .attachments
+                    .iter()
+                    .find(|a| a.id == part.attachment)
+                    .map_or_else(|| PathBuf::from(&part.attachment), |a| a.path.clone());
+                (
+                    folder,
+                    serde_json::to_vec(&part.baseline).map_or(0, |b| b.len()),
+                )
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&ScanPending {
+            folders: parts,
+            open,
+        })
+        .map_err(|e| fail(e.to_string()))?;
+        check_baseline_size(bytes.len(), &sizes)?;
+        write_private(&path, &bytes)?;
+    }
+    for (_, legacy) in legacy_markers(provisioning_root) {
+        match std::fs::remove_file(legacy) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether a run may have started whose check after it has not run yet (an open or unreadable
+/// marker, or an older per-folder one of a folder that still has a journal): attaching another
+/// folder then waits, because that check would not cover it. Older markers of folders that are
+/// gone block nothing.
+fn run_unchecked(provisioning_root: &Path) -> bool {
+    let known = journal_ids(provisioning_root);
+    let legacy = legacy_markers(provisioning_root)
+        .iter()
+        .any(|(id, _)| known.contains(id));
+    legacy
+        || match read_marker::<ScanPending>(&scan_pending_path(provisioning_root)) {
+            Some(Ok(marker)) => marker.open,
+            Some(Err(())) => true,
+            None => false,
+        }
+}
+
+/// Attach and detach run only while no sandbox run of the provisioning is active: they hold
+/// its invocation lock (a launch holds it from before its pre-run scan until after its
+/// post-run scan, and a werkWorker session holds it for its lifetime). No lock file: no
+/// launch is possible either.
+fn hold_invocation_lock(provisioning_root: &Path) -> Result<Option<File>> {
+    let busy = || {
+        WorkerError::new(
+            "sandbox_busy",
+            "A sandbox run of this provisioning is active (or a werkWorker session holds the sandbox); attaching or detaching a folder waits until it is free. Close that session or wait for the run to finish, then try again",
+        )
+    };
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(provisioning_root.join("invocation.lock"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            ) =>
+        {
+            return Err(busy());
+        }
+        Err(error) => {
+            return Err(WorkerError::new(
+                "invocation_lock_unusable",
+                format!(
+                    "The sandbox's invocation lock ({}) cannot be opened ({error}); nothing was changed",
+                    provisioning_root.join("invocation.lock").display()
+                ),
+            ));
+        }
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && !is_link(m.file_attributes()))
+    {
+        return Err(WorkerError::new(
+            "invocation_lock_unusable",
+            "The sandbox's invocation lock is not an ordinary file; nothing was changed",
+        ));
+    }
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|_| busy())?;
+    Ok(Some(file))
+}
+
+/// Detach: the part of the marker that belongs to folder `id` is done (an unreadable marker is
+/// left for the other folders), and older per-folder markers of folders without a journal go.
+fn drop_pending(provisioning_root: &Path, id: &str) -> Result<()> {
+    let _ = std::fs::remove_file(legacy_scan_pending_path(provisioning_root, id));
+    let known = journal_ids(provisioning_root);
+    for (other, legacy) in legacy_markers(provisioning_root) {
+        if !known.contains(&other) {
+            let _ = std::fs::remove_file(legacy);
+        }
+    }
+    let path = scan_pending_path(provisioning_root);
+    if let Some(Ok(mut marker)) = read_marker::<ScanPending>(&path) {
+        marker.folders.retain(|f| f.attachment != id);
+        if marker.folders.is_empty() {
+            std::fs::remove_file(&path)?;
+        } else {
+            let bytes = serde_json::to_vec(&marker).map_err(|e| fail(e.to_string()))?;
+            write_private(&path, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a folder is simply not there now (deleted or renamed, or on a volume that is not
+/// ready: unplugged or removable media): its part is then carried, it is not "invalid".
+fn folder_absent(error: &std::io::Error) -> bool {
+    const ERROR_NOT_READY: i32 = 21;
+    const ERROR_DEVICE_NOT_CONNECTED: i32 = 1167;
+    error.kind() == std::io::ErrorKind::NotFound
+        || matches!(
+            error.raw_os_error(),
+            Some(ERROR_NOT_READY | ERROR_DEVICE_NOT_CONNECTED)
+        )
+}
+
+/// The journal's deny targets whose protection is verifiably in place now: the object exists,
+/// is not a link, is of the recorded kind, belongs to the user (or Administrators/SYSTEM) and
+/// carries the explicit sandbox deny. Only these may be skipped by a comparison that nothing
+/// verified beforehand (resuming or detaching an interrupted attach, whose phase-3 walk gave
+/// the sandbox Modify on them before phase 4 denied them): anything else at a target path is
+/// judged like any other object.
+fn verified_known(root: &Path, targets: &[DenyTarget], sids: &SandboxSids) -> Vec<DenyTarget> {
+    targets
+        .iter()
+        .filter(|target| {
+            let path = root.join(&target.path);
+            let Ok(file) = open_object(&path, false) else {
+                return false;
+            };
+            let Ok(metadata) = file.metadata() else {
+                return false;
+            };
+            if is_link(metadata.file_attributes()) || metadata.is_dir() != target.dir {
+                return false;
+            }
+            read_security(&file).is_ok_and(|security| {
+                trusted_owner(&security.owner, &sids.host)
+                    && security.aces.as_ref().is_some_and(|list| {
+                        sids.all()
+                            .iter()
+                            .all(|sid| has_ace(list, DENY_ACE, sid, target.mask(), Some(true)))
+                    })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// What every admission (tool call) of the provisioning does in the attached folders, without
+/// walking them: a marker a crash left open is compared first (the run it belongs to never got
+/// its post-run check), then the launch waits while any attached folder has unreviewed
+/// findings. The walk itself runs once per payload, right before it can exist
+/// (`pre_run_scan`).
+pub(super) fn admission_check(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+    host: &str,
+) -> Result<()> {
+    let parts = read_parts(provisioning_root, manifest);
+    let open = parts.as_ref().map_or(true, |(_, open)| *open);
+    if open {
+        let sids = SandboxSids::from_manifest(manifest);
+        let (folders, missing) = verified_folders(provisioning_root, manifest, host)?;
+        let part_of = |id: &str| match &parts {
+            Ok((parts, _)) => parts
+                .iter()
+                .find(|part| part.attachment == id)
+                .map(|part| part.baseline.clone()),
+            Err(()) => Some(Default::default()),
+        };
+        let mut kept = Vec::new();
+        for (id, root, denied) in &folders {
+            if let Some(baseline) = part_of(id) {
+                let (_, seen) =
+                    compare_and_record(provisioning_root, root, &sids, id, denied, &baseline)?;
+                kept.push(PendingFolder {
+                    attachment: id.clone(),
+                    baseline: seen,
+                    away: false,
+                });
+            }
+        }
+        kept.extend(missing.iter().map(|id| PendingFolder {
+            attachment: id.clone(),
+            baseline: part_of(id).unwrap_or_default(),
+            away: true,
+        }));
+        write_marker(provisioning_root, manifest, kept, false)?;
+    }
+    let mut pending = 0;
+    for entry in &manifest.attachments {
+        if !valid_id(&entry.id) {
+            continue;
+        }
+        let all = read_findings(provisioning_root, &entry.id);
+        let kept = still_there(&entry.path, all.clone());
+        if kept.len() != all.len() {
+            write_findings(provisioning_root, &entry.id, &kept)?;
+        }
+        pending += kept.len();
+    }
+    if pending > 0 {
+        // No paths: the sandbox chose them, and this text can reach a model.
+        return Err(WorkerError::new(
+            "attach_findings_pending",
+            format!(
+                "{pending} repository/config object(s) in the attached folders of this sandbox that your own git or editor could run are not reviewed yet (left by an earlier run, or found by a launch that could not protect them). Review them with `ww sandbox review`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A pre-run scan whose payload never started (refused before it could exist, the invocation
+/// lock still held): the check it opened is owed nothing, so the marker is closed and keeps
+/// the baselines it took as the folders' last known state.
+pub(super) fn abandon_pre_run(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+) -> Result<()> {
+    match read_parts(provisioning_root, manifest) {
+        Ok((parts, _)) => write_marker(provisioning_root, manifest, parts, false),
+        // Unreadable: left as it is, the next admission compares every folder.
+        Err(()) => Ok(()),
+    }
+}
+
+type VerifiedFolder = (String, PathBuf, Vec<DenyTarget>);
+
+/// Every attached folder of the provisioning, verified like a launch in it: (id, verified
+/// folder, deny targets), and the ids of folders that no longer exist (unplugged, renamed):
+/// nothing there can be checked now, so their pending part is carried on.
+fn verified_folders(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+    host: &str,
+) -> Result<(Vec<VerifiedFolder>, Vec<String>)> {
+    let (mut folders, mut missing) = (Vec::new(), Vec::new());
+    for entry in &manifest.attachments {
+        if std::fs::symlink_metadata(&entry.path).is_err_and(|error| folder_absent(&error)) {
+            missing.push(entry.id.clone());
+            continue;
+        }
+        let mut guards = Vec::new();
+        let (root, denied) = check_attachment(provisioning_root, manifest, entry, host, &mut guards)
+            .map_err(|fault| {
+                let way_out = if fault.health == AttachmentHealth::JournalPending {
+                    "`ww sandbox attach <folder>` completes the interrupted attach, or `ww sandbox detach <folder>` removes it"
+                } else {
+                    "run `ww sandbox detach <folder>` (and attach it again if you still want it)"
+                };
+                WorkerError::new(
+                    "attachment_invalid",
+                    format!(
+                        "{}: {}. Every run checks all attached folders of the sandbox (a run can write into any of them), so none can start until it is dealt with: {way_out}",
+                        plain(&entry.path).display(),
+                        fault.message
+                    ),
+                )
+            })?;
+        folders.push((entry.id.clone(), root, denied));
+    }
+    Ok((folders, missing))
+}
+
+/// Records one folder's refusals (and, after sandbox activity, what the scan protected there:
+/// its receipt is never shown for a refused launch) as findings.
+fn record_refusals(
+    provisioning_root: &Path,
+    id: &str,
+    outcome: &scan::ScanOutcome,
+    after_activity: bool,
+) -> Result<()> {
+    let protected = outcome
+        .protected
+        .iter()
+        .filter(|_| after_activity)
+        .map(|relative| Finding {
+            path: relative.clone(),
+            kind: "protected while the sandbox was running; it may contain content the sandbox wrote (review its config and hooks)".into(),
+            owner: "you".into(),
+            via: None,
+            shape: false,
+        });
+    let mut all = read_findings(provisioning_root, id);
+    for finding in outcome
+        .refusals
+        .iter()
+        .map(|refusal| refusal.finding.clone())
+        .chain(protected)
+    {
+        if !all
+            .iter()
+            .any(|f| f.path.eq_ignore_ascii_case(&finding.path))
+        {
+            all.push(finding);
+        }
+    }
+    write_findings(provisioning_root, id, &all)
+}
+
+/// PRE-RUN scan of EVERY attached folder of the provisioning, whatever folder the launch is
+/// for (all launches share the three sandbox SIDs, so a run anywhere can write into any
+/// attached folder): first finishes the post-run check of a run that never did (marker),
+/// refuses while any folder has unreviewed findings, then protects repository metadata the
+/// user created since the last scan and writes one marker with every folder's baseline. A
+/// folder that cannot be verified refuses the launch. Must run while the invocation lock is
+/// held, with no tree of this provisioning alive, and before the payload starts. With
+/// `after_activity` a sandbox may have been running since the last scan (a retained session
+/// lease): what is protected now is reported as possibly sandbox-written instead of silently
+/// blessed.
+pub(super) fn pre_run_scan(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+    host: &str,
+    after_activity: bool,
+) -> Result<PreRun> {
+    let sids = SandboxSids::from_manifest(manifest);
+    let (folders, missing) = verified_folders(provisioning_root, manifest, host)?;
+    let parts = read_parts(provisioning_root, manifest);
+    // The baseline of a folder and whether a check against it is owed (a run that never
+    // finished, or the folder was away since).
+    let part_of = |id: &str| match &parts {
+        Ok((parts, open)) => parts
+            .iter()
+            .find(|part| part.attachment == id)
+            .map(|part| (part.baseline.clone(), *open || part.away)),
+        Err(()) => Some((Default::default(), true)),
+    };
+    // A run whose post-run check never completed, or a folder that was away: everything
+    // unprotected and new since its baseline (its last known state; all of it when there is
+    // none) is a finding, whatever the scan below would otherwise bless.
+    for (id, root, denied) in &folders {
+        if let Some((baseline, true)) = part_of(id) {
+            compare_and_record(provisioning_root, root, &sids, id, denied, &baseline)?;
+        }
+    }
+    // A folder that is away keeps its part (an empty one when it had none), marked away, so it
+    // is compared when it is back.
+    let carried: Vec<PendingFolder> = missing
+        .iter()
+        .map(|id| PendingFolder {
+            attachment: id.clone(),
+            baseline: part_of(id)
+                .map(|(baseline, _)| baseline)
+                .unwrap_or_default(),
+            away: true,
+        })
+        .collect();
+    write_marker(provisioning_root, manifest, carried.clone(), false)?;
+    let mut pending = 0;
+    for (id, root, _) in &folders {
+        let all = read_findings(provisioning_root, id);
+        let kept = still_there(root, all.clone());
+        if kept.len() != all.len() {
+            write_findings(provisioning_root, id, &kept)?;
+        }
+        pending += kept.len();
+    }
+    if pending > 0 {
+        // No paths: the sandbox chose them, and this text can reach a model.
+        return Err(WorkerError::new(
+            "attach_findings_pending",
+            format!(
+                "{pending} repository/config object(s) in the attached folders of this sandbox that your own git or editor could run are not reviewed yet (left by an earlier run, or found by a launch that could not protect them). Review them with `ww sandbox review`"
+            ),
+        ));
+    }
+    let (mut notes, mut scanned, mut refused) = (Vec::new(), Vec::new(), Vec::<String>::new());
+    let mut refusals = 0;
+    for (id, root, denied) in folders {
+        let outcome = scan::scan_recording(
+            &root,
+            &sids,
+            &denied,
+            scan::ScanMode::Protect,
+            scan::ScanLimits::default(),
+            true,
+        )?;
+        if !outcome.refusals.is_empty() {
+            // Every refusal is recorded as a finding: `ww sandbox review` lists it and
+            // `--accept` retries the protection. The other folders are still scanned, so all
+            // of it is listed at once.
+            record_refusals(provisioning_root, &id, &outcome, after_activity)?;
+            refusals += outcome.refusals.len();
+            refused.push(format!(
+                "In the attached folder {}: {}",
+                plain(&root).display(),
+                outcome.refusals[0].message
+            ));
+            continue;
+        }
+        notes.extend(outcome.protected.iter().map(|relative| {
+            let shown = plain(&root.join(relative)).display().to_string();
+            if after_activity {
+                format!(
+                    "protected repository metadata created while the sandbox was running; it may contain content the sandbox wrote, review .git\\config and the hooks: {shown}"
+                )
+            } else {
+                format!("protected new repository metadata: {shown}")
+            }
+        }));
+        scanned.push(ScannedFolder {
+            id,
+            root,
+            denied,
+            baseline: outcome.baseline,
+        });
+    }
+    if let Some(first) = refused.first() {
+        let mut message = first.clone();
+        if refusals > 1 {
+            message.push_str(&format!(
+                " ({} more object(s) could not be protected either; `ww sandbox review` lists them all)",
+                refusals - 1
+            ));
+        }
+        return Err(WorkerError::new("attach_metadata_unsafe", message));
+    }
+    // Open only when something was scanned: a check after the run is then owed.
+    let open = !scanned.is_empty();
+    let parts: Vec<PendingFolder> = scanned
+        .iter()
+        .map(|folder| PendingFolder {
+            attachment: folder.id.clone(),
+            baseline: folder.baseline.clone(),
+            away: false,
+        })
+        .chain(carried)
+        .collect();
+    write_marker(provisioning_root, manifest, parts, open)?;
+    Ok(PreRun {
+        notes,
+        folders: scanned,
+    })
+}
+
+/// POST-RUN scan of every folder the pre-run scan checked, after the payload's job drained
+/// and still under the invocation lock: whatever repository metadata, link, gitfile or
+/// bare-repository-shaped folder is neither protected nor in the folder's baseline appeared
+/// during the run and is sandbox-made. Findings are recorded in host-only files (launches are
+/// refused until they are reviewed) and returned as receipt lines. The marker is cleared only
+/// when every folder's check ran and its result is on disk; any error leaves it for the next
+/// launch.
+pub(super) fn post_run_scan(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+    folders: &[ScannedFolder],
+) -> Result<Vec<String>> {
+    let sids = SandboxSids::from_manifest(manifest);
+    let (mut notes, mut failed) = (Vec::new(), None);
+    // What each check saw becomes the folder's last known state (and, should the marker grow
+    // over its bound, the baseline the pre-run scan took instead).
+    let (mut last_known, mut fallback) = (Vec::new(), Vec::new());
+    for folder in folders {
+        match compare_and_record(
+            provisioning_root,
+            &folder.root,
+            &sids,
+            &folder.id,
+            &folder.denied,
+            &folder.baseline,
+        ) {
+            Ok((lines, seen)) => {
+                notes.extend(lines);
+                last_known.push(PendingFolder {
+                    attachment: folder.id.clone(),
+                    baseline: seen,
+                    away: false,
+                });
+                fallback.push(PendingFolder {
+                    attachment: folder.id.clone(),
+                    baseline: folder.baseline.clone(),
+                    away: false,
+                });
+            }
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    // A folder that was away at the pre-run scan and is back now may have been written during
+    // the run: compared against its carried baseline (everything new when it has none). Parts
+    // of folders still away, or that cannot be verified now, are carried on.
+    let Ok((parts, _)) = read_parts(provisioning_root, manifest) else {
+        // Unreadable: left as it is, the next launch compares every folder with nothing.
+        return Ok(notes);
+    };
+    let mut kept = Vec::new();
+    for part in parts {
+        if folders.iter().any(|f| f.id == part.attachment) {
+            continue;
+        }
+        let Some(entry) = manifest
+            .attachments
+            .iter()
+            .find(|a| a.id == part.attachment)
+        else {
+            continue;
+        };
+        if std::fs::symlink_metadata(&entry.path).is_err() {
+            kept.push(part);
+            continue;
+        }
+        let mut guards = Vec::new();
+        match check_attachment(
+            provisioning_root,
+            manifest,
+            entry,
+            &manifest.host_sid,
+            &mut guards,
+        ) {
+            Ok((root, denied)) => {
+                match compare_and_record(
+                    provisioning_root,
+                    &root,
+                    &sids,
+                    &entry.id,
+                    &denied,
+                    &part.baseline,
+                ) {
+                    Ok((lines, seen)) => {
+                        notes.extend(lines);
+                        last_known.push(PendingFolder {
+                            attachment: entry.id.clone(),
+                            baseline: seen.clone(),
+                            away: false,
+                        });
+                        fallback.push(PendingFolder {
+                            attachment: entry.id.clone(),
+                            baseline: seen,
+                            away: false,
+                        });
+                    }
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        kept.push(part);
+                    }
+                }
+            }
+            Err(_) => kept.push(part),
+        }
+    }
+    let with_last_known: Vec<PendingFolder> = last_known.into_iter().chain(kept.clone()).collect();
+    if let Err(error) = write_marker(provisioning_root, manifest, with_last_known, false) {
+        if error.code != "attach_baseline_large" {
+            return Err(error);
+        }
+        let smaller: Vec<PendingFolder> = fallback.into_iter().chain(kept).collect();
+        write_marker(provisioning_root, manifest, smaller, false)?;
+    }
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(notes),
+    }
+}
+
+/// One unreviewed finding as `ww sandbox review` shows it.
+#[derive(Clone, Debug, Serialize)]
+pub struct FindingInfo {
+    pub folder: PathBuf,
+    pub path: PathBuf,
+    pub kind: String,
+    pub owner: String,
+}
+
+fn read_manifest_file(manifest_path: &Path) -> Option<ProvisionManifest> {
+    std::fs::read(manifest_path)
+        .ok()
+        .filter(|b| b.len() as u64 <= MAX_JOURNAL_BYTES)
+        .and_then(|b| serde_json::from_slice::<ProvisionManifest>(&b).ok())
+}
+
+/// Unreviewed findings of every attached folder (read-only; findings whose object is gone are
+/// left out).
+pub fn list_findings(manifest_path: &Path) -> Vec<FindingInfo> {
+    let (Some(root), Some(manifest)) = (manifest_path.parent(), read_manifest_file(manifest_path))
+    else {
+        return Vec::new();
+    };
+    let mut infos = Vec::new();
+    for entry in &manifest.attachments {
+        if !valid_id(&entry.id) {
+            continue;
+        }
+        for finding in still_there(&entry.path, read_findings(root, &entry.id)) {
+            infos.push(FindingInfo {
+                folder: entry.path.clone(),
+                path: plain(&finding_full(&entry.path, &finding.path)),
+                kind: finding.kind,
+                owner: finding.owner,
+            });
+        }
+    }
+    infos
+}
+
+/// `ww sandbox review --accept <path>`: the user has looked at the object. Retries the
+/// protection a launch scan would apply (a deny for an object you, Administrators or SYSTEM
+/// own); when something still stands in the way, it is named with the next step and the
+/// finding stays (the next launch would only refuse again). A path that is gone is simply
+/// cleared. The path may be given as `ww sandbox review` printed it (invisible characters
+/// shown as `?`) when exactly one finding prints like that. Needs no administrator rights.
+/// Returns what was done.
+pub fn accept_finding(manifest_path: &Path, wanted: &Path) -> Result<String> {
+    let safe = |text: &str| crate::runtime::attach_notes::sanitize_full(text);
+    let not_found = || {
+        WorkerError::new(
+            "review_not_found",
+            safe(&format!(
+                "{} is not an unreviewed finding",
+                wanted.display()
+            )),
+        )
+    };
+    let (Some(root), Some(manifest), Ok(host)) = (
+        manifest_path.parent(),
+        read_manifest_file(manifest_path),
+        current_sid(),
+    ) else {
+        return Err(not_found());
+    };
+    // The findings files are read, changed and written: not while a run (whose checks write
+    // them too) or another review holds the sandbox.
+    let _lock = hold_invocation_lock(root)?;
+    let wanted_key = norm(wanted);
+    let printed = |path: &Path| norm(Path::new(&safe(&plain(path).display().to_string())));
+    let wanted_printed = printed(wanted);
+    // The exact path wins; the printed form only when it is unambiguous.
+    let (mut exact, mut alike) = (None, Vec::new());
+    for (at, entry) in manifest.attachments.iter().enumerate() {
+        if !valid_id(&entry.id) {
+            continue;
+        }
+        for (index, finding) in read_findings(root, &entry.id).iter().enumerate() {
+            let full = finding_full(&entry.path, &finding.path);
+            if norm(&full) == wanted_key {
+                exact.get_or_insert((at, index));
+            } else if printed(&full) == wanted_printed {
+                alike.push((at, index));
+            }
+        }
+    }
+    let (at, index) = match (exact, alike.as_slice()) {
+        (Some(hit), _) => hit,
+        (None, [one]) => *one,
+        (None, []) => return Err(not_found()),
+        (None, many) => {
+            return Err(WorkerError::new(
+                "review_ambiguous",
+                safe(&format!(
+                    "{} matches {} unreviewed findings as printed (their names differ only in characters shown as `?`). Nothing was accepted. Delete the objects you do not want, or pass the path with its exact characters",
+                    wanted.display(),
+                    many.len()
+                )),
+            ));
+        }
+    };
+    let entry = &manifest.attachments[at];
+    let mut all = read_findings(root, &entry.id);
+    let finding = all.remove(index);
+    let full = finding_full(&entry.path, &finding.path);
+    let mut message = format!("Reviewed: {}", safe(&plain(&full).display().to_string()));
+    let exists = finding.path == "." || std::fs::symlink_metadata(&full).is_ok();
+    if exists {
+        message.push_str(retry_protection(root, &manifest, entry, &host, &finding)?);
+    } else {
+        message.push_str(" (it no longer exists)");
+    }
+    write_findings(root, &entry.id, &all)?;
+    Ok(message)
+}
+
+/// What accepting an existing finding does, mirroring the launch scan for that one object:
+/// `Ok` (a note) clears the finding; `review_unresolved` keeps it and names what is in the way
+/// and the next step.
+fn retry_protection(
+    root: &Path,
+    manifest: &ProvisionManifest,
+    entry: &Attachment,
+    host: &str,
+    finding: &Finding,
+) -> Result<&'static str> {
+    let full = finding_full(&entry.path, &finding.path);
+    let shown = crate::runtime::attach_notes::sanitize_full(&plain(&full).display().to_string());
+    let unresolved = |text: String| {
+        WorkerError::new(
+            "review_unresolved",
+            crate::runtime::attach_notes::sanitize_full(&text),
+        )
+    };
+    let take_over = format!(
+        "Delete what you do not want; only if you made it yourself (for example from an elevated prompt), take ownership (`takeown /f \"{shown}\" /r /d y`, in an elevated prompt if needed), then accept again"
+    );
+    if finding.path == "." {
+        // Accepting the folder itself only clears: a deny on the whole root is never written.
+        if scan::bare_repository_shaped(&entry.path) {
+            return Err(unresolved(format!(
+                "{shown} still looks like a git repository (a HEAD with objects and refs, or a commondir), so git would open it and the next run would be refused again. Remove those entries from the folder, then accept again"
+            )));
+        }
+        return Ok("");
+    }
+    let sids = SandboxSids::from_manifest(manifest);
+    let metadata = std::fs::symlink_metadata(&full)?;
+    // Nothing that makes git or the editor run anything is left there (the planted entries
+    // were deleted, or the git dir leading here no longer opens): cleared, and no deny is
+    // written over what is now an ordinary folder of the user.
+    let via_live = finding.via.as_ref().is_some_and(|via| {
+        let git_dir = finding_full(&entry.path, via);
+        scan::bare_repository_shaped(&git_dir) && !scan::sandbox_owned(&git_dir, &sids)
+    });
+    if !DenyList::default().nested_match(&finding.path) && !scan::still_shaped(&full) && !via_live {
+        return Ok(if finding.shape || finding.via.is_some() {
+            " (it no longer looks like repository metadata; nothing was changed)"
+        } else {
+            // A finding about the check itself (a folder that could not be listed, say): the
+            // object is no repository metadata, so there is nothing to protect.
+            " (cleared; nothing was changed: it is not repository metadata itself, and the next launch checks it again)"
+        });
+    }
+    // Nothing below node_modules is protected; the next launch only records it.
+    let below_modules = Path::new(&finding.path).parent().is_some_and(|parent| {
+        parent
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case("node_modules"))
+    });
+    let multi = !metadata.is_dir() && path_link_count(&full).is_some_and(|n| n > 1);
+    if is_link(metadata.file_attributes()) || multi {
+        if below_modules {
+            return Ok("");
+        }
+        return Err(unresolved(format!(
+            "{shown} is a link (a junction, a symbolic link or a file with several names). Links named like repository metadata are never followed or protected, so the next run would be refused again. Delete the link itself (a junction with `rmdir \"{shown}\"`, which leaves its target alone; a file with `del \"{shown}\"`), then accept again"
+        )));
+    }
+    let owner = open_object(&full, false)
+        .and_then(|file| read_security(&file))
+        .map(|security| security.owner);
+    let class = owner
+        .as_deref()
+        .map_or(scan::OwnerClass::Other, |o| scan::owner_class(o, &sids));
+    match class {
+        scan::OwnerClass::Sandbox => {
+            return Ok(
+                " (it is owned by the sandbox account: your git does not open it, and it was left as it is)",
+            );
+        }
+        scan::OwnerClass::Other if below_modules => return Ok(""),
+        scan::OwnerClass::Other => {
+            let Ok(owner) = owner.as_deref() else {
+                // An owner nobody can read is treated as the sandbox's: delete only.
+                return Err(unresolved(format!(
+                    "The owner of {shown} cannot be read, so it is treated as written by the sandbox and werkWorker cannot protect it. Delete it (do not take ownership of it), then accept again"
+                )));
+            };
+            let label = scan::owner_label(owner, &sids);
+            return Err(unresolved(format!(
+                "{shown} is owned by {label}, so werkWorker cannot protect it and the next run would be refused again. {take_over}"
+            )));
+        }
+        scan::OwnerClass::Host => {}
+    }
+    let mut guards = Vec::new();
+    let (canonical, denied) =
+        check_attachment(root, manifest, entry, host, &mut guards).map_err(|fault| {
+            WorkerError::new(
+                "attachment_invalid",
+                format!("{}: {}", entry.path.display(), fault.message),
+            )
+        })?;
+    let object = finding_full(&canonical, &finding.path);
+    if !below_modules && metadata.is_dir() && scan::bare_repository_shaped(&object) {
+        // What the launch scan refuses in such a folder: a link in place of HEAD, objects,
+        // refs or commondir, and a commondir that leads somewhere unaccounted for.
+        for name in ["HEAD", "objects", "refs", "commondir"] {
+            if std::fs::symlink_metadata(object.join(name))
+                .is_ok_and(|m| is_link(m.file_attributes()))
+            {
+                return Err(unresolved(format!(
+                    "{shown}\\{name} is a link inside a folder git would open as a repository. Delete the link itself (`rmdir` for a junction, `del` for a file), then accept again"
+                )));
+            }
+        }
+        if std::fs::symlink_metadata(object.join("commondir")).is_ok()
+            && let Err(why) = scan::resolve_commondir(&canonical, &object)
+        {
+            return Err(unresolved(format!(
+                "{shown}: {why}, so git would read its configuration from somewhere werkWorker cannot check. Delete its commondir file (or the folder), then accept again"
+            )));
+        }
+    }
+    scan::protect_one(&canonical, &finding.path, &sids, &denied).map_err(|failure| {
+        unresolved(format!(
+            "{shown} could not be protected: {}. Still in the way: {}. {}",
+            failure.why,
+            failure.remaining.join("; "),
+            accept_next_step(&failure, &shown)
+        ))
+    })?;
+    Ok("; the sandbox can no longer change it")
+}
+
+/// The next step after a protection that failed (`shown`: the object as printed).
+fn accept_next_step(failure: &scan::Unprotectable, shown: &str) -> String {
+    if failure.sandbox_owned {
+        // Taking these over would hand the user content the sandbox wrote (a config with
+        // core.fsmonitor, hooks): the only way out is deleting it.
+        "Some of it is owned by the sandbox account, so the sandbox wrote it: delete it (do not take ownership of it, your git would then run what the sandbox wrote), then accept again".to_owned()
+    } else if failure.links {
+        "Delete the links (a junction with `rmdir`, which leaves its target alone; a file with `del`), then accept again".to_owned()
+    } else if failure.foreign_owner {
+        // Only for owners known not to be the sandbox (Administrators, SYSTEM, another account).
+        format!(
+            "Delete what you do not want; only if you made it yourself (for example from an elevated prompt), take ownership (`takeown /f \"{shown}\" /r /d y`, in an elevated prompt if needed), then accept again"
+        )
+    } else {
+        // Owned by the user already: taking ownership would change nothing.
+        "Delete what you do not want, or give yourself back the right to change its permissions (Properties > Security > Advanced: remove the entries that deny it), then accept again".to_owned()
+    }
+}
+
+/// Per attached folder: repository metadata owned by the sandbox account (made by the payload;
+/// inert for git while attached, never handed over at detach), sandbox-made findings not yet
+/// reviewed, or a note that the check could not finish. Read-only, no administrator rights;
+/// folders without anything are left out. Texts are made safe to print.
+pub fn sandbox_owned_metadata(manifest_path: &Path) -> Vec<(PathBuf, Vec<String>)> {
+    let (Some(root), Ok(host)) = (manifest_path.parent(), current_sid()) else {
+        return Vec::new();
+    };
+    let Some(manifest) = read_manifest_file(manifest_path) else {
+        return Vec::new();
+    };
+    let safe = |text: &str| crate::runtime::attach_notes::sanitize_full(text);
+    let sids = SandboxSids::from_manifest(&manifest);
+    let mut found = Vec::new();
+    for entry in &manifest.attachments {
+        let mut lines: Vec<String> = if valid_id(&entry.id) {
+            still_there(&entry.path, read_findings(root, &entry.id))
+                .iter()
+                .map(|f| {
+                    safe(&format!(
+                        "unreviewed: {} ({}, owned by {})",
+                        plain(&finding_full(&entry.path, &f.path)).display(),
+                        f.kind,
+                        f.owner
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut guards = Vec::new();
+        if let Ok((canonical, denied)) =
+            check_attachment(root, &manifest, entry, &host, &mut guards)
+        {
+            match scan::scan_protected_names(
+                &canonical,
+                &sids,
+                &denied,
+                scan::ScanMode::Report,
+                scan::ScanLimits::default(),
+                false,
+            ) {
+                Ok(outcome) => {
+                    lines.extend(outcome.sandbox_owned.into_iter().map(|relative| {
+                        safe(&plain(&canonical.join(relative)).display().to_string())
+                    }))
+                }
+                Err(error) => lines.push(safe(&format!("could not be checked: {}", error.message))),
+            }
+        }
+        if !lines.is_empty() {
+            found.push((entry.path.clone(), lines));
+        }
+    }
+    found
+}
+
+/// State of every attachment of the provisioning (manifest entries and orphaned journals).
+/// Read-only; works without administrator rights.
+pub fn list_attachments(manifest_path: &Path) -> Vec<AttachmentInfo> {
+    let Some(root) = manifest_path.parent() else {
+        return Vec::new();
+    };
+    let Ok(host) = current_sid() else {
+        return Vec::new();
+    };
+    let manifest = std::fs::read(manifest_path)
+        .ok()
+        .filter(|b| b.len() as u64 <= MAX_JOURNAL_BYTES)
+        .and_then(|b| serde_json::from_slice::<ProvisionManifest>(&b).ok());
+    let mut infos = Vec::new();
+    let mut seen = Vec::new();
+    if let Some(manifest) = &manifest {
+        for entry in &manifest.attachments {
+            seen.push(entry.id.clone());
+            let mut guards = Vec::new();
+            let (health, detail) = match check_attachment(root, manifest, entry, &host, &mut guards)
+            {
+                Ok(_) => (AttachmentHealth::Attached, "verified".to_owned()),
+                Err(fault) => (fault.health, fault.message),
+            };
+            infos.push(AttachmentInfo {
+                id: entry.id.clone(),
+                path: entry.path.clone(),
+                health,
+                detail,
+                deny_paths: entry.deny_paths.clone(),
+            });
+        }
+    }
+    // A crash between the journal and the manifest leaves a journal only.
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("attachment-") && name.ends_with(".json")) {
+            continue;
+        }
+        if let Ok(journal) = read_journal_file(&entry.path())
+            && !seen.contains(&journal.id)
+        {
+            infos.push(AttachmentInfo {
+                id: journal.id.clone(),
+                path: journal.path.clone(),
+                health: AttachmentHealth::JournalPending,
+                detail: format!(
+                    "Journal found ({:?}) but no manifest entry; `ww sandbox attach` resumes it and `ww sandbox detach` rolls it back",
+                    journal.status
+                ),
+                deny_paths: deny_summary(&journal.deny_targets),
+            });
+        }
+    }
+    infos
+}
+
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+const SYSTEM_SID: &str = "S-1-5-18";
+
+/// Who may own the project settings: the user, Administrators (what an elevated shell makes
+/// objects owned by) and SYSTEM. The sandbox account and any other principal may not.
+pub(super) fn trusted_owner(owner: &str, host: &str) -> bool {
+    owner == host || owner == ADMINISTRATORS_SID || owner == SYSTEM_SID
+}
+
+/// The three sandbox SIDs when the manifest lists `workspace` as an attached folder.
+pub(super) enum AttachedState {
+    No,
+    Yes(SandboxSids),
+    Unknown,
+}
+
+/// Whether `workspace` is an attached folder or lies inside one (a manifest that cannot be read
+/// is `Unknown`: the caller fails closed).
+pub(super) fn attached_sids_of(manifest_path: &Path, workspace: &Path) -> AttachedState {
+    let Some(manifest) = read_manifest_file(manifest_path) else {
+        return AttachedState::Unknown;
+    };
+    let key = |path: &Path| std::fs::canonicalize(path).map_or_else(|_| norm(path), |p| norm(&p));
+    let wanted = key(workspace);
+    if manifest
+        .attachments
+        .iter()
+        .any(|a| under(&wanted, &key(&a.path)))
+    {
+        AttachedState::Yes(SandboxSids::from_manifest(&manifest))
+    } else {
+        AttachedState::No
+    }
+}
+
+/// Whether the volume keeps access lists. Only such a volume can be attached, so on any other
+/// (FAT, exFAT, a share) the sandbox has no access and ownership says nothing.
+fn volume_has_persistent_acls(path: &Path) -> bool {
+    let text = plain(path).to_string_lossy().into_owned();
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return false;
+    }
+    let Ok(root) = wide(format!("{}\\", &text[..2])) else {
+        return true;
+    };
+    let (mut flags, mut name) = (0u32, [0u16; 64]);
+    if unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } == 0
+    {
+        return true;
+    }
+    flags & FILE_PERSISTENT_ACLS != 0
+}
+
+/// Host-side defence for project files the sandbox could have planted (`.werkworker\config.json`,
+/// `werk-config.json`, `secrets.json` redirect the model endpoint and carry the API key): they
+/// are read only when the `.werkworker` folder and the file belong to the current user,
+/// Administrators or SYSTEM and are not links. Inside an attached folder (named by the trusted
+/// manifest of the host configuration) the folder must also carry the explicit sandbox deny, so
+/// a `.werkworker` made by a payload is never read. Volumes without persistent access lists
+/// cannot be attached and are not checked.
+pub fn project_metadata_trusted(workspace: &Path) -> Result<()> {
+    let host = current_sid()?;
+    let (attached, sandbox) = match crate::native_host_config::load_default() {
+        Ok(Some(config)) => config
+            .windows_process_tree
+            .map_or((AttachedState::No, None), |tree| {
+                (
+                    attached_sids_of(&tree.provisioning, workspace),
+                    read_manifest_file(&tree.provisioning)
+                        .map(|manifest| SandboxSids::from_manifest(&manifest)),
+                )
+            }),
+        Ok(None) => (AttachedState::No, None),
+        Err(_) => (AttachedState::Unknown, None),
+    };
+    project_metadata_trusted_with(workspace, &host, &attached, sandbox.as_ref())
+}
+
+#[cfg(test)]
+pub(super) fn project_metadata_trusted_for(
+    workspace: &Path,
+    host: &str,
+    attached: &AttachedState,
+) -> Result<()> {
+    let sandbox = match attached {
+        AttachedState::Yes(sids) => Some(sids),
+        _ => None,
+    };
+    project_metadata_trusted_with(workspace, host, attached, sandbox)
+}
+
+/// [`project_metadata_trusted_for`] with the sandbox SIDs of the provisioning when they are
+/// known (any workspace of it, the primary one included), so a file the sandbox owns is named
+/// as written by the sandbox.
+pub(super) fn project_metadata_trusted_with(
+    workspace: &Path,
+    host: &str,
+    attached: &AttachedState,
+    sandbox: Option<&SandboxSids>,
+) -> Result<()> {
+    if !volume_has_persistent_acls(workspace) {
+        return Ok(());
+    }
+    let untrusted = |what: String| {
+        WorkerError::new(
+            "project_untrusted",
+            format!("{what}. The project settings in .werkworker were not read"),
+        )
+    };
+    // Settings someone else wrote can send the API key elsewhere: what the sandbox owns is
+    // only ever deleted; for any other owner deleting comes first, taking it back only when
+    // the user made it from another account of theirs.
+    let not_yours = |path: &Path, owner: &str| {
+        if sandbox.is_some_and(|sids| sids.all().contains(&owner)) {
+            format!(
+                "{} is owned by the sandbox account, so it was written by the sandbox: delete it (do not take ownership of it: settings the sandbox wrote can send your API key elsewhere), then set up the project settings again",
+                path.display()
+            )
+        } else {
+            let label = super::account_label(owner).map_or_else(
+                || "an account Windows cannot name".to_owned(),
+                |name| format!("the account {name}"),
+            );
+            format!(
+                "{} is owned by {label}, not by your account. If you did not create it yourself, delete it (settings someone else wrote can send your API key elsewhere) and set up the project settings again; only if you made it yourself from that account, keep it and give it back to this account (`takeown /f \"{}\" /r` in a prompt of that account, or the owner in its Security properties)",
+                path.display(),
+                path.display()
+            )
+        }
+    };
+    let dir = workspace.join(".werkworker");
+    match std::fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) if m.is_dir() && !is_link(m.file_attributes()) => {}
+        _ => {
+            return Err(untrusted(format!(
+                "{} is a link or not a folder; replace it with a real folder of your own",
+                dir.display()
+            )));
+        }
+    }
+    let checked = |path: &Path| {
+        open_object(path, false)
+            .and_then(|file| read_security(&file))
+            .map_err(|e| {
+                untrusted(format!(
+                    "{} cannot be checked ({})",
+                    path.display(),
+                    e.message
+                ))
+            })
+    };
+    let dir_security = checked(&dir)?;
+    if !trusted_owner(&dir_security.owner, host) {
+        return Err(untrusted(not_yours(&dir, &dir_security.owner)));
+    }
+    for name in ["config.json", "werk-config.json", "secrets.json"] {
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(m) if m.is_file() && !is_link(m.file_attributes()) => {}
+            _ => {
+                return Err(untrusted(format!(
+                    "{} is a link or not a file; replace it with a real file of your own",
+                    path.display()
+                )));
+            }
+        }
+        let owner = checked(&path)?.owner;
+        if !trusted_owner(&owner, host) {
+            return Err(untrusted(not_yours(&path, &owner)));
+        }
+    }
+    if matches!(attached, AttachedState::Unknown) {
+        // The configuration that says whether this folder is attached cannot be read: fail
+        // closed and require some explicit deny of a principal that is not the user's.
+        let guarded = dir_security.aces.as_ref().is_some_and(|list| {
+            list.iter().any(|a| {
+                a.kind == DENY_ACE
+                    && !a.inherited()
+                    && a.mask & (DENY_WRITE_DIR | DENY_READ) == DENY_WRITE_DIR | DENY_READ
+                    && !trusted_owner(&a.sid, host)
+            })
+        });
+        if !guarded {
+            return Err(untrusted(format!(
+                "{} lacks the sandbox deny and the sandbox configuration cannot be read to tell whether this folder is attached; run `ww sandbox status` to check the configuration",
+                dir.display()
+            )));
+        }
+    }
+    if let AttachedState::Yes(sids) = attached {
+        let denied = dir_security.aces.as_ref().is_some_and(|list| {
+            sids.all()
+                .iter()
+                .all(|sid| has_ace(list, DENY_ACE, sid, DENY_WRITE_DIR | DENY_READ, Some(true)))
+        });
+        if !denied {
+            return Err(untrusted(format!(
+                "{} in this attached folder lacks the sandbox deny, so the sandbox could have written it; run `ww sandbox detach \"{}\"` and attach the folder again",
+                dir.display(),
+                workspace.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Host-side planning (no administrator rights)
+// ---------------------------------------------------------------------------------------
+
+/// What `ww sandbox attach` shows before it asks for the single UAC prompt.
+#[derive(Debug, Serialize)]
+pub struct AttachPlan {
+    pub path: PathBuf,
+    pub preflight: Preflight,
+    pub needs_confirmation: bool,
+}
+
+/// All checks that need no administrator rights, so mistakes are reported before UAC.
+pub fn plan_attachment(
+    manifest_path: &Path,
+    dir: &Path,
+    deny: &DenyList,
+    on_progress: &mut dyn FnMut(u64),
+) -> Result<AttachPlan> {
+    let root = manifest_path
+        .parent()
+        .ok_or_else(|| refuse("Manifest path has no directory"))?;
+    let manifest: ProvisionManifest = serde_json::from_slice(
+        &std::fs::read(manifest_path)
+            .map_err(|e| refuse(format!("Cannot read the provisioning manifest: {e}")))?,
+    )
+    .map_err(|e| refuse(format!("Invalid provisioning manifest: {e}")))?;
+    let host = current_sid()?;
+    let ctx = Context::new(
+        root.to_path_buf(),
+        SandboxSids::from_manifest(&manifest),
+        Locations::from_manifest(&manifest, root, None),
+        trusted_for(&host),
+    );
+    let (canonical, _file) = {
+        let mut guards = Vec::new();
+        let canonical = pin_chain(dir, &mut guards)
+            .map_err(|e| refuse(format!("{}: {}", dir.display(), e.message)))?;
+        check_location(&canonical, &ctx.locations)?;
+        check_volume(&canonical)?;
+        let file = open_object(&canonical, false)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_dir() || is_link(metadata.file_attributes()) {
+            return Err(refuse("The folder is a link or not a plain directory"));
+        }
+        if read_security(&file)?.owner != host {
+            return Err(refuse(
+                "The folder is not owned by you; only folders you own can be attached",
+            ));
+        }
+        (canonical, file)
+    };
+    let preflight = preflight_tree(&canonical, deny, on_progress)?;
+    Ok(AttachPlan {
+        path: plain(&canonical),
+        needs_confirmation: preflight.objects() > CONFIRM_OBJECTS,
+        preflight,
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Elevated entry points
+// ---------------------------------------------------------------------------------------
+
+/// `ww-windows-provision --attach ROOT DIR [--deny-file LIST] [--accept-large]`.
+pub fn attach(
+    provisioning_root: &Path,
+    dir: &Path,
+    deny_file: Option<&Path>,
+    accept_large: bool,
+) -> Result<AttachReport> {
+    // The list is read before anything is verified or changed.
+    let deny = DenyList::from_file(deny_file)?;
+    let ctx = Context::administrator(provisioning_root, Elevated::Attach)?;
+    attach_with(&ctx, dir, &deny, accept_large)
+}
+
+/// `ww-windows-provision --detach ROOT DIR`.
+pub fn detach(provisioning_root: &Path, dir: &Path) -> Result<DetachReport> {
+    let ctx = Context::administrator(provisioning_root, Elevated::Detach)?;
+    detach_with(&ctx, dir)
+}
+
+#[path = "windows_attach_scan.rs"]
+mod scan;
+
+#[cfg(test)]
+#[path = "windows_attach_tests.rs"]
+mod tests;

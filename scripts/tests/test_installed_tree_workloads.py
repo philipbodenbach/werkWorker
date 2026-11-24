@@ -15,6 +15,17 @@ SPEC.loader.exec_module(validator)
 
 
 class InstalledWorkloads(unittest.TestCase):
+    def test_cargo_comes_from_manifest_even_outside_the_provision_directory(self):
+        with TemporaryDirectory() as temp:
+            rust = Path(temp) / "machine-rust"
+            (rust / "bin").mkdir(parents=True)
+            cargo = rust / "bin" / "cargo.exe"
+            manifest = {"toolchain_roots": [str(rust)]}
+            with self.assertRaises(FileNotFoundError):
+                validator.provisioned_cargo(manifest)
+            cargo.touch()
+            self.assertEqual(validator.provisioned_cargo(manifest), cargo.resolve())
+
     def test_list_receipt_is_bound_to_one_exact_request(self):
         turn = validator.tool_turn("process.run", {"argv": ["probe.exe", "--list"], "cwd": "fresh"})
         request = turn["deltas"][0]

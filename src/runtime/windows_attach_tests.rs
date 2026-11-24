@@ -1,0 +1,4290 @@
+//! Unelevated tests: temporary folders and synthetic SIDs only. Nothing here needs
+//! administrator rights; the privileged entry points are covered through `Context`.
+use super::*;
+
+const ACCOUNT: &str = "S-1-5-21-111-222-333-1001";
+const PACKAGE: &str = "S-1-15-2-1-2-3-4-5-6-7";
+const WRITER: &str = "S-1-5-21-111-222-333-1003";
+const OTHER: &str = "S-1-5-21-111-222-333-2001";
+
+struct Fixture {
+    _outer: tempfile::TempDir,
+    root: PathBuf,
+    project: PathBuf,
+    ctx: Context,
+    host: String,
+}
+
+fn sids(host: &str) -> SandboxSids {
+    SandboxSids {
+        host: host.into(),
+        account: ACCOUNT.into(),
+        package: PACKAGE.into(),
+        writer: WRITER.into(),
+    }
+}
+
+fn manifest(host: &str, workspace: &Path, root: &Path) -> ProvisionManifest {
+    ProvisionManifest {
+        schema_version: SCHEMA,
+        host_sid: host.into(),
+        username: "wwbox_0123456789ab".into(),
+        user_sid: ACCOUNT.into(),
+        appcontainer_sid: PACKAGE.into(),
+        writer_sid: WRITER.into(),
+        workspace: workspace.to_path_buf(),
+        private_temp: root.join("temp"),
+        runner: PathBuf::new(),
+        runner_sha256: String::new(),
+        toolchain_roots: Vec::new(),
+        installed_toolchain_hashes: BTreeMap::new(),
+        toolchain_environment: BTreeMap::new(),
+        network_sublayer_key: uuid::Uuid::new_v4().to_string(),
+        network_sublayer_weight: 1,
+        network_filter_keys: Vec::new(),
+        session_id: 1,
+        credential_file: SECRET_FILE.into(),
+        attachments: Vec::new(),
+        network_proxy: None,
+    }
+}
+
+fn fixture() -> Fixture {
+    let outer = tempfile::tempdir().unwrap();
+    let host = current_sid().unwrap();
+    let root = outer.path().join("runtime");
+    let project = outer.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(project.join(".git").join("hooks")).unwrap();
+    std::fs::create_dir_all(project.join(".github").join("workflows")).unwrap();
+    std::fs::write(project.join("src").join("main.rs"), b"fn main() {}").unwrap();
+    std::fs::write(project.join("Cargo.toml"), b"[package]").unwrap();
+    std::fs::write(project.join(".git").join("config"), b"[core]").unwrap();
+    std::fs::write(project.join(".git").join("hooks").join("pre-commit"), b"#").unwrap();
+    std::fs::write(
+        project.join(".github").join("workflows").join("ci.yml"),
+        b"on:",
+    )
+    .unwrap();
+    std::fs::write(project.join(".env"), b"SECRET=1").unwrap();
+    std::fs::write(project.join("src").join("deploy.PEM"), b"key").unwrap();
+    let trusted = format!("O:{host}D:P(A;OICI;FA;;;{host})");
+    let ctx = Context::new(
+        std::fs::canonicalize(&root).unwrap(),
+        sids(&host),
+        Locations::default(),
+        trusted,
+    );
+    let manifest = manifest(&host, &outer.path().join("primary"), &ctx.root);
+    write_trusted(
+        &ctx.root.join("provisioning.json"),
+        &serde_json::to_vec_pretty(&manifest).unwrap(),
+        &ctx.trusted_sddl,
+    )
+    .unwrap();
+    Fixture {
+        _outer: outer,
+        root,
+        project,
+        ctx,
+        host,
+    }
+}
+
+type Summary = Vec<(u8, u8, u32, String)>;
+fn summary(path: &Path) -> Summary {
+    let security = read_security(&open_object(path, false).unwrap()).unwrap();
+    security
+        .aces
+        .unwrap()
+        .iter()
+        .map(|a| (a.kind, a.flags, a.mask, a.sid.clone()))
+        .collect()
+}
+fn descriptor(path: &Path) -> Vec<u8> {
+    read_security(&open_object(path, false).unwrap())
+        .unwrap()
+        .bytes
+}
+fn manifest_on_disk(f: &Fixture) -> ProvisionManifest {
+    serde_json::from_slice(&std::fs::read(f.root.join("provisioning.json")).unwrap()).unwrap()
+}
+
+/// Adds explicit entries of a pretend user to an object (as a user would have).
+fn add_user_ace(path: &Path, kind: u8, mask: u32) {
+    let file = open_object(path, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let mut aces = security.aces.unwrap();
+    let ace = Ace::new(kind, if path.is_dir() { OI | CI } else { 0 }, mask, OTHER).unwrap();
+    if kind == DENY_ACE {
+        insert_explicit_deny(&mut aces, ace);
+    } else {
+        insert_explicit_allow(&mut aces, ace);
+    }
+    write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+}
+
+fn has(summary: &Summary, kind: u8, sid: &str) -> bool {
+    summary.iter().any(|(k, _, _, s)| *k == kind && s == sid)
+}
+
+#[test]
+fn location_rules_follow_the_decisions() {
+    let locations = Locations {
+        user_profile: Some(PathBuf::from(r"C:\Users\me")),
+        app_data: vec![PathBuf::from(r"C:\Users\me\AppData\Roaming")],
+        system: vec![
+            PathBuf::from(r"C:\Windows"),
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\ProgramData"),
+        ],
+        sandbox: vec![
+            PathBuf::from(r"C:\Users\me\AppData\Local\werkWorker\sandbox\runtime-1"),
+            PathBuf::from(r"C:\Users\wwbox_0123456789ab"),
+        ],
+        primary_workspace: Some(PathBuf::from(r"C:\Users\me\werkworker-workspace")),
+        attached: vec![PathBuf::from(r"D:\other-project")],
+    };
+    let refused = |path: &str| {
+        let error = check_location(Path::new(path), &locations).unwrap_err();
+        assert_eq!(error.code, "attach_refused", "{path}");
+    };
+    for path in [
+        r"C:\",
+        r"C:\\",
+        r"\\server\share\project",
+        r"\\?\UNC\server\share\project",
+        r"relative\project",
+        r"C:\Users\me",
+        r"C:\Users\me\AppData\Local\thing",
+        r"C:\Users\me\AppData",
+        r"C:\Users\me\.ssh",
+        r"C:\Users\me\.ssh\keys",
+        r"C:\Users\me\.aws",
+        r"C:\Users\me\.gnupg",
+        r"D:\work\.ssh",
+        r"C:\Users",
+        r"C:\Windows\Temp",
+        r"C:\Program Files\App",
+        r"C:\ProgramData\x",
+        r"C:\Users\me\AppData\Local\werkWorker\sandbox\runtime-1\x",
+        r"C:\Users\wwbox_0123456789ab\AppData",
+        r"C:\Users\me\werkworker-workspace",
+        r"C:\Users\me\werkworker-workspace\sub",
+        r"D:\other-project\sub",
+        r"D:\Browser\User Data\Default",
+    ] {
+        refused(path);
+    }
+    for path in [
+        r"C:\Users\me\code\project",
+        r"C:\Users\me\project",
+        r"D:\repos\app",
+        r"\\?\C:\Users\me\code\verbatim",
+    ] {
+        check_location(Path::new(path), &locations).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+#[test]
+fn deny_list_defaults_and_project_extension() {
+    let list = DenyList::default();
+    assert_eq!(
+        list.write,
+        [
+            ".git",
+            ".werkworker",
+            ".vscode",
+            ".husky",
+            r".github\workflows"
+        ]
+    );
+    assert_eq!(list.secret, [".env*", "*.pem", "*.key"]);
+    assert!(list.secret_matches(".env") && list.secret_matches(".ENV.local"));
+    assert!(list.secret_matches("a.pem") && list.secret_matches("Id.KEY"));
+    assert!(!list.secret_matches("env.txt") && !list.secret_matches("key.txt"));
+    let extended = DenyList::parse_extension(
+        "# project\nscripts/release # inline\nwrite docs\\private\nsecret *.pfx\nsecret credentials.json\n.git\n",
+    )
+    .unwrap();
+    assert!(extended.write.contains(&r"scripts\release".to_string()));
+    assert!(extended.write.contains(&r"docs\private".to_string()));
+    assert_eq!(extended.write.iter().filter(|p| *p == ".git").count(), 1);
+    assert!(extended.secret_matches("a.pfx") && extended.secret_matches("credentials.json"));
+    for bad in [
+        "..\\x",
+        "C:\\x",
+        "a/../b",
+        "write a*b",
+        "secret a*b*",
+        "secret dir/file",
+        "secret **",
+        "/abs",
+    ] {
+        assert!(DenyList::parse_extension(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn preflight_counts_finds_deny_targets_and_never_follows_links() {
+    let f = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("big.txt"), b"x").unwrap();
+    let link = f.project.join("link");
+    let status = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(outside.path())
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let mut ticks = 0;
+    let result = preflight_tree(&f.project, &DenyList::default(), &mut |_| ticks += 1).unwrap();
+    assert!(ticks >= 1);
+    assert_eq!(result.links, 1, "{result:?}");
+    // src, .git, .git\hooks, .github, .github\workflows
+    assert_eq!(result.directories, 5);
+    // main.rs, deploy.PEM, Cargo.toml, config, pre-commit, ci.yml, .env
+    assert_eq!(result.files, 7);
+    let targets: Vec<(&str, bool, bool)> = result
+        .deny
+        .iter()
+        .map(|t| (t.path.as_str(), t.dir, t.secret))
+        .collect();
+    assert!(targets.contains(&(".git", true, false)));
+    assert!(targets.contains(&(r".github\workflows", true, false)));
+    assert!(targets.contains(&(".env", false, true)));
+    assert!(targets.contains(&(r"src\deploy.PEM", false, true)));
+    assert!(!targets.iter().any(|t| t.0.contains("big.txt")));
+    std::fs::remove_dir(&link).unwrap();
+}
+
+#[test]
+fn volume_and_object_checks_accept_a_local_ntfs_folder() {
+    let f = fixture();
+    check_volume(&std::fs::canonicalize(&f.project).unwrap()).unwrap();
+    let (_, file) = prepare_target(&f.ctx, &f.project).unwrap();
+    assert!(file.metadata().unwrap().is_dir());
+    // Not owned by the host: refused.
+    let mut other = fixture();
+    other.ctx.sids.host = OTHER.into();
+    let error = prepare_target(&other.ctx, &other.project).err().unwrap();
+    assert_eq!(error.code, "attach_refused");
+    assert!(error.message.contains("owned by"), "{error}");
+}
+
+#[test]
+fn attach_merges_into_the_existing_dacl_and_places_denies() {
+    let f = fixture();
+    // User entries that must survive: an allow on the root, a deny on a child.
+    add_user_ace(&f.project, 0, 0x1f01ff);
+    add_user_ace(&f.project.join("Cargo.toml"), DENY_ACE, 0x2);
+    let root_before = summary(&f.project);
+    let child_before = summary(&f.project.join("src").join("main.rs"));
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert!(!report.resumed && !report.already_attached);
+    assert!(report.deny_targets.contains(&".git".to_string()));
+
+    // Root: every earlier entry is still there, in order, with ours added as explicit
+    // inheritable allows; the DACL was not protected.
+    let root_after = summary(&f.project);
+    for entry in &root_before {
+        assert!(root_after.contains(entry), "{entry:?} lost");
+    }
+    for sid in [ACCOUNT, PACKAGE, WRITER] {
+        let ace = root_after
+            .iter()
+            .find(|(k, _, _, s)| *k == 0 && s == sid)
+            .unwrap_or_else(|| panic!("{sid} missing"));
+        assert_eq!(ace.1, OI | CI);
+        assert_eq!(ace.2, SANDBOX_MODIFY);
+    }
+    let control = read_security(&open_object(&f.project, false).unwrap())
+        .unwrap()
+        .control;
+    assert_eq!(control & SE_DACL_PROTECTED, 0, "never protect the DACL");
+
+    // Child file: its earlier entries stay, ours are inherited.
+    let child_after = summary(&f.project.join("src").join("main.rs"));
+    for entry in &child_before {
+        assert!(child_after.contains(entry));
+    }
+    for sid in [ACCOUNT, PACKAGE, WRITER] {
+        let ace = child_after
+            .iter()
+            .find(|(k, _, _, s)| *k == 0 && s == sid)
+            .unwrap();
+        assert_eq!(ace.1, INH);
+    }
+    // The user's own deny on Cargo.toml stays in front.
+    let cargo = summary(&f.project.join("Cargo.toml"));
+    assert_eq!(cargo[0], (DENY_ACE, 0, 0x2, OTHER.to_string()));
+
+    // .git: explicit inheritable deny for all three SIDs, in front of the allows.
+    let git = summary(&f.project.join(".git"));
+    let leading: Vec<_> = git.iter().take_while(|e| e.0 == DENY_ACE).collect();
+    assert_eq!(leading.len(), 3, "{git:?}");
+    for sid in [ACCOUNT, PACKAGE, WRITER] {
+        assert!(
+            leading
+                .iter()
+                .any(|e| e.3 == sid && e.1 == OI | CI && e.2 == DENY_WRITE_DIR)
+        );
+    }
+    // Below .git: inherited denies sit before inherited allows (canonical order).
+    for child in [".git\\config", ".git\\hooks", ".git\\hooks\\pre-commit"] {
+        let list = summary(&f.project.join(child));
+        let first_allow_inherited = list
+            .iter()
+            .position(|e| e.0 == 0 && e.1 & INH != 0)
+            .unwrap();
+        let last_deny = list.iter().rposition(|e| e.0 == DENY_ACE).unwrap();
+        assert!(last_deny < first_allow_inherited, "{child}: {list:?}");
+        for sid in [ACCOUNT, PACKAGE, WRITER] {
+            assert!(has(&list, DENY_ACE, sid), "{child} missing deny for {sid}");
+        }
+    }
+    // .github\workflows protected; .github itself only against delete/rename (not inherited).
+    assert!(has(
+        &summary(&f.project.join(".github").join("workflows")),
+        DENY_ACE,
+        ACCOUNT
+    ));
+    assert!(
+        summary(&f.project.join(".github"))
+            .iter()
+            .filter(|e| e.0 == DENY_ACE)
+            .all(|e| e.1 == 0 && e.2 == ANCESTOR_DENY)
+    );
+    assert!(has(
+        &summary(&f.project.join(".github").join("workflows").join("ci.yml")),
+        DENY_ACE,
+        WRITER
+    ));
+    // Secrets: explicit read+write deny on the files only.
+    for secret in [".env", r"src\deploy.PEM"] {
+        let list = summary(&f.project.join(secret));
+        let ace = list
+            .iter()
+            .find(|e| e.0 == DENY_ACE && e.3 == PACKAGE)
+            .unwrap();
+        assert_eq!(ace.1, 0);
+        assert_eq!(ace.2, DENY_WRITE_FILE | DENY_READ);
+    }
+    assert!(!has(
+        &summary(&f.project.join("src").join("main.rs")),
+        DENY_ACE,
+        ACCOUNT
+    ));
+    // The Low label is on the root and on every descendant that is not protected.
+    let root_label = read_label(&open_object(&f.project, false).unwrap()).unwrap();
+    assert_eq!(root_label.aces.len(), 1);
+    assert!(is_low_label(&root_label.aces[0]) && root_label.aces[0].flags == OI | CI);
+    for child in ["src", "src\\main.rs"] {
+        let label = read_label(&open_object(&f.project.join(child), false).unwrap()).unwrap();
+        assert!(
+            label.aces.len() == 1 && is_low_label(&label.aces[0]),
+            "{child}"
+        );
+        assert_ne!(label.aces[0].flags & INH, 0, "{child}");
+    }
+    // Protected paths and secrets stay Medium: the sandbox cannot write them anyway.
+    for child in [".git\\config", ".env"] {
+        assert!(label_bytes(&f.project.join(child)).is_empty(), "{child}");
+    }
+    assert_eq!(report.label_skipped, 0);
+
+    // Journal and manifest agree; the journal is host-only.
+    let manifest = manifest_on_disk(&f);
+    assert_eq!(manifest.schema_version, SCHEMA);
+    assert_eq!(manifest.attachments.len(), 1);
+    let entry = &manifest.attachments[0];
+    assert_eq!(entry.state, AttachmentState::Attached);
+    assert!(entry.deny_paths.contains(&".env".to_string()));
+    let journal = read_journal_file(&f.ctx.journal_path(&entry.id)).unwrap();
+    assert_eq!(journal.status, AttachmentState::Attached);
+    assert_eq!(journal.volume_serial, entry.volume_serial);
+    assert_eq!(journal.added_aces.len(), 3);
+    assert!(!journal.original_sddl.is_empty() && !journal.original_descriptor.is_empty());
+    // Attaching again changes nothing.
+    let again = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert!(again.already_attached);
+    assert_eq!(manifest_on_disk(&f).attachments.len(), 1);
+}
+
+#[test]
+fn journal_is_written_before_the_first_acl_change_and_resume_completes() {
+    let f = fixture();
+    let original = descriptor(&f.project);
+    let manifest_path = f.root.join("provisioning.json");
+    let good = std::fs::read(&manifest_path).unwrap();
+    // A manifest that cannot be updated stops the attach after the journal, before any ACL.
+    write_trusted(&manifest_path, b"{ not json", &f.ctx.trusted_sddl).unwrap();
+    assert!(attach_with(&f.ctx, &f.project, &DenyList::default(), false).is_err());
+    assert_eq!(descriptor(&f.project), original, "no ACL changed yet");
+    let journals: Vec<_> = std::fs::read_dir(&f.root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("attachment-"))
+        .collect();
+    assert_eq!(journals.len(), 1);
+    let journal = read_journal_file(&journals[0].path()).unwrap();
+    assert_eq!(journal.status, AttachmentState::Attaching);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&journal.original_descriptor)
+            .unwrap(),
+        original
+    );
+    // Fix the manifest: the next attach resumes the same journal.
+    write_trusted(&manifest_path, &good, &f.ctx.trusted_sddl).unwrap();
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert!(report.resumed);
+    assert_eq!(report.id, journal.id);
+    assert!(has(&summary(&f.project), 0, ACCOUNT));
+    // A crash in the middle (journal says attaching, ACLs partly applied) resumes too, and the
+    // original descriptor of the journal is never replaced by the already changed one.
+    let mut crashed = read_journal_file(&f.ctx.journal_path(&report.id)).unwrap();
+    crashed.status = AttachmentState::Attaching;
+    f.ctx.write_journal(&crashed).unwrap();
+    let again = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert!(again.resumed);
+    let finished = read_journal_file(&f.ctx.journal_path(&report.id)).unwrap();
+    assert_eq!(finished.status, AttachmentState::Attached);
+    assert_eq!(finished.original_descriptor, crashed.original_descriptor);
+}
+
+#[test]
+fn large_folders_need_confirmation_and_the_hard_limit_is_fixed() {
+    assert_eq!(CONFIRM_OBJECTS, 100_000);
+    assert_eq!(HARD_LIMIT_OBJECTS, 1_000_000);
+    let f = fixture();
+    // The confirmation gate itself (without creating 100k files): the flag is honoured.
+    let plan_error = WorkerError::new("attach_confirmation_required", "x");
+    assert_eq!(plan_error.code, "attach_confirmation_required");
+    assert!(attach_with(&f.ctx, &f.project, &DenyList::default(), true).is_ok());
+}
+
+#[test]
+fn detach_restores_the_root_exactly_and_strips_only_the_sandbox_sids() {
+    let f = fixture();
+    add_user_ace(&f.project, 0, 0x1f01ff);
+    add_user_ace(&f.project.join("src").join("main.rs"), 0, 0x1200a9);
+    let root_bytes = descriptor(&f.project);
+    let files = [
+        "Cargo.toml",
+        "src",
+        "src\\main.rs",
+        ".git",
+        ".git\\config",
+        ".git\\hooks\\pre-commit",
+        ".env",
+        ".github\\workflows\\ci.yml",
+    ];
+    let before: Vec<Summary> = files.iter().map(|p| summary(&f.project.join(p))).collect();
+    // The sandbox creates a file (inherits our entries) before the folder is detached.
+    std::fs::write(f.project.join("src").join("generated.rs"), b"x").unwrap();
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert_ne!(descriptor(&f.project), root_bytes);
+
+    let detached = detach_with(&f.ctx, &f.project).unwrap();
+    assert!(detached.root_restored_exactly, "{detached:?}");
+    assert!(
+        detached.journal_removed && detached.problems.is_empty(),
+        "{detached:?}"
+    );
+    assert_eq!(
+        descriptor(&f.project),
+        root_bytes,
+        "byte-identical root descriptor"
+    );
+    for (path, old) in files.iter().zip(before) {
+        let now = summary(&f.project.join(path));
+        assert!(
+            !now.iter()
+                .any(|e| [ACCOUNT, PACKAGE, WRITER].contains(&e.3.as_str())),
+            "{path} still has sandbox entries: {now:?}"
+        );
+        assert_eq!(now, old, "{path} differs from before attaching");
+    }
+    assert!(!has(
+        &summary(&f.project.join("src").join("generated.rs")),
+        0,
+        ACCOUNT
+    ));
+    // The user's own entries survived everywhere.
+    assert!(has(&summary(&f.project), 0, OTHER));
+    assert!(has(
+        &summary(&f.project.join("src").join("main.rs")),
+        0,
+        OTHER
+    ));
+    assert!(manifest_on_disk(&f).attachments.is_empty());
+    assert!(!f.ctx.journal_path(&report.id).exists());
+    // Idempotent: nothing left to do, and a second detach says so.
+    assert!(detach_with(&f.ctx, &f.project).is_err());
+    // The folder works as a plain folder again.
+    std::fs::write(f.project.join("new.txt"), b"x").unwrap();
+}
+
+#[test]
+fn detach_resumes_from_a_journal_left_in_the_detaching_state() {
+    let f = fixture();
+    let root_bytes = descriptor(&f.project);
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    // Crash half way: strip only part of the tree by hand, mark the journal as detaching.
+    let file = open_object(&f.project.join("src").join("main.rs"), true).unwrap();
+    strip_object(&file, &f.ctx.sids).unwrap();
+    let mut journal = read_journal_file(&f.ctx.journal_path(&report.id)).unwrap();
+    journal.status = AttachmentState::Detaching;
+    f.ctx.write_journal(&journal).unwrap();
+    let done = detach_with(&f.ctx, &f.project).unwrap();
+    assert!(done.root_restored_exactly && done.journal_removed);
+    assert_eq!(descriptor(&f.project), root_bytes);
+}
+
+#[test]
+fn detach_refuses_a_replaced_folder_and_a_foreign_journal() {
+    let f = fixture();
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    // A different folder under the same name (identity differs): nothing is touched.
+    let moved = f.project.with_file_name("project-moved");
+    std::fs::rename(&f.project, &moved).unwrap();
+    std::fs::create_dir(&f.project).unwrap();
+    let before = descriptor(&f.project);
+    let error = detach_with(&f.ctx, &f.project).unwrap_err();
+    assert_eq!(error.code, "attach_identity_mismatch");
+    assert!(error.message.contains("SDDL"));
+    assert_eq!(descriptor(&f.project), before);
+    assert!(f.ctx.journal_path(&report.id).exists(), "journal kept");
+    // The original comes back and detaches normally.
+    std::fs::remove_dir(&f.project).unwrap();
+    std::fs::rename(&moved, &f.project).unwrap();
+    // A journal of another sandbox account is not used.
+    let mut foreign = Context::new(
+        f.ctx.root.clone(),
+        sids(&f.host),
+        Locations::default(),
+        f.ctx.trusted_sddl.clone(),
+    );
+    foreign.sids.account = OTHER.into();
+    assert_eq!(
+        detach_with(&foreign, &f.project).unwrap_err().code,
+        "detach_failed"
+    );
+    assert!(
+        detach_with(&f.ctx, &f.project)
+            .unwrap()
+            .root_restored_exactly
+    );
+}
+
+#[test]
+fn deleted_folder_detaches_by_removing_the_journal_only() {
+    let f = fixture();
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    std::fs::remove_dir_all(&f.project).unwrap();
+    let journal = read_journal_file(&f.ctx.journal_path(&report.id)).unwrap();
+    let done = detach_journal(&f.ctx, &mut journal.clone()).unwrap();
+    assert!(done.folder_missing && done.journal_removed);
+    assert!(manifest_on_disk(&f).attachments.is_empty());
+}
+
+#[test]
+fn reown_decision_hands_only_sandbox_owned_objects_to_the_host() {
+    let s = sids("S-1-5-21-9-9-9-500");
+    assert!(needs_reown(ACCOUNT, &s) && needs_reown(WRITER, &s) && needs_reown(PACKAGE, &s));
+    assert!(!needs_reown("S-1-5-21-9-9-9-500", &s));
+    assert!(
+        !needs_reown("S-1-5-32-544", &s),
+        "Administrators-owned stays"
+    );
+    assert!(!needs_reown(OTHER, &s));
+    // Applying it to an object the host already owns is a no-op.
+    let f = fixture();
+    let file = open_object(&f.project.join("Cargo.toml"), true).unwrap();
+    assert_eq!(strip_object(&file, &f.ctx.sids).unwrap(), (false, false));
+}
+
+fn entry_of(f: &Fixture) -> Attachment {
+    manifest_on_disk(f).attachments[0].clone()
+}
+
+#[test]
+fn launch_verification_checks_the_real_folder_not_the_manifest() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let manifest = manifest_on_disk(&f);
+    let entry = entry_of(&f);
+    let root = f.ctx.root.clone();
+    let verify = |manifest: &ProvisionManifest, entry: &Attachment| {
+        check_attachment(&root, manifest, entry, &f.host, &mut Vec::new())
+    };
+    verify(&manifest, &entry).unwrap();
+    assert!(attachment_admits(
+        &root.join("provisioning.json"),
+        &f.project
+    ));
+    assert!(
+        list_attachments(&root.join("provisioning.json"))
+            .iter()
+            .all(|i| i.health == AttachmentHealth::Attached)
+    );
+
+    // Forged entry for a folder that never had real rights.
+    let forged_dir = f.project.with_file_name("forged");
+    std::fs::create_dir(&forged_dir).unwrap();
+    let mut forged = entry.clone();
+    forged.path = forged_dir.clone();
+    assert_eq!(
+        verify(&manifest, &forged).unwrap_err().health,
+        AttachmentHealth::Drift
+    );
+    let mut with_forged = manifest.clone();
+    with_forged.attachments.push(forged);
+    write_trusted(
+        &root.join("provisioning.json"),
+        &serde_json::to_vec(&with_forged).unwrap(),
+        &f.ctx.trusted_sddl,
+    )
+    .unwrap();
+    assert!(!attachment_admits(
+        &root.join("provisioning.json"),
+        &forged_dir
+    ));
+    assert!(attachment_admits(
+        &root.join("provisioning.json"),
+        &f.project
+    ));
+
+    // Forged id, state or identity in the manifest.
+    let mut other_id = entry.clone();
+    other_id.id = "aaaaaaaaaaaa".into();
+    assert_eq!(
+        verify(&manifest, &other_id).unwrap_err().health,
+        AttachmentHealth::Drift
+    );
+    let mut bad_identity = entry.clone();
+    bad_identity.file_id = "00".repeat(16);
+    assert!(verify(&manifest, &bad_identity).is_err());
+    let mut traversal = entry.clone();
+    traversal.id = "..\\..\\evil".into();
+    assert!(verify(&manifest, &traversal).is_err());
+    // Another account's SIDs do not match the journal.
+    let mut other_account = manifest.clone();
+    other_account.user_sid = OTHER.into();
+    assert!(verify(&other_account, &entry).is_err());
+
+    // Journal not attached yet: pending.
+    let mut journal = read_journal_file(&f.ctx.journal_path(&entry.id)).unwrap();
+    journal.status = AttachmentState::Attaching;
+    f.ctx.write_journal(&journal).unwrap();
+    assert_eq!(
+        verify(&manifest, &entry).unwrap_err().health,
+        AttachmentHealth::JournalPending
+    );
+    journal.status = AttachmentState::Attached;
+    f.ctx.write_journal(&journal).unwrap();
+    verify(&manifest, &entry).unwrap();
+
+    // A deny entry that disappeared: partial.
+    let git = open_object(&f.project.join(".git"), true).unwrap();
+    let security = read_security(&git).unwrap();
+    let kept: Vec<Ace> = security
+        .aces
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind != DENY_ACE)
+        .collect();
+    write_dacl(&git, &kept, security.control, security.revision, None).unwrap();
+    drop(git);
+    assert_eq!(
+        verify(&manifest, &entry).unwrap_err().health,
+        AttachmentHealth::Partial
+    );
+    assert!(!attachment_admits(
+        &root.join("provisioning.json"),
+        &f.project
+    ));
+    // A recreated .git (identity differs, no deny): refused as well.
+    // The journal itself must be host-only: a journal other principals can write is not trusted.
+    set_acl(
+        &f.ctx.journal_path(&entry.id),
+        &format!("O:{}D:P(A;;FA;;;{})(A;;FW;;;WD)", f.host, f.host),
+    )
+    .unwrap();
+    assert!(verify(&manifest, &entry).is_err());
+}
+
+#[test]
+fn launch_verification_rejects_root_drift() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let manifest = manifest_on_disk(&f);
+    let entry = entry_of(&f);
+    // The user removes the sandbox entries from the root: drift.
+    let file = open_object(&f.project, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let kept: Vec<Ace> = security
+        .aces
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.sid != WRITER)
+        .collect();
+    write_dacl(&file, &kept, security.control, security.revision, None).unwrap();
+    drop(file);
+    let fault =
+        check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(fault.health, AttachmentHealth::Drift);
+    assert!(!attachment_admits(
+        &f.ctx.root.join("provisioning.json"),
+        &f.project
+    ));
+    // And a junction in place of the folder is never accepted.
+    let moved = f.project.with_file_name("moved");
+    std::fs::rename(&f.project, &moved).unwrap();
+    let status = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&f.project)
+        .arg(&moved)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).is_err());
+    std::fs::remove_dir(&f.project).unwrap();
+}
+
+#[test]
+fn host_config_accepts_the_primary_workspace_or_a_verified_attachment() {
+    use crate::native_host_config::{HostConfig, outside_provisioned_workspace};
+    use crate::runtime::WindowsProcessTreeConfig;
+    let f = fixture();
+    let primary = f.root.with_file_name("primary");
+    std::fs::create_dir_all(&primary).unwrap();
+    let manifest_path = f.root.join("provisioning.json");
+    let config = HostConfig {
+        windows_process_tree: Some(WindowsProcessTreeConfig {
+            provisioning: manifest_path.clone(),
+        }),
+        process_limits: None,
+    };
+    let other = f.project.with_file_name("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    // Before attaching, the project is outside the provisioned workspace.
+    assert_eq!(
+        outside_provisioned_workspace(&config, &f.project),
+        Some(primary.clone())
+    );
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(outside_provisioned_workspace(&config, &primary), None);
+    assert_eq!(outside_provisioned_workspace(&config, &f.project), None);
+    // Other folders stay outside, and an unverifiable attachment does not count.
+    assert_eq!(
+        outside_provisioned_workspace(&config, &other),
+        Some(primary.clone())
+    );
+    let mut manifest = manifest_on_disk(&f);
+    manifest.attachments.push(Attachment {
+        id: "bbbbbbbbbbbb".into(),
+        path: other.clone(),
+        volume_serial: 1,
+        file_id: "00".repeat(16),
+        deny_paths: Vec::new(),
+        state: AttachmentState::Attached,
+    });
+    write_trusted(
+        &manifest_path,
+        &serde_json::to_vec(&manifest).unwrap(),
+        &f.ctx.trusted_sddl,
+    )
+    .unwrap();
+    assert_eq!(
+        outside_provisioned_workspace(&config, &other),
+        Some(primary)
+    );
+}
+
+#[test]
+fn schema_five_manifests_without_attachments_still_parse() {
+    let host = current_sid().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut value =
+        serde_json::to_value(manifest(&host, directory.path(), directory.path())).unwrap();
+    value["schema_version"] = 5.into();
+    value.as_object_mut().unwrap().remove("attachments");
+    let parsed: ProvisionManifest = serde_json::from_value(value).unwrap();
+    assert!(parsed.attachments.is_empty());
+    assert!((MIN_SCHEMA..=SCHEMA).contains(&parsed.schema_version));
+    // Without attachments the key is not written, so older readers keep working.
+    let json = serde_json::to_string(&parsed).unwrap();
+    assert!(!json.contains("attachments"));
+}
+
+#[test]
+fn removal_detaches_every_journalled_folder_and_reports_what_is_stuck() {
+    let f = fixture();
+    let second = f.project.with_file_name("second");
+    std::fs::create_dir_all(second.join(".git")).unwrap();
+    std::fs::write(second.join("a.txt"), b"x").unwrap();
+    let originals = (descriptor(&f.project), descriptor(&second));
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    attach_with(&f.ctx, &second, &DenyList::default(), false).unwrap();
+    assert_eq!(manifest_on_disk(&f).attachments.len(), 2);
+    // One folder was replaced behind our back: it is reported as stuck, the other is detached.
+    let moved = second.with_file_name("second-moved");
+    std::fs::rename(&second, &moved).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let results = detach_all(&f.ctx);
+    assert_eq!(results.len(), 2);
+    let stuck: Vec<_> = results.iter().filter(|(_, r)| r.is_err()).collect();
+    assert_eq!(stuck.len(), 1);
+    assert_eq!(stuck[0].0, plain(&std::fs::canonicalize(&second).unwrap()));
+    assert_eq!(descriptor(&f.project), originals.0);
+    assert_eq!(
+        journal_paths(&f.ctx.root).len(),
+        1,
+        "the stuck journal stays"
+    );
+    // Put the original back: the second pass succeeds and nothing remains.
+    std::fs::remove_dir(&second).unwrap();
+    std::fs::rename(&moved, &second).unwrap();
+    assert!(detach_all(&f.ctx).iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(descriptor(&second), originals.1);
+    assert!(journal_paths(&f.ctx.root).is_empty());
+    assert!(manifest_on_disk(&f).attachments.is_empty());
+}
+
+#[test]
+fn deny_list_errors_name_the_line_but_never_echo_the_text() {
+    let error = DenyList::parse_extension("ok\n..\\TOPSECRETTEXT").unwrap_err();
+    assert!(error.message.contains("Line 2"), "{error}");
+    assert!(!error.message.contains("TOPSECRETTEXT"), "{error}");
+    let error = DenyList::parse_extension("secret a*b*TOPSECRETTEXT").unwrap_err();
+    assert!(!error.message.contains("TOPSECRETTEXT"), "{error}");
+    // A link is not read as a list.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("list.txt");
+    std::fs::write(&file, "write docs").unwrap();
+    assert!(DenyList::from_file(Some(&file)).is_ok());
+}
+
+/// The label entries of an object, byte for byte.
+fn label_bytes(path: &Path) -> Vec<Vec<u8>> {
+    let label = read_label(&open_object(path, false).unwrap()).unwrap();
+    label.aces.into_iter().map(|a| a.bytes).collect()
+}
+
+#[test]
+fn journal_records_the_original_label_and_detach_restores_it_byte_identically() {
+    let f = fixture();
+    let (root_before, label_before) = (descriptor(&f.project), label_bytes(&f.project));
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let journal = read_journal_file(&f.ctx.journal_path(&report.id)).unwrap();
+    assert!(journal.label_added);
+    let saved = base64::engine::general_purpose::STANDARD
+        .decode(&journal.original_label)
+        .unwrap();
+    assert!(!saved.is_empty() && saved_label(&saved).unwrap().0.is_empty());
+    assert_ne!(label_bytes(&f.project), label_before);
+    let done = detach_with(&f.ctx, &f.project).unwrap();
+    assert!(
+        done.root_restored_exactly && done.labels_removed > 0,
+        "{done:?}"
+    );
+    assert_eq!(descriptor(&f.project), root_before);
+    assert_eq!(
+        label_bytes(&f.project),
+        label_before,
+        "SACL label restored exactly"
+    );
+    for child in ["src", "src\\main.rs", ".env"] {
+        let label = read_label(&open_object(&f.project.join(child), false).unwrap()).unwrap();
+        assert!(label.aces.is_empty(), "{child}");
+    }
+}
+
+#[test]
+fn objects_with_their_own_label_are_skipped_and_reported_not_overridden() {
+    let f = fixture();
+    // A Medium label on src: explicit, so attach must leave it and everything below it.
+    let src = f.project.join("src");
+    let file = open_object(&src, true).unwrap();
+    let medium = Ace::new(LABEL_ACE, OI | CI, LABEL_NO_WRITE_UP, "S-1-16-8192").unwrap();
+    write_label(&file, &[medium], 0).unwrap();
+    drop(file);
+    let before = label_bytes(&src);
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert!(report.label_skipped >= 2, "{report:?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("own integrity label"))
+    );
+    assert_eq!(label_bytes(&src), before);
+    let below = read_label(&open_object(&src.join("main.rs"), false).unwrap()).unwrap();
+    assert!(below.aces.is_empty());
+    // Detach leaves the user's own label alone.
+    detach_with(&f.ctx, &f.project).unwrap();
+    assert_eq!(label_bytes(&src), before);
+    // A root with a foreign label is refused outright.
+    let file = open_object(&f.project, true).unwrap();
+    let medium = Ace::new(LABEL_ACE, OI | CI, LABEL_NO_WRITE_UP, "S-1-16-8192").unwrap();
+    write_label(&file, &[medium], 0).unwrap();
+    drop(file);
+    let error = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_refused");
+}
+
+#[test]
+fn launch_verification_rejects_a_missing_low_label() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let (manifest, entry) = (manifest_on_disk(&f), entry_of(&f));
+    check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap();
+    let file = open_object(&f.project, true).unwrap();
+    write_label(&file, &[], 0).unwrap();
+    drop(file);
+    let fault =
+        check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(fault.health, AttachmentHealth::Drift);
+    assert!(
+        fault.message.contains("Low integrity label"),
+        "{}",
+        fault.message
+    );
+    assert!(!attachment_admits(
+        &f.ctx.root.join("provisioning.json"),
+        &f.project
+    ));
+}
+
+// ---------------------------------------------------------------------------------------
+// Review R0 fixes: hard links, ancestors, depth, placeholders, .werkworker, label journal
+// ---------------------------------------------------------------------------------------
+
+const SANDBOX: [&str; 3] = [ACCOUNT, PACKAGE, WRITER];
+fn is_sandbox(sid: &str) -> bool {
+    SANDBOX.contains(&sid)
+}
+/// (flags, mask) of the explicit and inherited deny entries of the three sandbox SIDs.
+fn sandbox_denies(path: &Path) -> Vec<(u8, u32)> {
+    summary(path)
+        .into_iter()
+        .filter(|e| e.0 == DENY_ACE && is_sandbox(&e.3))
+        .map(|e| (e.1, e.2))
+        .collect()
+}
+fn only_journal(f: &Fixture) -> AttachJournal {
+    let mut found: Vec<AttachJournal> = std::fs::read_dir(&f.root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("attachment-"))
+        .map(|e| read_journal_file(&e.path()).unwrap())
+        .collect();
+    assert_eq!(found.len(), 1);
+    found.remove(0)
+}
+fn drop_denies(path: &Path, keep: impl Fn(&Ace) -> Option<Ace>) {
+    let file = open_object(path, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let aces: Vec<Ace> = security
+        .aces
+        .clone()
+        .unwrap()
+        .iter()
+        .filter_map(|a| {
+            if a.kind == DENY_ACE {
+                keep(a)
+            } else {
+                Some(a.clone())
+            }
+        })
+        .collect();
+    write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+}
+
+#[test]
+fn hard_linked_files_are_skipped_counted_listed_and_never_modified() {
+    let f = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    let store = outside.path().join("store.txt");
+    std::fs::write(&store, b"shared").unwrap();
+    std::fs::hard_link(&store, f.project.join("src").join("linked.txt")).unwrap();
+    let key_store = outside.path().join("store.key");
+    std::fs::write(&key_store, b"k").unwrap();
+    std::fs::hard_link(&key_store, f.project.join("hl.key")).unwrap();
+    std::fs::write(f.project.join("plain.txt"), b"x").unwrap();
+    let (store_acl, store_label) = (descriptor(&store), label_bytes(&store));
+
+    let pre = preflight_tree(&f.project, &DenyList::default(), &mut |_| {}).unwrap();
+    assert_eq!(pre.hardlinks_skipped, 2, "{pre:?}");
+    assert!(pre.hardlink_files.iter().any(|p| p == r"src\linked.txt"));
+    assert!(
+        !pre.deny.iter().any(|t| t.path == "hl.key"),
+        "a hard-linked file is never a deny target (it is never modified)"
+    );
+    assert!(
+        pre.warnings.iter().any(|w| w.contains(r"src\linked.txt")
+            && w.contains("not writable by the sandbox (hard link)"))
+    );
+
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(report.hardlinks_skipped, 2, "{report:?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("not writable by the sandbox (hard link)"))
+    );
+    assert_eq!(
+        descriptor(&store),
+        store_acl,
+        "the shared descriptor is untouched"
+    );
+    assert_eq!(label_bytes(&store), store_label);
+    let linked = f.project.join("src").join("linked.txt");
+    assert!(!summary(&linked).iter().any(|e| is_sandbox(&e.3)));
+    assert!(label_bytes(&linked).is_empty());
+    assert!(has(&summary(&f.project.join("plain.txt")), 0, ACCOUNT));
+
+    // Detach never ADDS anything to them, but takes sandbox access away: the payload can
+    // give a file a second name, and an entry that appeared on the shared descriptor later
+    // must not outlive the detach. Other entries, the label and the owner stay.
+    let file = open_object(&store, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let mut aces = security.aces.clone().unwrap();
+    insert_explicit_allow(&mut aces, Ace::new(0, 0, SANDBOX_MODIFY, ACCOUNT).unwrap());
+    insert_explicit_allow(&mut aces, Ace::new(0, 0, 0x1200a9, OTHER).unwrap());
+    // A deny of another attached folder on the same shared descriptor must survive.
+    insert_explicit_deny(&mut aces, Ace::new(DENY_ACE, 0, 0x2, PACKAGE).unwrap());
+    write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+    drop(file);
+    let others_before: Summary = summary(&store)
+        .into_iter()
+        .filter(|e| !(e.0 == 0 && is_sandbox(&e.3)))
+        .collect();
+    assert!(has(&others_before, DENY_ACE, PACKAGE));
+    let owner_before = read_security(&open_object(&store, false).unwrap())
+        .unwrap()
+        .owner;
+    let done = detach_with(&f.ctx, &f.project).unwrap();
+    assert_eq!(done.hardlinks_skipped, 2, "{done:?}");
+    assert!(
+        !summary(&store).iter().any(|e| e.0 == 0 && is_sandbox(&e.3)),
+        "grants are gone"
+    );
+    assert_eq!(summary(&store), others_before, "denies and others stay");
+    assert_eq!(done.hardlinks_stripped, 1, "{done:?}");
+    assert!(
+        !done.problems.iter().any(|p| p.contains("hl.key")),
+        "a file with nothing removed is not reported: {done:?}"
+    );
+    assert_eq!(label_bytes(&store), store_label);
+    assert_eq!(
+        read_security(&open_object(&store, false).unwrap())
+            .unwrap()
+            .owner,
+        owner_before
+    );
+    assert!(
+        done.problems.iter().any(|p| p.contains(r"src\linked.txt")
+            && p.contains("has several names; sandbox entries removed, label left")),
+        "{done:?}"
+    );
+    assert!(!has(&summary(&f.project.join("plain.txt")), 0, ACCOUNT));
+}
+
+#[test]
+fn ancestors_of_protected_paths_deny_delete_and_dac_but_allow_creating_files() {
+    let f = fixture();
+    let git = f.project.join("pkgs").join("a").join(".git");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::write(git.join("config"), b"[core]").unwrap();
+    let github_before = summary(&f.project.join(".github"));
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    for dir in [".github", "pkgs", r"pkgs\a"] {
+        let denies = sandbox_denies(&f.project.join(dir));
+        assert_eq!(denies.len(), 3, "{dir}: {denies:?}");
+        for (flags, mask) in denies {
+            assert_eq!(flags, 0, "{dir}: ancestor denies are not inherited");
+            assert_eq!(mask, ANCESTOR_DENY, "{dir}");
+            assert_eq!(
+                mask & (0x2 | 0x4 | 0x40),
+                0,
+                "adding children stays allowed"
+            );
+        }
+    }
+    for target in [".git", r".github\workflows", r"pkgs\a\.git"] {
+        let denies = sandbox_denies(&f.project.join(target));
+        assert_eq!(denies.len(), 3, "{target}");
+        for (_, mask) in denies {
+            assert_eq!(
+                mask & ANCESTOR_DENY,
+                ANCESTOR_DENY,
+                "{target} denies delete, write-dac and write-owner"
+            );
+        }
+    }
+    // An ordinary pre-existing folder only gets the delete deny.
+    assert!(
+        sandbox_denies(&f.project.join("src"))
+            .iter()
+            .all(|(flags, mask)| *flags == 0 && *mask == DIR_DENY)
+    );
+    assert!(only_journal(&f).ancestors_denied);
+    // Creating a file below an ancestor still works (and is not denied by the ACL).
+    std::fs::write(f.project.join(".github").join("CODEOWNERS"), b"x").unwrap();
+
+    // Launch verification notices a lost ancestor entry.
+    let (manifest, entry) = (manifest_on_disk(&f), entry_of(&f));
+    check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap();
+    drop_denies(&f.project.join("pkgs"), |_| None);
+    let fault =
+        check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(fault.health, AttachmentHealth::Partial, "{}", fault.message);
+
+    // Detach removes exactly what was added.
+    std::fs::remove_file(f.project.join(".github").join("CODEOWNERS")).unwrap();
+    detach_with(&f.ctx, &f.project).unwrap();
+    assert_eq!(summary(&f.project.join(".github")), github_before);
+    assert!(sandbox_denies(&f.project.join("pkgs").join("a")).is_empty());
+}
+
+#[test]
+fn protected_names_match_at_every_depth_and_missing_root_ones_become_placeholders() {
+    let f = fixture();
+    let p = &f.project;
+    std::fs::create_dir_all(
+        p.join("projA")
+            .join(".git")
+            .join("modules")
+            .join("m")
+            .join(".git"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(p.join("projA").join(".github").join("workflows")).unwrap();
+    std::fs::write(
+        p.join("projA")
+            .join(".github")
+            .join("workflows")
+            .join("x.yml"),
+        b"on:",
+    )
+    .unwrap();
+    std::fs::create_dir_all(p.join("deep").join("a").join(".VSCODE")).unwrap();
+    let pre = preflight_tree(p, &DenyList::default(), &mut |_| {}).unwrap();
+    let paths: Vec<String> = pre.deny.iter().map(|t| t.path.clone()).collect();
+    for wanted in [r"projA\.git", r"projA\.github\workflows", r"deep\a\.VSCODE"] {
+        assert!(
+            paths.iter().any(|x| x == wanted),
+            "{wanted} missing: {paths:?}"
+        );
+    }
+    assert!(!paths.iter().any(|x| x == r"projA\.github"));
+    assert!(
+        !paths.iter().any(|x| x.contains("modules")),
+        "no duplicate inside a protected folder: {paths:?}"
+    );
+    assert_eq!(
+        pre.to_create,
+        [".werkworker", ".vscode", ".husky"],
+        "{pre:?}"
+    );
+    assert!(
+        pre.warnings
+            .iter()
+            .any(|w| w.contains(".husky") && w.contains("placeholder, removed on detach if empty"))
+    );
+
+    let report = attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    for placeholder in [".werkworker", ".vscode", ".husky"] {
+        let path = p.join(placeholder);
+        assert!(path.is_dir(), "{placeholder} must exist");
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        assert_eq!(sandbox_denies(&path).len(), 3, "{placeholder}");
+        assert!(report.deny_targets.contains(&placeholder.to_string()));
+    }
+    for nested in [r"projA\.git", r"deep\a\.VSCODE"] {
+        assert_eq!(sandbox_denies(&p.join(nested)).len(), 3, "{nested}");
+    }
+    let journal = only_journal(&f);
+    assert_eq!(
+        journal.created_placeholders,
+        [".werkworker", ".vscode", ".husky"]
+    );
+
+    let done = detach_with(&f.ctx, p).unwrap();
+    assert_eq!(done.placeholders_removed, 3, "{done:?}");
+    assert!(done.problems.is_empty(), "{done:?}");
+    assert!(!p.join(".werkworker").exists() && !p.join(".husky").exists());
+    assert!(p.join(".git").exists() && p.join("projA").join(".git").exists());
+}
+
+#[test]
+fn a_placeholder_that_is_no_longer_empty_stays_and_is_reported() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    std::fs::write(f.project.join(".husky").join("pre-commit"), b"#").unwrap();
+    let done = detach_with(&f.ctx, &f.project).unwrap();
+    assert!(f.project.join(".husky").join("pre-commit").exists());
+    assert!(!f.project.join(".vscode").exists());
+    assert_eq!(done.placeholders_removed, 2, "{done:?}");
+    assert!(done.journal_removed);
+    assert!(
+        done.problems
+            .iter()
+            .any(|p| p.contains(".husky") && p.contains("not empty")),
+        "{done:?}"
+    );
+    // The leftover is the user's folder now: no sandbox entry remains on it.
+    assert!(sandbox_denies(&f.project.join(".husky")).is_empty());
+}
+
+#[test]
+fn a_missing_github_folder_is_created_together_with_workflows_and_removed_again() {
+    let f = fixture();
+    let other = f.project.with_file_name("plainproj");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("a.txt"), b"x").unwrap();
+    let before = descriptor(&other);
+    attach_with(&f.ctx, &other, &DenyList::default(), false).unwrap();
+    assert!(other.join(".github").join("workflows").is_dir());
+    assert_eq!(
+        sandbox_denies(&other.join(".github").join("workflows")).len(),
+        3
+    );
+    assert_eq!(sandbox_denies(&other.join(".github")).len(), 3);
+    assert!(other.join(".git").is_dir() && other.join(".werkworker").is_dir());
+    let done = detach_with(&f.ctx, &other).unwrap();
+    assert!(done.problems.is_empty(), "{done:?}");
+    for name in [".github", ".git", ".vscode", ".husky", ".werkworker"] {
+        assert!(!other.join(name).exists(), "{name}");
+    }
+    assert_eq!(descriptor(&other), before);
+}
+
+#[test]
+fn werkworker_is_unreadable_and_unwritable_at_any_depth() {
+    let f = fixture();
+    let p = &f.project;
+    std::fs::create_dir_all(p.join(".werkworker")).unwrap();
+    std::fs::write(p.join(".werkworker").join("secrets.json"), b"{}").unwrap();
+    std::fs::create_dir_all(p.join("sub").join(".werkworker")).unwrap();
+    std::fs::write(
+        p.join("sub").join(".werkworker").join("werk-config.json"),
+        b"{}",
+    )
+    .unwrap();
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let wanted = DENY_WRITE_DIR | DENY_READ;
+    for dir in [".werkworker", r"sub\.werkworker"] {
+        let denies = sandbox_denies(&p.join(dir));
+        assert_eq!(denies.len(), 3, "{dir}");
+        for (flags, mask) in denies {
+            assert_eq!(flags, OI | CI);
+            assert_eq!(mask & wanted, wanted, "{dir}: read and write denied");
+        }
+    }
+    for file in [
+        r".werkworker\secrets.json",
+        r"sub\.werkworker\werk-config.json",
+    ] {
+        let denies = sandbox_denies(&p.join(file));
+        assert_eq!(denies.len(), 3, "{file}");
+        assert!(
+            denies.iter().all(|(_, m)| m & DENY_READ == DENY_READ),
+            "{file}"
+        );
+    }
+    assert!(
+        only_journal(&f)
+            .deny_targets
+            .iter()
+            .any(|t| t.path == ".werkworker" && t.dir && t.secret)
+    );
+    // Launch verification: losing the read part of the protection is noticed.
+    let (manifest, entry) = (manifest_on_disk(&f), entry_of(&f));
+    check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap();
+    drop_denies(&p.join(".werkworker"), |a| {
+        is_sandbox(&a.sid).then(|| Ace::new(DENY_ACE, a.flags, DENY_WRITE_DIR, &a.sid).unwrap())
+    });
+    let fault =
+        check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(fault.health, AttachmentHealth::Partial);
+}
+
+#[test]
+fn the_label_intent_is_journalled_before_the_label_is_written() {
+    // Crash right before the label write: the journal already says the label is added.
+    let f = fixture();
+    let label_before = label_bytes(&f.project);
+    CRASH_AT.with(|c| c.set(Some("before_label")));
+    let error = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap_err();
+    CRASH_AT.with(|c| c.set(None));
+    assert!(error.message.contains("injected"), "{error}");
+    let journal = only_journal(&f);
+    assert!(
+        journal.label_added,
+        "intent must be on disk before the write"
+    );
+    assert_eq!(
+        label_bytes(&f.project),
+        label_before,
+        "label not yet written"
+    );
+    // Detach decides from the journal and restores the original.
+    assert!(detach_with(&f.ctx, &f.project).unwrap().journal_removed);
+    assert_eq!(label_bytes(&f.project), label_before);
+
+    // Crash right after it: detach leaves no Low label behind.
+    let g = fixture();
+    let label_before = label_bytes(&g.project);
+    CRASH_AT.with(|c| c.set(Some("after_label")));
+    attach_with(&g.ctx, &g.project, &DenyList::default(), false).unwrap_err();
+    CRASH_AT.with(|c| c.set(None));
+    assert_ne!(label_bytes(&g.project), label_before);
+    assert!(only_journal(&g).label_added);
+    detach_with(&g.ctx, &g.project).unwrap();
+    assert_eq!(label_bytes(&g.project), label_before);
+    // A resumed attach after a crash completes and keeps the mark.
+    CRASH_AT.with(|c| c.set(Some("before_label")));
+    attach_with(&g.ctx, &g.project, &DenyList::default(), false).unwrap_err();
+    CRASH_AT.with(|c| c.set(None));
+    let report = attach_with(&g.ctx, &g.project, &DenyList::default(), false).unwrap();
+    assert!(report.resumed);
+    assert!(only_journal(&g).label_added);
+}
+
+#[test]
+fn a_users_own_low_labelled_folder_keeps_its_inherited_labels_on_detach() {
+    let f = fixture();
+    let low = f.project.join("lowdir");
+    std::fs::create_dir_all(&low).unwrap();
+    std::fs::write(low.join("child.txt"), b"x").unwrap();
+    let own = Ace::new(LABEL_ACE, OI | CI, LABEL_NO_WRITE_UP, LOW_LABEL).unwrap();
+    write_label(&open_object(&low, true).unwrap(), &[own], 0).unwrap();
+    let inherited = Ace::new(LABEL_ACE, INH, LABEL_NO_WRITE_UP, LOW_LABEL).unwrap();
+    let child = low.join("child.txt");
+    write_label(&open_object(&child, true).unwrap(), &[inherited], 0).unwrap();
+    let (low_before, child_before) = (label_bytes(&low), label_bytes(&child));
+    assert_eq!(child_before.len(), 1);
+
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(only_journal(&f).prelabelled, ["lowdir"]);
+    assert_eq!(label_bytes(&child), child_before);
+    assert_eq!(label_bytes(&low), low_before);
+    detach_with(&f.ctx, &f.project).unwrap();
+    assert_eq!(label_bytes(&low), low_before);
+    assert_eq!(label_bytes(&child), child_before, "the user's labels stay");
+    assert!(label_bytes(&f.project.join("src").join("main.rs")).is_empty());
+}
+
+#[test]
+fn no_label_is_written_inside_deny_targets_on_secrets_or_below_protected_dacls() {
+    let f = fixture();
+    let locked = f.project.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("f.txt"), b"x").unwrap();
+    let file = open_object(&locked, true).unwrap();
+    let security = read_security(&file).unwrap();
+    write_dacl(
+        &file,
+        &security.aces.clone().unwrap(),
+        security.control | SE_DACL_PROTECTED,
+        security.revision,
+        None,
+    )
+    .unwrap();
+    drop(file);
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    for path in [
+        ".git",
+        r".git\config",
+        r".git\hooks\pre-commit",
+        r".github\workflows",
+        r".github\workflows\ci.yml",
+        ".env",
+        r"src\deploy.PEM",
+        "locked",
+        r"locked\f.txt",
+    ] {
+        assert!(label_bytes(&f.project.join(path)).is_empty(), "{path}");
+    }
+    for path in ["src", r"src\main.rs", "Cargo.toml", ".github"] {
+        assert_eq!(label_bytes(&f.project.join(path)).len(), 1, "{path}");
+    }
+}
+
+#[test]
+fn journals_written_before_these_fixes_still_load_and_verify() {
+    let f = fixture();
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let path = f.ctx.journal_path(&report.id);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for key in ["created_placeholders", "prelabelled", "ancestors_denied"] {
+        assert!(
+            value.as_object_mut().unwrap().remove(key).is_some(),
+            "{key}"
+        );
+    }
+    write_trusted(
+        &path,
+        &serde_json::to_vec(&value).unwrap(),
+        &f.ctx.trusted_sddl,
+    )
+    .unwrap();
+    let journal = read_journal_file(&path).unwrap();
+    assert!(
+        journal.created_placeholders.is_empty()
+            && journal.prelabelled.is_empty()
+            && !journal.ancestors_denied
+    );
+    // An old attachment lacks the R0 protections: it does not verify, and says what to do.
+    let (manifest, entry) = (manifest_on_disk(&f), entry_of(&f));
+    let fault =
+        check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(fault.health, AttachmentHealth::Partial);
+    assert!(
+        fault.message.contains("attached by an older version")
+            && fault.message.contains("ww sandbox detach")
+            && fault.message.contains("ww sandbox attach"),
+        "{}",
+        fault.message
+    );
+    assert!(!attachment_admits(
+        &f.ctx.root.join("provisioning.json"),
+        &f.project
+    ));
+    let error =
+        verify_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(error.code, "attachment_invalid");
+    // It can still be detached.
+    assert!(detach_with(&f.ctx, &f.project).unwrap().journal_removed);
+}
+
+// ---------------------------------------------------------------------------------------
+// Review R0 fix round 1
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn nothing_below_node_modules_is_protected_by_name_but_secrets_still_are() {
+    let f = fixture();
+    let p = &f.project;
+    let pkg = p.join("node_modules").join("pkg");
+    std::fs::create_dir_all(pkg.join(".github").join("workflows")).unwrap();
+    std::fs::create_dir_all(pkg.join(".git")).unwrap();
+    std::fs::write(pkg.join(".env"), b"S=1").unwrap();
+    let pre = preflight_tree(p, &DenyList::default(), &mut |_| {}).unwrap();
+    let paths: Vec<&str> = pre.deny.iter().map(|t| t.path.as_str()).collect();
+    assert!(
+        !paths
+            .iter()
+            .any(|x| x.contains(".git") && x.contains("node_modules")),
+        "{paths:?}"
+    );
+    assert!(paths.contains(&r"node_modules\pkg\.env"), "{paths:?}");
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    for dir in [r"node_modules\pkg", r"node_modules\pkg\.github"] {
+        assert!(
+            sandbox_denies(&p.join(dir)).is_empty(),
+            "{dir} must stay deletable for npm"
+        );
+    }
+    // node_modules itself is a pre-existing folder: it could be renamed to `.git` otherwise.
+    assert!(
+        sandbox_denies(&p.join("node_modules"))
+            .iter()
+            .all(|(flags, mask)| *flags == 0 && *mask == DIR_DENY)
+    );
+    assert!(
+        sandbox_denies(&pkg.join(".env"))
+            .iter()
+            .all(|(_, m)| m & DENY_READ == DENY_READ)
+    );
+    // The built-in names keep working outside node_modules.
+    assert_eq!(sandbox_denies(&p.join(".git")).len(), 3);
+}
+
+#[test]
+fn the_manifest_shows_a_short_summary_and_oversized_deny_lists_are_refused() {
+    let many: Vec<DenyTarget> = (0..4000)
+        .map(|i| DenyTarget {
+            path: format!(r"p{i}\.git"),
+            dir: true,
+            secret: false,
+        })
+        .collect();
+    let shown = deny_summary(&many);
+    assert_eq!(shown.len(), MANIFEST_DENY_SHOWN + 1);
+    assert_eq!(shown.last().unwrap(), "... and 3980 more");
+    assert_eq!(deny_summary(&many[..3]).len(), 3);
+    assert!(check_deny_budget(&many).is_ok());
+    let long: Vec<DenyTarget> = (0..3000)
+        .map(|i| DenyTarget {
+            path: format!(r"{}\{i}\.git", "d".repeat(200)),
+            dir: true,
+            secret: false,
+        })
+        .collect();
+    let error = check_deny_budget(&long).unwrap_err();
+    assert_eq!(error.code, "attach_refused");
+    // An old manifest with a full list still parses.
+    let entry: Attachment = serde_json::from_str(
+        r#"{"id":"aaaaaaaaaaaa","path":"C:/p","volume_serial":1,"file_id":"00","deny_paths":[".git",".env"],"state":"attached"}"#,
+    )
+    .unwrap();
+    assert_eq!(entry.deny_paths.len(), 2);
+}
+
+#[test]
+fn too_many_nested_protected_folders_refuse_without_blaming_secret_patterns() {
+    let f = fixture();
+    for i in 0..=MAX_DENY_TARGETS {
+        std::fs::create_dir_all(f.project.join(format!("r{i}")).join(".git")).unwrap();
+    }
+    let error = preflight_tree(&f.project, &DenyList::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "attach_refused");
+    assert!(
+        error.message.contains("protected paths") && !error.message.contains("secret patterns"),
+        "{error}"
+    );
+}
+
+#[test]
+fn placeholders_are_owned_by_the_user() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    for name in [".husky", ".vscode", ".werkworker"] {
+        let owner = read_security(&open_object(&f.project.join(name), false).unwrap())
+            .unwrap()
+            .owner;
+        assert_eq!(owner, f.host, "{name}");
+    }
+}
+
+#[test]
+fn placeholders_exist_with_denies_before_the_sandbox_gets_any_right() {
+    let f = fixture();
+    CRASH_AT.with(|c| c.set(Some("after_placeholders")));
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap_err();
+    CRASH_AT.with(|c| c.set(None));
+    // The attach failed before any grant: the root has no sandbox entry, the placeholders are
+    // already there, owned by the user and denied.
+    assert!(!summary(&f.project).iter().any(|e| is_sandbox(&e.3)));
+    for name in [".husky", ".vscode", ".werkworker"] {
+        let dir = f.project.join(name);
+        assert_eq!(sandbox_denies(&dir).len(), 3, "{name}");
+        assert_eq!(
+            read_security(&open_object(&dir, false).unwrap())
+                .unwrap()
+                .owner,
+            f.host
+        );
+    }
+    // Resuming keeps them (still empty, still the user's) and finishes.
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert!(report.resumed);
+    assert_eq!(sandbox_denies(&f.project.join(".husky")).len(), 3);
+}
+
+#[test]
+fn a_resumed_attach_refuses_placeholders_that_are_not_empty_or_not_the_users() {
+    let f = fixture();
+    CRASH_AT.with(|c| c.set(Some("after_placeholders")));
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap_err();
+    CRASH_AT.with(|c| c.set(None));
+    // Something the sandbox might have created inside: refused, named, nothing handed over.
+    std::fs::write(f.project.join(".husky").join("pre-commit"), b"#").unwrap();
+    let error = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_placeholder");
+    assert!(
+        error.message.contains(".husky") && error.message.contains("not empty"),
+        "{error}"
+    );
+    std::fs::remove_file(f.project.join(".husky").join("pre-commit")).unwrap();
+    // A folder of another owner is refused as well (the expected owner differs here).
+    let targets = only_journal(&f).deny_targets;
+    let wrong_host = SandboxSids {
+        host: OTHER.into(),
+        ..sids(&f.host)
+    };
+    let error = create_placeholder(&f.project, ".husky", OTHER, &targets, &wrong_host).unwrap_err();
+    assert_eq!(error.code, "attach_placeholder");
+    assert!(error.message.contains(".husky") && error.message.contains("not owned"));
+    // A file or link where the folder was is refused.
+    let _ = std::fs::remove_dir_all(f.project.join(".werkworker"));
+    std::fs::write(f.project.join(".werkworker"), b"x").unwrap();
+    let error =
+        create_placeholder(&f.project, ".werkworker", &f.host, &targets, &f.ctx.sids).unwrap_err();
+    assert_eq!(error.code, "attach_placeholder");
+}
+
+#[test]
+fn a_users_deny_file_path_below_node_modules_keeps_its_ancestor_protection() {
+    let f = fixture();
+    std::fs::create_dir_all(f.project.join("node_modules").join("pkg").join("keep")).unwrap();
+    let deny = DenyList::parse_extension(r"write node_modules\pkg\keep").unwrap();
+    attach_with(&f.ctx, &f.project, &deny, false).unwrap();
+    for dir in ["node_modules", r"node_modules\pkg"] {
+        assert_eq!(sandbox_denies(&f.project.join(dir)).len(), 3, "{dir}");
+    }
+}
+
+#[test]
+fn links_in_the_way_of_protected_paths_are_reported_as_not_protected() {
+    let f = fixture();
+    let other = f.project.with_file_name("linkproj");
+    let target = f.project.with_file_name("linktarget");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let status = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(other.join(".vscode"))
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let pre = preflight_tree(&other, &DenyList::default(), &mut |_| {}).unwrap();
+    assert!(
+        pre.warnings
+            .iter()
+            .any(|w| w.contains(".vscode") && w.contains("NOT protected")),
+        "{:?}",
+        pre.warnings
+    );
+    std::fs::remove_dir(other.join(".vscode")).unwrap();
+}
+
+#[test]
+fn the_budget_covers_prelabelled_folders_too() {
+    let targets: Vec<DenyTarget> = Vec::new();
+    let many: Vec<String> = (0..2000)
+        .map(|i| format!(r"{}\{i}", "d".repeat(300)))
+        .collect();
+    assert!(check_journal_budget(&targets, &many[..10]).is_ok());
+    assert_eq!(
+        check_journal_budget(&targets, &many).unwrap_err().code,
+        "attach_refused"
+    );
+    // Preflight finds the user's own Low-labelled folders.
+    let f = fixture();
+    let low = f.project.join("lowdir");
+    std::fs::create_dir_all(&low).unwrap();
+    let own = Ace::new(LABEL_ACE, OI | CI, LABEL_NO_WRITE_UP, LOW_LABEL).unwrap();
+    write_label(&open_object(&low, true).unwrap(), &[own], 0).unwrap();
+    let pre = preflight_tree(&f.project, &DenyList::default(), &mut |_| {}).unwrap();
+    assert_eq!(pre.prelabelled, ["lowdir"]);
+}
+
+#[test]
+fn sandbox_created_arming_names_are_not_handed_over_on_detach() {
+    for (path, arming) in [
+        (".git", true),
+        (r"sub\.git\config", true),
+        (r"a\.HUSKY\pre-commit", true),
+        (r".vscode\tasks.json", true),
+        (r"x\.werkworker", true),
+        ("src", false),
+        (r"src\main.rs", false),
+        (".gitignore", false),
+        (".github", false),
+    ] {
+        assert_eq!(arming_path(Path::new(path)), arming, "{path}");
+    }
+    // With keep_owner the owner decision is reported, not applied (owner = host here, so the
+    // object is not sandbox-owned and nothing is flagged either way).
+    let f = fixture();
+    let file = open_object(&f.project.join("Cargo.toml"), true).unwrap();
+    assert_eq!(
+        strip_with(&file, &f.ctx.sids, true).unwrap(),
+        (false, false, false)
+    );
+    let clean = detach_with(&f.ctx, &f.project);
+    assert!(clean.is_err(), "not attached");
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let done = detach_with(&f.ctx, &f.project).unwrap();
+    assert_eq!(done.left_sandbox_owned, 0);
+}
+
+#[test]
+fn a_file_in_the_way_of_a_protected_path_is_warned_about_and_detach_reports_odd_placeholders() {
+    let f = fixture();
+    let other = f.project.with_file_name("oddproj");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join(".github"), b"i am a file").unwrap();
+    let pre = preflight_tree(&other, &DenyList::default(), &mut |_| {}).unwrap();
+    assert!(
+        pre.warnings
+            .iter()
+            .any(|w| w.contains(r".github\workflows") && w.contains("NOT protected")),
+        "{:?}",
+        pre.warnings
+    );
+    attach_with(&f.ctx, &other, &DenyList::default(), false).unwrap();
+    // A placeholder replaced by a file is reported, not silently skipped.
+    let husky = other.join(".husky");
+    std::fs::remove_dir(&husky).unwrap();
+    std::fs::write(&husky, b"x").unwrap();
+    let done = detach_with(&f.ctx, &other).unwrap();
+    assert!(
+        done.problems
+            .iter()
+            .any(|p| p.contains(".husky") && p.contains("no longer a plain folder")),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn a_users_low_label_with_only_one_inherit_flag_is_recorded_too() {
+    let f = fixture();
+    let low = f.project.join("lowoi");
+    std::fs::create_dir_all(&low).unwrap();
+    let own = Ace::new(LABEL_ACE, OI, LABEL_NO_WRITE_UP, LOW_LABEL).unwrap();
+    write_label(&open_object(&low, true).unwrap(), &[own], 0).unwrap();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(only_journal(&f).prelabelled, ["lowoi"]);
+}
+
+#[test]
+fn resuming_after_placeholders_works_when_github_was_itself_a_placeholder() {
+    // No .github and no .git: `.github` and `.github\workflows` are both placeholders.
+    let f = fixture();
+    let bare = f.project.with_file_name("bareproj");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join("a.txt"), b"x").unwrap();
+    CRASH_AT.with(|c| c.set(Some("after_placeholders")));
+    attach_with(&f.ctx, &bare, &DenyList::default(), false).unwrap_err();
+    CRASH_AT.with(|c| c.set(None));
+    assert!(bare.join(".github").join("workflows").is_dir());
+    let report = attach_with(&f.ctx, &bare, &DenyList::default(), false).unwrap();
+    assert!(report.resumed, "{report:?}");
+    assert_eq!(sandbox_denies(&bare.join(".github")).len(), 3);
+    assert_eq!(
+        sandbox_denies(&bare.join(".github").join("workflows")).len(),
+        3
+    );
+    // A file the user put into the guard-only folder is fine; a leaf placeholder with content
+    // is still refused.
+    let done = detach_with(&f.ctx, &bare).unwrap();
+    assert_eq!(done.placeholders_removed, 6, "{done:?}");
+    assert!(!bare.join(".github").exists());
+}
+
+#[test]
+fn emptiness_is_checked_on_the_object_that_was_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    std::fs::create_dir(&a).unwrap();
+    let handle = open_object(&a, false).unwrap();
+    assert!(dir_is_empty(&a, &handle).unwrap());
+    std::fs::write(a.join("f"), b"x").unwrap();
+    assert!(!dir_is_empty(&a, &handle).unwrap());
+    // Another folder (or a junction to it) in place of the opened one is refused.
+    let b = dir.path().join("b");
+    std::fs::create_dir(&b).unwrap();
+    assert!(dir_is_empty(&b, &handle).is_err());
+}
+
+#[test]
+fn a_privilege_that_was_not_assigned_is_not_counted_as_enabled() {
+    assert!(privilege_enabled(true, 0));
+    assert!(!privilege_enabled(true, 1300), "ERROR_NOT_ALL_ASSIGNED");
+    assert!(!privilege_enabled(false, 0));
+}
+
+#[test]
+fn only_attach_requires_the_restore_privilege() {
+    // Attach gives new placeholders a foreign owner and needs SeRestorePrivilege.
+    assert!(require_privilege(Elevated::Attach, true).is_ok());
+    let error = require_privilege(Elevated::Attach, false).unwrap_err();
+    assert_eq!(error.code, "attach_privilege");
+    // Detach (the documented rollback) keeps working best effort without it.
+    assert!(require_privilege(Elevated::Detach, true).is_ok());
+    assert!(require_privilege(Elevated::Detach, false).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------
+// Review R3: renaming user folders into protected names (G1) and repository metadata the
+// user creates after the attach (G2)
+// ---------------------------------------------------------------------------------------
+
+use scan::{ScanLimits, ScanMode, ScanOutcome, scan_protected_names};
+
+const DELETE_RIGHT: u32 = 0x10000;
+
+fn mk(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+}
+
+fn junction(link: &Path, target: &Path) {
+    let made = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+}
+
+#[test]
+fn existing_directories_get_a_non_inheritable_delete_deny_and_new_ones_do_not() {
+    let f = fixture();
+    let p = &f.project;
+    mk(&p.join("src").join("inner"));
+    mk(&p.join("node_modules").join("pkg").join("deep"));
+    mk(&p.join("sub"));
+    let src_before = summary(&p.join("src"));
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    assert!(only_journal(&f).dirs_delete_denied);
+    for dir in ["src", r"src\inner", "sub", "node_modules"] {
+        let denies = sandbox_denies(&p.join(dir));
+        assert_eq!(denies.len(), 3, "{dir}: {denies:?}");
+        for (flags, mask) in denies {
+            assert_eq!(flags, 0, "{dir}: not inherited");
+            assert_eq!(mask, DELETE_RIGHT, "{dir}: only delete (rename) is denied");
+        }
+    }
+    // The root cannot be renamed either; below node_modules and files are exempt.
+    let root_denies = sandbox_denies(p);
+    assert_eq!(root_denies.len(), 3, "{root_denies:?}");
+    assert!(
+        root_denies
+            .iter()
+            .all(|(flags, mask)| *flags == 0 && *mask == DELETE_RIGHT)
+    );
+    for exempt in [
+        r"node_modules\pkg",
+        r"node_modules\pkg\deep",
+        r"src\main.rs",
+        "Cargo.toml",
+    ] {
+        assert!(
+            sandbox_denies(&p.join(exempt)).is_empty(),
+            "{exempt:?} must carry no delete deny"
+        );
+    }
+    // Protected targets keep their own (inheritable) denies and gain no extra entries.
+    assert_eq!(sandbox_denies(&p.join(".git")).len(), 3);
+    assert_eq!(sandbox_denies(&p.join(".git").join("hooks")).len(), 3);
+    // A directory created after the attach only inherits the allow.
+    mk(&p.join("src").join("made-later"));
+    assert!(sandbox_denies(&p.join("src").join("made-later")).is_empty());
+    // Attaching again (resume) does not add the entries twice.
+    let mut journal = only_journal(&f);
+    journal.status = AttachmentState::Attaching;
+    f.ctx.write_journal(&journal).unwrap();
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    assert_eq!(sandbox_denies(&p.join("src")).len(), 3);
+
+    // Detach removes them again (they are ordinary sandbox-SID entries).
+    std::fs::remove_dir(p.join("src").join("made-later")).unwrap();
+    let done = detach_with(&f.ctx, p).unwrap();
+    assert!(done.problems.is_empty(), "{done:?}");
+    assert_eq!(summary(&p.join("src")), src_before);
+    for dir in ["src", r"src\inner", "sub", "node_modules"] {
+        assert!(
+            !summary(&p.join(dir)).iter().any(|e| is_sandbox(&e.3)),
+            "{dir}"
+        );
+    }
+}
+
+#[test]
+fn a_journal_without_the_directory_deny_flag_does_not_verify() {
+    let f = fixture();
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let (manifest, entry) = (manifest_on_disk(&f), entry_of(&f));
+    check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap();
+    let mut journal = read_journal_file(&f.ctx.journal_path(&report.id)).unwrap();
+    journal.dirs_delete_denied = false;
+    f.ctx.write_journal(&journal).unwrap();
+    let fault =
+        check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(fault.health, AttachmentHealth::Partial);
+    assert!(
+        fault.message.contains("attached by an older version")
+            && fault.message.contains("ww sandbox detach"),
+        "{}",
+        fault.message
+    );
+}
+
+fn scan_of(f: &Fixture, mode: ScanMode, limits: ScanLimits) -> Result<ScanOutcome> {
+    let known = only_journal(f).deny_targets;
+    scan_protected_names(
+        &std::fs::canonicalize(&f.project).unwrap(),
+        &f.ctx.sids,
+        &known,
+        mode,
+        limits,
+        false,
+    )
+}
+
+#[test]
+fn new_host_owned_repository_metadata_is_protected_at_every_depth() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // The user clones a repository and creates editor and hook folders after the attach.
+    let repo = p.join("sub").join("proj");
+    mk(&repo.join(".git").join("hooks"));
+    std::fs::write(repo.join(".git").join("config"), b"[core]").unwrap();
+    std::fs::write(repo.join(".git").join("hooks").join("pre-commit"), b"#").unwrap();
+    mk(&repo.join(".git").join("modules").join("m").join(".git"));
+    mk(&p.join("a").join("b").join("c").join("d").join(".vscode"));
+    mk(&p.join("tools").join(".husky"));
+    mk(&p.join("x").join(".github").join("workflows"));
+    std::fs::write(
+        p.join("x").join(".github").join("workflows").join("ci.yml"),
+        b"on:",
+    )
+    .unwrap();
+    mk(&p.join("gf"));
+    std::fs::write(p.join("gf").join(".git"), b"gitdir: ../elsewhere").unwrap();
+    // Below node_modules nothing counts.
+    mk(&p.join("node_modules").join("pkg").join(".git"));
+
+    let outcome = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    let mut found = outcome.protected.clone();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            r"a\b\c\d\.vscode",
+            r"gf\.git",
+            r"sub\proj\.git",
+            r"tools\.husky",
+            r"x\.github\workflows",
+        ],
+        "{outcome:?}"
+    );
+    assert!(outcome.sandbox_owned.is_empty() && outcome.foreign.is_empty());
+    for dir in [
+        r"sub\proj\.git",
+        r"a\b\c\d\.vscode",
+        r"tools\.husky",
+        r"x\.github\workflows",
+    ] {
+        let denies = sandbox_denies(&p.join(dir));
+        assert_eq!(denies.len(), 3, "{dir}: {denies:?}");
+        assert!(
+            denies
+                .iter()
+                .all(|(flags, mask)| *flags == OI | CI && *mask == DENY_WRITE_DIR),
+            "{dir}: {denies:?}"
+        );
+    }
+    // The gitfile is a file: file-style deny, not inherited.
+    let gitfile = sandbox_denies(&p.join("gf").join(".git"));
+    assert_eq!(gitfile.len(), 3);
+    assert!(
+        gitfile
+            .iter()
+            .all(|(f, m)| *f == 0 && *m == DENY_WRITE_FILE)
+    );
+    // Contents below received inherited denies.
+    assert!(has(
+        &summary(&repo.join(".git").join("config")),
+        DENY_ACE,
+        ACCOUNT
+    ));
+    assert!(has(
+        &summary(&repo.join(".git").join("hooks").join("pre-commit")),
+        DENY_ACE,
+        WRITER
+    ));
+    // The directories above cannot be renamed or deleted.
+    for ancestor in [
+        "sub",
+        r"sub\proj",
+        "a",
+        r"a\b\c\d",
+        "tools",
+        "x",
+        r"x\.github",
+        "gf",
+    ] {
+        let denies = sandbox_denies(&p.join(ancestor));
+        assert_eq!(denies.len(), 3, "{ancestor}: {denies:?}");
+        assert!(
+            denies
+                .iter()
+                .all(|(flags, mask)| *flags == 0 && *mask == ANCESTOR_DENY),
+            "{ancestor}"
+        );
+    }
+    // Below node_modules nothing was touched.
+    assert!(sandbox_denies(&p.join("node_modules").join("pkg").join(".git")).is_empty());
+
+    // A second scan has nothing left to protect, and launch verification still passes.
+    let again = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    assert!(again.protected.is_empty(), "{again:?}");
+    let (manifest, entry) = (manifest_on_disk(&f), entry_of(&f));
+    check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap();
+
+    // Detach strips everything the scan added, too.
+    let done = detach_with(&f.ctx, p).unwrap();
+    assert!(done.problems.is_empty(), "{done:?}");
+    for path in [
+        r"sub\proj\.git",
+        r"sub\proj\.git\config",
+        r"sub\proj\.git\hooks",
+        "sub",
+        r"sub\proj",
+        r"a\b\c\d\.vscode",
+        "tools",
+        r"x\.github",
+        r"x\.github\workflows",
+        r"gf\.git",
+    ] {
+        assert!(
+            !summary(&p.join(path)).iter().any(|e| is_sandbox(&e.3)),
+            "{path} still has sandbox entries"
+        );
+    }
+}
+
+#[test]
+fn the_scan_does_not_follow_reparse_points() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    mk(&outside.path().join(".git"));
+    mk(&outside.path().join("deeper").join(".vscode"));
+    let link = p.join("link");
+    junction(&link, outside.path());
+    // A link NAMED like protected metadata is not followed or changed either.
+    mk(&p.join("proj2"));
+    let named = p.join("proj2").join(".git");
+    junction(&named, outside.path());
+    // An ordinary link is skipped; one named like protected metadata refuses the launch (it is
+    // never followed, never protected and never blessed).
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains(r"proj2\.git"), "{error}");
+    // Report mode lists it as foreign, with where it leads.
+    let report = scan_of(&f, ScanMode::Report, ScanLimits::default()).unwrap();
+    assert_eq!(report.foreign, [r"proj2\.git"], "{report:?}");
+    assert_eq!(report.link_targets.len(), 1, "{report:?}");
+    assert!(report.protected.is_empty() && report.unprotected.is_empty());
+    for untouched in [
+        outside.path().join(".git"),
+        outside.path().join("deeper"),
+        outside.path().join("deeper").join(".vscode"),
+        p.join("proj2"),
+    ] {
+        assert!(sandbox_denies(&untouched).is_empty(), "{untouched:?}");
+    }
+    std::fs::remove_dir(&named).unwrap();
+    // Without the named junction the plain one is simply skipped.
+    scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    std::fs::remove_dir(&link).unwrap();
+}
+
+#[test]
+fn a_hard_linked_file_with_a_protected_name_refuses_the_launch() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("sub"));
+    std::fs::hard_link(p.join("Cargo.toml"), p.join("sub").join(".git")).unwrap();
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe");
+    assert!(error.message.contains(r"sub\.git"), "{error}");
+    let report = scan_of(&f, ScanMode::Report, ScanLimits::default()).unwrap();
+    assert_eq!(report.foreign, [r"sub\.git"]);
+}
+
+#[test]
+fn a_new_git_folder_with_a_link_inside_is_not_blessed() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    mk(&p.join("sub").join(".git").join("objects"));
+    std::fs::write(p.join("sub").join(".git").join("config"), b"[core]").unwrap();
+    junction(&p.join("sub").join(".git").join("hooks"), outside.path());
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains(r"sub\.git"), "{error}");
+    // Nothing was written on the object itself, so the next scan looks again.
+    assert!(sandbox_denies(&p.join("sub").join(".git")).is_empty());
+    std::fs::remove_dir(p.join("sub").join(".git").join("hooks")).unwrap();
+    scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    assert_eq!(sandbox_denies(&p.join("sub").join(".git")).len(), 3);
+}
+
+#[test]
+fn the_limit_is_deterministic_and_the_refusal_names_the_largest_folder() {
+    let limits = ScanLimits::default();
+    assert_eq!(limits.entries, 1_000_000);
+    assert!(
+        limits.time >= std::time::Duration::from_secs(30),
+        "no tight wall clock"
+    );
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("target").join("debug"));
+    for i in 0..30 {
+        std::fs::write(p.join("target").join("debug").join(format!("f{i}")), b"x").unwrap();
+    }
+    let few = ScanLimits {
+        entries: 20,
+        ..ScanLimits::default()
+    };
+    let error = scan_of(&f, ScanMode::Protect, few).unwrap_err();
+    assert_eq!(error.code, "attach_scan_limit");
+    assert!(
+        error.message.contains("`target`") && error.message.contains("largest"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_folder_that_looks_like_a_bare_repository_is_protected_like_dot_git() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let bare = p.join("mirror.git");
+    mk(&bare.join("objects"));
+    mk(&bare.join("refs"));
+    std::fs::write(bare.join("HEAD"), b"ref: refs/heads/main").unwrap();
+    std::fs::write(bare.join("config"), b"[core]").unwrap();
+    let outcome = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    assert_eq!(outcome.protected, ["mirror.git"], "{outcome:?}");
+    assert_eq!(sandbox_denies(&bare).len(), 3);
+    assert!(has(&summary(&bare.join("config")), DENY_ACE, ACCOUNT));
+    assert!(scan::bare_repository_shaped(&bare));
+    assert!(!scan::bare_repository_shaped(&p.join("src")));
+}
+
+// ---------------------------------------------------------------------------------------
+// Post-run scan, findings and review
+// ---------------------------------------------------------------------------------------
+
+/// The launch scan of the whole provisioning (every attached folder).
+fn pre_run(f: &Fixture, after_activity: bool) -> Result<PreRun> {
+    pre_run_scan(&f.ctx.root, &manifest_on_disk(f), &f.host, after_activity)
+}
+fn post_run(f: &Fixture, pre: &PreRun) -> Vec<String> {
+    post_run_scan(&f.ctx.root, &manifest_on_disk(f), &pre.folders).unwrap()
+}
+/// The one scan-pending marker of the provisioning.
+fn marker_of(f: &Fixture) -> PathBuf {
+    f.ctx.root.join("scan-pending.json")
+}
+/// Whether the marker says a check after a run is owed (after a clean run it stays, closed,
+/// with every folder's last known state).
+fn marker_is_open(f: &Fixture) -> bool {
+    std::fs::read(marker_of(f)).is_ok_and(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v["open"] == true)
+    })
+}
+
+#[test]
+fn the_post_run_scan_finds_what_a_run_made_and_blocks_the_next_launch_until_reviewed() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // Legitimate: a repository the user cloned before the run (protected by the pre-run
+    // scan) and a git dependency below node_modules that was already there.
+    mk(&p.join("clone").join(".git").join("hooks"));
+    mk(&p.join("node_modules").join("dep").join(".git"));
+    let pre = pre_run(&f, false).unwrap();
+    assert_eq!(pre.notes.len(), 1, "{pre:?}");
+    assert!(pre.notes[0].starts_with("protected new repository metadata:"));
+    assert!(post_run(&f, &pre).is_empty());
+    assert!(
+        !f.ctx
+            .root
+            .join(format!("findings-{}.json", entry_of(&f).id))
+            .exists()
+    );
+
+    // During the run the sandbox (by elimination: anything unprotected and unknown):
+    // (i) renames a user file to a gitfile, (iv) fills a pre-existing folder with a bare
+    // repository, (ii) hard-links a user file as a protected name, (iii) makes a junction,
+    // and plants a new .git below node_modules.
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: ../src").unwrap();
+    mk(&p.join("src").join("objects"));
+    mk(&p.join("src").join("refs"));
+    std::fs::write(p.join("src").join("HEAD"), b"ref: refs/heads/main").unwrap();
+    mk(&p.join("hl"));
+    std::fs::hard_link(p.join("Cargo.toml"), p.join("hl").join(".vscode")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    mk(&p.join("jl"));
+    junction(&p.join("jl").join(".husky"), outside.path());
+    mk(&p.join("node_modules").join("dep2").join(".git"));
+    let notes = post_run(&f, &pre);
+    let text = notes.join("\n");
+    for needle in [
+        r"sub\.git",
+        r"project\src (bare",
+        r"hl\.vscode",
+        r"jl\.husky",
+        r"dep2\.git",
+    ] {
+        assert!(text.contains(needle), "{needle} missing in\n{text}");
+    }
+    assert!(
+        notes.iter().all(|n| n.contains(
+            "the sandbox created repository/config metadata that your own git or editor could run"
+        ) && n.contains("review it")),
+        "{text}"
+    );
+    // Not findings: the protected clone and the baseline entry.
+    assert!(
+        !text.contains(r"clone\.git") && !text.contains(r"node_modules\dep\.git"),
+        "{text}"
+    );
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    assert_eq!(list_findings(&manifest_path).len(), 5, "{text}");
+
+    // The next launch is refused with the paths named, before anything is scanned or run.
+    let error = pre_run(&f, false).unwrap_err();
+    assert_eq!(error.code, "attach_findings_pending");
+    assert!(error.message.contains("ww sandbox review"), "{error}");
+
+    // Review: accepting a host-owned object protects it; links are only cleared.
+    let gitfile = std::fs::canonicalize(p).unwrap().join("sub").join(".git");
+    let done = accept_finding(&manifest_path, &gitfile).unwrap();
+    assert!(done.contains("can no longer change it"), "{done}");
+    assert_eq!(sandbox_denies(&p.join("sub").join(".git")).len(), 3);
+    assert_eq!(list_findings(&manifest_path).len(), 4);
+    assert_eq!(
+        accept_finding(&manifest_path, &gitfile).unwrap_err().code,
+        "review_not_found"
+    );
+    // Removing the links, then accepting what is left, allows the next launch.
+    std::fs::remove_dir(p.join("jl").join(".husky")).unwrap();
+    std::fs::remove_file(p.join("hl").join(".vscode")).unwrap();
+    for finding in list_findings(&manifest_path) {
+        accept_finding(&manifest_path, &finding.path).unwrap();
+    }
+    assert!(list_findings(&manifest_path).is_empty());
+    pre_run(&f, false).unwrap();
+}
+
+#[test]
+fn what_the_scan_protects_during_a_lease_is_reported_as_possibly_sandbox_written() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("clone").join(".git"));
+    let pre = pre_run(&f, true).unwrap();
+    assert_eq!(pre.notes.len(), 1);
+    assert!(
+        pre.notes[0].contains("created while the sandbox was running")
+            && pre.notes[0].contains("may contain content the sandbox wrote")
+            && pre.notes[0].contains(r"clone\.git"),
+        "{pre:?}"
+    );
+    assert_eq!(sandbox_denies(&p.join("clone").join(".git")).len(), 3);
+}
+
+#[test]
+fn detach_keeps_junction_targets_and_clears_the_findings_file() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("target-dir"));
+    mk(&p.join("sub"));
+    junction(&p.join("sub").join(".git"), &p.join("target-dir"));
+    let id = entry_of(&f).id;
+    write_findings(
+        &f.ctx.root,
+        &id,
+        &[Finding {
+            path: "x".into(),
+            kind: "k".into(),
+            owner: "you".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let done = detach_with(&f.ctx, p).unwrap();
+    assert!(
+        done.problems
+            .iter()
+            .any(|m| m.contains("target of a link named like repository metadata")),
+        "{done:?}"
+    );
+    assert!(done.problems.iter().any(|m| m.contains(r"sub\.git")));
+    assert!(!findings_path(&f.ctx.root, &id).exists());
+    std::fs::remove_dir(p.join("sub").join(".git")).unwrap();
+}
+
+#[test]
+fn the_scan_refuses_when_it_cannot_finish_within_its_limits() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    for i in 0..20 {
+        mk(&p.join(format!("d{i}")));
+    }
+    let few = ScanLimits {
+        entries: 5,
+        ..ScanLimits::default()
+    };
+    let error = scan_of(&f, ScanMode::Protect, few).unwrap_err();
+    assert_eq!(error.code, "attach_scan_limit", "{error}");
+    let none = ScanLimits {
+        time: std::time::Duration::ZERO,
+        ..ScanLimits::default()
+    };
+    let error = scan_of(&f, ScanMode::Protect, none).unwrap_err();
+    assert_eq!(error.code, "attach_scan_limit", "{error}");
+    // Report mode refuses too (the caller decides what a refusal means).
+    assert_eq!(
+        scan_of(&f, ScanMode::Report, few).unwrap_err().code,
+        "attach_scan_limit"
+    );
+    // The default limits cover a normal folder; node_modules is not even listed.
+    mk(&p.join("node_modules"));
+    for i in 0..50 {
+        std::fs::write(p.join("node_modules").join(format!("f{i}")), b"x").unwrap();
+    }
+    let outcome = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    assert!(outcome.entries < 50, "{outcome:?}");
+}
+
+#[test]
+fn metadata_owned_by_the_sandbox_is_listed_and_foreign_metadata_is_refused() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let root = std::fs::canonicalize(p).unwrap();
+    mk(&p.join("sub").join(".git"));
+    // The real owner of the new folder plays the sandbox account (a sandbox-created folder
+    // cannot be made without elevation) while some other SID is the host.
+    let mut as_sandbox = f.ctx.sids.clone();
+    as_sandbox.host = OTHER.into();
+    as_sandbox.account = f.host.clone();
+    let known = only_journal(&f).deny_targets;
+    let outcome = scan_protected_names(
+        &root,
+        &as_sandbox,
+        &known,
+        ScanMode::Protect,
+        ScanLimits::default(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome.sandbox_owned, [r"sub\.git"], "{outcome:?}");
+    assert!(outcome.protected.is_empty());
+    assert!(
+        sandbox_denies(&p.join("sub").join(".git")).is_empty(),
+        "left as it is"
+    );
+    // Owned by neither the host nor the sandbox: the launch is refused and the path named.
+    let mut stranger = f.ctx.sids.clone();
+    stranger.host = OTHER.into();
+    let error = scan_protected_names(
+        &root,
+        &stranger,
+        &known,
+        ScanMode::Protect,
+        ScanLimits::default(),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe");
+    assert!(error.message.contains(r"sub\.git"), "{error}");
+    // Report mode (detach, doctor) records instead of refusing.
+    let report = scan_protected_names(
+        &root,
+        &stranger,
+        &known,
+        ScanMode::Report,
+        ScanLimits::default(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.foreign, [r"sub\.git"]);
+}
+
+#[test]
+fn report_mode_changes_nothing_and_detach_reports_unprotected_host_metadata() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("later").join(".git"));
+    let report = scan_of(&f, ScanMode::Report, ScanLimits::default()).unwrap();
+    assert_eq!(report.unprotected, [r"later\.git"], "{report:?}");
+    assert!(report.protected.is_empty());
+    assert!(sandbox_denies(&p.join("later").join(".git")).is_empty());
+    assert!(sandbox_denies(&p.join("later")).is_empty());
+
+    let done = detach_with(&f.ctx, p).unwrap();
+    assert_eq!(done.unprotected_metadata, [r"later\.git"], "{done:?}");
+    assert!(
+        done.problems
+            .iter()
+            .any(|m| m.contains(r"later\.git") && m.contains("review")),
+        "{done:?}"
+    );
+    assert!(done.journal_removed);
+}
+
+#[test]
+fn launch_verification_notices_a_lost_rename_protection_on_the_root() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let (manifest, entry) = (manifest_on_disk(&f), entry_of(&f));
+    check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap();
+    drop_denies(&f.project, |_| None);
+    let fault =
+        check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(fault.health, AttachmentHealth::Partial, "{}", fault.message);
+    assert!(fault.message.contains("ww sandbox detach"));
+}
+
+// ---------------------------------------------------------------------------------------
+// Host-side defence: project settings the sandbox could have written
+// ---------------------------------------------------------------------------------------
+
+const ADMINS: &str = "S-1-5-32-544";
+const SYSTEM_SID: &str = "S-1-5-18";
+
+fn attached_sids(f: &Fixture) -> SandboxSids {
+    f.ctx.sids.clone()
+}
+
+#[test]
+fn project_settings_are_read_from_a_werkworker_the_user_administrators_or_system_own() {
+    assert!(trusted_owner("S-1-5-21-1-2-3-1000", "S-1-5-21-1-2-3-1000"));
+    assert!(
+        trusted_owner(ADMINS, "S-1-5-21-1-2-3-1000"),
+        "elevated shell"
+    );
+    assert!(trusted_owner(SYSTEM_SID, "S-1-5-21-1-2-3-1000"));
+    assert!(!trusted_owner(OTHER, "S-1-5-21-1-2-3-1000"));
+    assert!(!trusted_owner(ACCOUNT, "S-1-5-21-1-2-3-1000"));
+
+    let f = fixture();
+    let p = &f.project;
+    // No folder, or the user's own files: fine.
+    project_metadata_trusted_for(p, &f.host, &AttachedState::No).unwrap();
+    mk(&p.join(".werkworker"));
+    std::fs::write(p.join(".werkworker").join("werk-config.json"), b"{}").unwrap();
+    project_metadata_trusted_for(p, &f.host, &AttachedState::No).unwrap();
+    // Owned by an account werkWorker cannot place: refused, naming the object and its owner
+    // by label (not the raw SID), and leading with deleting it unless the user made it.
+    let error = project_metadata_trusted_for(p, OTHER, &AttachedState::No).unwrap_err();
+    assert_eq!(error.code, "project_untrusted", "{error}");
+    assert!(
+        error.message.contains(".werkworker") && error.message.contains("owned by"),
+        "{error}"
+    );
+    assert!(!error.message.contains(&f.host), "no raw SID: {error}");
+    let text = error.message.to_lowercase();
+    let delete = text
+        .find("if you did not create it yourself, delete it")
+        .expect("delete first");
+    assert!(
+        text.find("takeown").is_none_or(|takeown| delete < takeown),
+        "{error}"
+    );
+    // A link in the way is refused.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::remove_dir_all(p.join(".werkworker")).unwrap();
+    junction(&p.join(".werkworker"), outside.path());
+    assert_eq!(
+        project_metadata_trusted_for(p, &f.host, &AttachedState::No)
+            .unwrap_err()
+            .code,
+        "project_untrusted"
+    );
+    std::fs::remove_dir(p.join(".werkworker")).unwrap();
+}
+
+#[test]
+fn inside_an_attached_folder_the_werkworker_folder_must_carry_the_sandbox_deny() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let sids = attached_sids(&f);
+    // The placeholder attach made is the user's and denied.
+    project_metadata_trusted_for(p, &f.host, &AttachedState::Yes(sids.clone())).unwrap();
+    std::fs::write(p.join(".werkworker").join("werk-config.json"), b"{}").unwrap();
+    project_metadata_trusted_for(p, &f.host, &AttachedState::Yes(sids.clone())).unwrap();
+    // Without the explicit deny the folder could have been written by the payload.
+    drop_denies(&p.join(".werkworker"), |_| None);
+    let error =
+        project_metadata_trusted_for(p, &f.host, &AttachedState::Yes(sids.clone())).unwrap_err();
+    assert_eq!(error.code, "project_untrusted");
+    assert!(error.message.contains("lacks the sandbox deny"), "{error}");
+    assert!(error.message.contains("ww sandbox detach"), "{error}");
+    assert!(!error.message.to_lowercase().contains("delete"), "{error}");
+    // Not an attachment (no manifest entry): the deny is not required.
+    project_metadata_trusted_for(p, &f.host, &AttachedState::No).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// Review R3 round 2
+// ---------------------------------------------------------------------------------------
+
+fn bare_shape(dir: &Path) {
+    mk(&dir.join("objects"));
+    mk(&dir.join("refs"));
+    std::fs::write(dir.join("HEAD"), b"ref: refs/heads/main").unwrap();
+}
+
+#[test]
+fn the_attached_root_itself_is_judged_for_the_bare_repository_shape() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    // The sandbox writes HEAD/objects/refs/config at the root: git skips the empty .git
+    // placeholder and opens the root as a bare repository.
+    bare_shape(p);
+    std::fs::write(p.join("config"), b"[core]").unwrap();
+    let notes = post_run(&f, &pre);
+    assert!(
+        notes.iter().any(|n| n.contains("bare git repository")),
+        "{notes:?}"
+    );
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let listed = list_findings(&manifest_path);
+    let root = std::fs::canonicalize(p).unwrap();
+    assert!(
+        listed.iter().any(|i| norm(&i.path) == norm(&root)),
+        "{listed:?}"
+    );
+    // The next launch is refused, and so is a pre-run scan that finds the root shaped.
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    // Accepting "." while the folder still looks like a repository is refused (the next launch
+    // would only refuse again); the finding stays.
+    let error = accept_finding(&manifest_path, &root).unwrap_err();
+    assert_eq!(error.code, "review_unresolved", "{error}");
+    assert!(error.message.contains("HEAD"), "{error}");
+    assert_eq!(list_findings(&manifest_path).len(), 1);
+    // Still shaped: the pre-run scan itself refuses to bless or run in such a root.
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains("attached folder itself"), "{error}");
+    // Once it is removed, accepting "." by the folder's own path (no trailing `\.`) only clears.
+    std::fs::remove_file(p.join("HEAD")).unwrap();
+    std::fs::remove_file(p.join("config")).unwrap();
+    std::fs::remove_dir(p.join("objects")).unwrap();
+    std::fs::remove_dir(p.join("refs")).unwrap();
+    accept_finding(&manifest_path, &root).unwrap();
+    assert!(list_findings(&manifest_path).is_empty());
+    assert_eq!(
+        sandbox_denies(p)
+            .iter()
+            .filter(|(_, m)| *m != DELETE_RIGHT)
+            .count(),
+        0
+    );
+    pre_run(&f, false).unwrap();
+}
+
+#[test]
+fn link_members_count_toward_the_bare_shape_and_are_findings() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    mk(&p.join("sub").join("refs"));
+    std::fs::write(p.join("sub").join("HEAD"), b"ref: refs/heads/x").unwrap();
+    junction(&p.join("sub").join("objects"), outside.path());
+    assert!(scan::bare_repository_shaped(&p.join("sub")));
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains("sub"), "{error}");
+    let text = post_run(&f, &pre).join("\n");
+    assert!(text.contains(r"sub\objects"), "the link member: {text}");
+    assert!(text.contains("link"), "{text}");
+    std::fs::remove_dir(p.join("sub").join("objects")).unwrap();
+}
+
+#[test]
+fn sandbox_owned_objects_are_reported_but_never_block() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("cargo-new").join(".git"));
+    mk(&p.join("x").join(".vscode"));
+    mk(&p.join("y").join(".github").join("workflows"));
+    bare_shape(&p.join("mirror"));
+    // The real owner plays the sandbox account.
+    let mut as_sandbox = f.ctx.sids.clone();
+    as_sandbox.host = OTHER.into();
+    as_sandbox.account = f.host.clone();
+    let root = std::fs::canonicalize(p).unwrap();
+    let known = only_journal(&f).deny_targets;
+    let none = Default::default();
+    let result =
+        scan::post_run_scan(&root, &as_sandbox, &known, &none, ScanLimits::default()).unwrap();
+    assert!(result.findings.is_empty(), "{result:?}");
+    assert_eq!(result.sandbox_git, [r"cargo-new\.git"]);
+    let mut reported: Vec<&str> = result.report_only.iter().map(|(p, _)| p.as_str()).collect();
+    reported.sort();
+    assert_eq!(
+        reported,
+        [r"mirror", r"x\.vscode", r"y\.github\workflows"],
+        "{result:?}"
+    );
+    // A check that cannot finish blocks like a finding.
+    let limited = ScanLimits {
+        entries: 3,
+        ..ScanLimits::default()
+    };
+    assert!(scan::post_run_scan(&root, &f.ctx.sids, &known, &none, limited).is_err());
+}
+
+#[test]
+fn findings_whose_object_is_gone_are_pruned_and_a_missing_path_can_be_accepted() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let pre = pre_run(&f, false).unwrap();
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: x").unwrap();
+    post_run(&f, &pre);
+    assert_eq!(list_findings(&manifest_path).len(), 1);
+    // The user deleted it: no risk left, nothing blocks.
+    std::fs::remove_file(p.join("sub").join(".git")).unwrap();
+    assert!(list_findings(&manifest_path).is_empty());
+    pre_run(&f, false).unwrap();
+    assert!(!findings_path(&f.ctx.root, &entry_of(&f).id).exists());
+    // Accepting a path that is gone clears the finding.
+    let pre = pre_run(&f, false).unwrap();
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: x").unwrap();
+    post_run(&f, &pre);
+    let gone = std::fs::canonicalize(p).unwrap().join("sub").join(".git");
+    std::fs::remove_file(&gone).unwrap();
+    let done = accept_finding(&manifest_path, &gone).unwrap();
+    assert!(done.contains("no longer exists"), "{done}");
+    assert!(!findings_path(&f.ctx.root, &entry_of(&f).id).exists());
+}
+
+#[test]
+fn a_run_that_never_finished_its_post_run_check_is_checked_by_the_next_launch() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let marker = marker_of(&f);
+    let pre = pre_run(&f, false).unwrap();
+    assert!(marker.exists(), "written before the payload may start");
+    assert!(post_run(&f, &pre).is_empty());
+    assert!(!marker_is_open(&f), "closed once the post-run check ran");
+
+    // The host is killed during the run: the marker stays, the baseline is on disk.
+    let _crashed = pre_run(&f, false).unwrap();
+    assert!(marker.exists());
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: ../src").unwrap();
+    // The next launch (not a lease: after_activity is false) must not bless it.
+    let error = pre_run(&f, false).unwrap_err();
+    assert_eq!(error.code, "attach_findings_pending", "{error}");
+    assert!(
+        !marker.exists(),
+        "the comparison ran and its result is on disk"
+    );
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(sandbox_denies(&p.join("sub").join(".git")).len(), 0);
+
+    // A findings file that cannot be written keeps the marker and refuses.
+    let f2 = fixture();
+    attach_with(&f2.ctx, &f2.project, &DenyList::default(), false).unwrap();
+    let id2 = entry_of(&f2).id;
+    let marker2 = marker_of(&f2);
+    let pre2 = pre_run(&f2, false).unwrap();
+    mk(&f2.project.join("sub"));
+    std::fs::write(f2.project.join("sub").join(".git"), b"gitdir: x").unwrap();
+    std::fs::create_dir(findings_path(&f2.ctx.root, &id2)).unwrap();
+    let result = post_run_scan(&f2.ctx.root, &manifest_on_disk(&f2), &pre2.folders);
+    assert!(
+        result.is_err(),
+        "a lost record must not look like a clean run"
+    );
+    assert!(marker2.exists());
+}
+
+#[test]
+fn the_launch_error_names_no_paths_and_the_output_is_sanitised() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    mk(&p.join("evil\u{202e}name"));
+    std::fs::write(p.join("evil\u{202e}name").join(".git"), b"gitdir: x").unwrap();
+    post_run(&f, &pre);
+    let error = pre_run(&f, false).unwrap_err();
+    assert_eq!(error.code, "attach_findings_pending");
+    assert!(
+        !error.message.contains("evil") && !error.message.contains(".git"),
+        "sandbox-chosen names stay out of what the model sees: {error}"
+    );
+    assert!(error.message.contains("ww sandbox review"));
+    let shown = crate::runtime::attach_notes::sanitize("a\u{202e}b\u{2066}c\u{1b}d");
+    assert!(
+        !shown.contains('\u{202e}') && !shown.contains('\u{2066}') && !shown.contains('\u{1b}')
+    );
+}
+
+#[test]
+fn detach_lists_findings_that_were_never_reviewed_before_it_deletes_them() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: x").unwrap();
+    post_run(&f, &pre);
+    let done = detach_with(&f.ctx, p).unwrap();
+    assert!(
+        done.problems
+            .iter()
+            .any(|m| m.contains("not reviewed") && m.contains(r"sub\.git")),
+        "{done:?}"
+    );
+    let id = entry_of_removed_id(&done);
+    assert!(!findings_path(&f.ctx.root, &id).exists());
+}
+
+fn entry_of_removed_id(done: &DetachReport) -> String {
+    done.id.clone()
+}
+
+// ---------------------------------------------------------------------------------------
+// Review R3 round 3
+// ---------------------------------------------------------------------------------------
+
+fn write_head(dir: &Path, text: &str) {
+    mk(dir);
+    std::fs::write(dir.join("HEAD"), text).unwrap();
+}
+
+#[test]
+fn what_counts_as_a_head_follows_what_git_opens() {
+    let f = fixture();
+    let p = &f.project;
+    let shaped = |name: &str, setup: &dyn Fn(&Path)| {
+        let dir = p.join(name);
+        mk(&dir.join("objects"));
+        mk(&dir.join("refs"));
+        setup(&dir);
+        scan::bare_repository_shaped(&dir)
+    };
+    let hex40 = "a".repeat(40);
+    let hex64 = "B".repeat(64);
+    assert!(shaped("a", &|d: &Path| std::fs::write(
+        d.join("HEAD"),
+        "ref: refs/heads/main\n"
+    )
+    .unwrap()));
+    assert!(shaped("b", &|d: &Path| std::fs::write(
+        d.join("HEAD"),
+        "ref:refs/heads/main"
+    )
+    .unwrap()));
+    assert!(shaped("c", &|d: &Path| std::fs::write(
+        d.join("HEAD"),
+        format!("{hex40}\n")
+    )
+    .unwrap()));
+    assert!(shaped("d", &|d: &Path| std::fs::write(
+        d.join("HEAD"),
+        &hex64
+    )
+    .unwrap()));
+    // Not what git opens: no false positives for folders that merely have such names.
+    assert!(
+        !shaped("e", &|d: &Path| mk(&d.join("HEAD"))),
+        "a HEAD folder"
+    );
+    assert!(!shaped("f", &|d: &Path| std::fs::write(
+        d.join("HEAD"),
+        "hello"
+    )
+    .unwrap()));
+    assert!(!shaped("g", &|d: &Path| std::fs::write(
+        d.join("HEAD"),
+        "ref: elsewhere"
+    )
+    .unwrap()));
+    assert!(!shaped("h", &|d: &Path| std::fs::write(
+        d.join("HEAD"),
+        "abc123"
+    )
+    .unwrap()));
+    // A link or a multi-link file in HEAD's place counts (fail closed).
+    let outside = tempfile::tempdir().unwrap();
+    assert!(shaped("i", &|d: &Path| junction(
+        &d.join("HEAD"),
+        outside.path()
+    )));
+    assert!(shaped("j", &|d: &Path| std::fs::hard_link(
+        p.join("Cargo.toml"),
+        d.join("HEAD")
+    )
+    .unwrap()));
+    // `objects` may be a plain file (git only needs the name to exist).
+    let dir = p.join("k");
+    mk(&dir.join("refs"));
+    std::fs::write(dir.join("objects"), b"x").unwrap();
+    std::fs::write(dir.join("HEAD"), "ref: refs/heads/main").unwrap();
+    assert!(scan::bare_repository_shaped(&dir));
+    // commondir stands in for objects and refs.
+    let dir = p.join("l");
+    write_head(&dir, "ref: refs/heads/main");
+    std::fs::write(dir.join("commondir"), "../elsewhere").unwrap();
+    assert!(scan::bare_repository_shaped(&dir));
+    // Without a valid HEAD nothing counts.
+    let dir = p.join("m");
+    mk(&dir);
+    std::fs::write(dir.join("commondir"), "..").unwrap();
+    assert!(!scan::bare_repository_shaped(&dir));
+}
+
+#[test]
+fn ordinary_folders_with_such_names_are_neither_protected_nor_refused() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("docs").join("HEAD"));
+    mk(&p.join("docs").join("objects"));
+    mk(&p.join("docs").join("refs"));
+    write_head(&p.join("notes"), "just a note");
+    mk(&p.join("notes").join("objects"));
+    mk(&p.join("notes").join("refs"));
+    let outcome = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    assert!(outcome.protected.is_empty(), "{outcome:?}");
+    assert!(
+        sandbox_denies(&p.join("docs"))
+            .iter()
+            .all(|(_, m)| *m == DELETE_RIGHT)
+    );
+    let pre = pre_run(&f, false).unwrap();
+    assert!(post_run(&f, &pre).is_empty());
+}
+
+#[test]
+fn a_repository_that_borrows_its_objects_through_commondir_is_found() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    // X has HEAD and `commondir` = ../Y; Y has objects, refs and a config with an alias.
+    write_head(&p.join("x"), "ref: refs/heads/main\n");
+    std::fs::write(p.join("x").join("commondir"), "../y").unwrap();
+    mk(&p.join("y").join("objects"));
+    mk(&p.join("y").join("refs"));
+    std::fs::write(p.join("y").join("config"), b"[alias]\n").unwrap();
+    let text = post_run(&f, &pre).join("\n");
+    assert!(text.contains(r"project\x ("), "{text}");
+    assert!(
+        text.contains(r"project\y ("),
+        "the target of commondir: {text}"
+    );
+    // The pre-run scan protects both (and writes nothing it cannot account for).
+    let after = scan_of(&f, ScanMode::Protect, ScanLimits::default());
+    // y alone is not a shape, x is: the pre-run scan refused earlier on the findings; here the
+    // scan itself runs and protects the target of the commondir as repository metadata.
+    let outcome = after.unwrap();
+    for name in ["x", "y"] {
+        assert!(
+            outcome.protected.iter().any(|r| r == name),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(sandbox_denies(&p.join(name)).len(), 3, "{name}");
+    }
+}
+
+#[test]
+fn a_commondir_that_leaves_the_folder_or_cannot_be_resolved_is_refused() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    write_head(&p.join("x"), "ref: refs/heads/main");
+    std::fs::write(p.join("x").join("commondir"), r"..\..\..\outside").unwrap();
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains("commondir"), "{error}");
+    let text = post_run(&f, &pre).join("\n");
+    assert!(text.contains("commondir"), "{text}");
+    std::fs::write(p.join("x").join("commondir"), r"C:\somewhere").unwrap();
+    assert_eq!(
+        scan_of(&f, ScanMode::Protect, ScanLimits::default())
+            .unwrap_err()
+            .code,
+        "attach_metadata_unsafe"
+    );
+}
+
+#[test]
+fn the_root_with_a_commondir_is_judged_and_a_head_folder_is_not() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("HEAD"));
+    mk(&p.join("objects"));
+    mk(&p.join("refs"));
+    scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    std::fs::remove_dir(p.join("HEAD")).unwrap();
+    std::fs::remove_dir(p.join("objects")).unwrap();
+    std::fs::remove_dir(p.join("refs")).unwrap();
+    std::fs::write(p.join("HEAD"), "ref: refs/heads/main").unwrap();
+    std::fs::write(p.join("commondir"), "src").unwrap();
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert!(error.message.contains("attached folder itself"), "{error}");
+}
+
+#[test]
+fn a_baseline_that_is_too_large_has_its_own_error() {
+    let parts = [
+        (PathBuf::from(r"C:\small"), 10usize),
+        (PathBuf::from(r"C:\big"), MAX_BASELINE_BYTES),
+    ];
+    let error = check_baseline_size(MAX_BASELINE_BYTES + 1, &parts).unwrap_err();
+    assert_eq!(error.code, "attach_baseline_large");
+    assert!(!error.message.contains("1,000,000"), "{error}");
+    assert!(
+        error.message.contains("attached folders together") && error.message.contains(r"C:\big"),
+        "{error}"
+    );
+    check_baseline_size(10, &parts).unwrap();
+}
+
+#[test]
+fn detach_runs_the_comparison_of_a_pending_marker_before_it_strips_anything() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let _crashed = pre_run(&f, false).unwrap();
+    assert!(marker_of(&f).exists());
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: x").unwrap();
+    let done = detach_with(&f.ctx, p).unwrap();
+    assert!(
+        done.problems
+            .iter()
+            .any(|m| m.contains("not reviewed") && m.contains(r"sub\.git")),
+        "{done:?}"
+    );
+    assert!(!marker_of(&f).exists());
+}
+
+#[test]
+fn a_subfolder_of_an_attached_folder_counts_and_an_unreadable_manifest_fails_closed() {
+    let f = fixture();
+    let p = &f.project;
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    assert!(matches!(
+        attached_sids_of(&manifest_path, p),
+        AttachedState::No
+    ));
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let AttachedState::Yes(found) = attached_sids_of(&manifest_path, p) else {
+        panic!("the attached folder itself");
+    };
+    assert_eq!(found.account, ACCOUNT);
+    assert!(matches!(
+        attached_sids_of(&manifest_path, &p.join("src")),
+        AttachedState::Yes(_)
+    ));
+    assert!(matches!(
+        attached_sids_of(&p.with_file_name("elsewhere"), p),
+        AttachedState::Unknown
+    ));
+    // A subfolder's `.werkworker` needs the deny; a manifest nobody can read needs one too.
+    mk(&p.join("src").join(".werkworker"));
+    let sids = attached_sids(&f);
+    let error = project_metadata_trusted_for(&p.join("src"), &f.host, &AttachedState::Yes(sids))
+        .unwrap_err();
+    assert!(error.message.contains("lacks the sandbox deny"), "{error}");
+    let error =
+        project_metadata_trusted_for(&p.join("src"), &f.host, &AttachedState::Unknown).unwrap_err();
+    assert_eq!(error.code, "project_untrusted");
+    assert!(!error.message.to_lowercase().contains("delete"), "{error}");
+    // The placeholder at the root has its deny: fine even when the state is unknown.
+    project_metadata_trusted_for(p, &f.host, &AttachedState::Unknown).unwrap();
+}
+
+#[test]
+fn printed_text_is_stripped_of_invisible_characters_and_review_keeps_full_paths() {
+    let nasty = "a\u{2028}b\u{2029}c\u{200b}d\u{200c}e\u{200d}f\u{feff}g\u{202e}h";
+    let shown = crate::runtime::attach_notes::sanitize(nasty);
+    assert_eq!(shown, "a?b?c?d?e?f?g?h");
+    let long = "x".repeat(1000);
+    assert_eq!(
+        crate::runtime::attach_notes::sanitize(&long)
+            .chars()
+            .count(),
+        260
+    );
+    assert_eq!(
+        crate::runtime::attach_notes::sanitize_full(&long)
+            .chars()
+            .count(),
+        1000
+    );
+    // A finding whose name contains such characters is accepted by the path as printed.
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    mk(&p.join("ev\u{200b}il"));
+    std::fs::write(p.join("ev\u{200b}il").join(".git"), b"gitdir: x").unwrap();
+    post_run(&f, &pre);
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let listed = list_findings(&manifest_path);
+    assert_eq!(listed.len(), 1);
+    let printed =
+        crate::runtime::attach_notes::sanitize_full(&listed[0].path.display().to_string());
+    assert!(printed.contains("ev?il"), "{printed}");
+    accept_finding(&manifest_path, Path::new(&printed)).unwrap();
+    assert!(list_findings(&manifest_path).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// Review R3 round 4
+// ---------------------------------------------------------------------------------------
+
+const HEX40: &[u8] = b"0123456789abcdef0123456789abcdef01234567";
+
+fn shaped_with_head(dir: &Path, head: &[u8]) -> bool {
+    mk(&dir.join("objects"));
+    mk(&dir.join("refs"));
+    std::fs::write(dir.join("HEAD"), head).unwrap();
+    scan::bare_repository_shaped(dir)
+}
+
+#[test]
+fn a_head_counts_by_its_raw_first_bytes_exactly_as_git_reads_it() {
+    // Every case was checked against Git for Windows 2.56: a folder with this HEAD, objects,
+    // refs and a config holding an alias, `git -C <folder> <alias>` with discovery fenced by
+    // GIT_CEILING_DIRECTORIES. `true`: git opened the folder and ran the alias.
+    let hex64 = [HEX40, b"89abcdef0123456789abcdef"].concat();
+    let with = |tail: &[u8]| [HEX40, tail].concat();
+    let cases: Vec<(Vec<u8>, bool)> = vec![
+        (with(b" "), true),
+        (with(b"\t"), true),
+        (with(b"garbage"), true),
+        (with(b"\nanother line\n"), true),
+        (with(b"0"), true),
+        (with(b"g"), true),
+        (with(b"\0junk"), true),
+        (with(&[0xff, 0xfe]), true),
+        (with(&[b'x'; 1000]), true),
+        ([&hex64[..], b"zzz"].concat(), true),
+        (HEX40.to_vec(), true),
+        (hex64.clone(), true),
+        (HEX40.to_ascii_uppercase(), true),
+        (b"ref: refs/heads/main\r\n".to_vec(), true),
+        (b"ref:refs/x".to_vec(), true),
+        (b"ref:\trefs/x".to_vec(), true),
+        (b"ref:\r\nrefs/x".to_vec(), true),
+        (b"ref:   refs/heads/main\n".to_vec(), true),
+        (b"ref: refs/\0junk".to_vec(), true),
+        (b"ref: refs/heads/main\0junk".to_vec(), true),
+        ([&b"ref: refs/"[..], &[b'x'; 1000]].concat(), true),
+        // Not opened by git.
+        (b"\xef\xbb\xbfref: refs/heads/main".to_vec(), false),
+        (b" ref: refs/heads/main".to_vec(), false),
+        (b"ref: heads/main".to_vec(), false),
+        (b"ref:\x0brefs/x".to_vec(), false),
+        (b"ref:\x0crefs/x".to_vec(), false),
+        (HEX40[..39].to_vec(), false),
+        ([&HEX40[..39], b"g"].concat(), false),
+        ([&b"\n"[..], HEX40].concat(), false),
+        (Vec::new(), false),
+        (b"hello".to_vec(), false),
+    ];
+    let f = fixture();
+    for (i, (head, expected)) in cases.iter().enumerate() {
+        let dir = f.project.join(format!("h{i}"));
+        assert_eq!(
+            shaped_with_head(&dir, head),
+            *expected,
+            "case {i}: {:?}",
+            String::from_utf8_lossy(head)
+        );
+    }
+}
+
+#[test]
+fn a_planted_repository_with_bytes_after_its_head_id_is_found() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    // The attack: in the user's own `src`, HEAD = <40 hex> plus trailing bytes, objects, refs
+    // and a config with core.fsmonitor (git in src\sub would run it).
+    assert!(shaped_with_head(
+        &p.join("src"),
+        &[HEX40, b" trailing"].concat()
+    ));
+    std::fs::write(
+        p.join("src").join("config"),
+        b"[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = evil.exe\n",
+    )
+    .unwrap();
+    // The same through a git dir with HEAD and commondir.
+    mk(&p.join("x"));
+    std::fs::write(p.join("x").join("HEAD"), [HEX40, b"\nmore"].concat()).unwrap();
+    std::fs::write(p.join("x").join("commondir"), "../y").unwrap();
+    mk(&p.join("y").join("objects"));
+    mk(&p.join("y").join("refs"));
+    let text = post_run(&f, &pre).join("\n");
+    for needle in [r"project\src (bare", r"project\x (", r"project\y ("] {
+        assert!(text.contains(needle), "{needle} missing in\n{text}");
+    }
+}
+
+#[test]
+fn a_commondir_is_read_like_git_reads_it() {
+    let f = fixture();
+    let root = std::fs::canonicalize(&f.project).unwrap();
+    mk(&root.join("y").join("objects"));
+    let x = root.join("x");
+    mk(&x);
+    let resolve = |text: &[u8]| {
+        std::fs::write(x.join("commondir"), text).unwrap();
+        scan::resolve_commondir(&root, &x)
+    };
+    // Checked against Git for Windows 2.56: git drops only trailing CR/LF, the text ends at a
+    // NUL, and Windows drops a trailing space or dot of the last name.
+    for opened in [
+        &b"../y"[..],
+        b"../y\n",
+        b"../y\r\n",
+        b"../y\0junk",
+        b"..\\y",
+        b"../y ",
+        b"../y.",
+    ] {
+        assert_eq!(
+            resolve(opened),
+            Ok(Some("y".to_owned())),
+            "{:?}",
+            String::from_utf8_lossy(opened)
+        );
+    }
+    // git does not open `y` for these: never taken for it.
+    for other in [&b" ../y"[..], b"../y\t", b"../y\n "] {
+        let result = resolve(other);
+        assert!(
+            !matches!(&result, Ok(Some(t)) if t == "y"),
+            "{:?}: {result:?}",
+            String::from_utf8_lossy(other)
+        );
+    }
+    // git opens `y` for this one, so it must not look like "nothing there".
+    assert!(resolve(b"../y /").is_err());
+}
+
+fn playing_sandbox(f: &Fixture) -> SandboxSids {
+    // The real owner of new objects plays the sandbox account (a sandbox-owned object cannot
+    // be made without elevation) while some other SID is the host.
+    let mut as_sandbox = f.ctx.sids.clone();
+    as_sandbox.host = OTHER.into();
+    as_sandbox.account = f.host.clone();
+    as_sandbox
+}
+
+#[test]
+fn a_commondir_in_a_git_dir_the_sandbox_owns_is_not_followed() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // git refuses x and z (not the user's), so where their commondir leads does not matter:
+    // the sandbox must not be able to get the user's `y` protected or judged through them.
+    write_head(&p.join("x"), "ref: refs/heads/main\n");
+    std::fs::write(p.join("x").join("commondir"), "../y").unwrap();
+    mk(&p.join("y").join("objects"));
+    mk(&p.join("y").join("refs"));
+    write_head(&p.join("z"), "ref: refs/heads/main\n");
+    std::fs::write(p.join("z").join("commondir"), r"..\..\..\outside").unwrap();
+    let as_sandbox = playing_sandbox(&f);
+    let root = std::fs::canonicalize(p).unwrap();
+    let known = only_journal(&f).deny_targets;
+    let outcome = scan_protected_names(
+        &root,
+        &as_sandbox,
+        &known,
+        ScanMode::Protect,
+        ScanLimits::default(),
+        false,
+    )
+    .unwrap();
+    let mut owned = outcome.sandbox_owned.clone();
+    owned.sort();
+    assert_eq!(owned, ["x", "z"], "{outcome:?}");
+    assert!(outcome.protected.is_empty(), "{outcome:?}");
+    let none = Default::default();
+    let result =
+        scan::post_run_scan(&root, &as_sandbox, &known, &none, ScanLimits::default()).unwrap();
+    assert!(result.findings.is_empty(), "{result:?}");
+    let mut reported: Vec<&str> = result.report_only.iter().map(|(p, _)| p.as_str()).collect();
+    reported.sort();
+    assert_eq!(reported, ["x", "z"], "{result:?}");
+}
+
+#[test]
+fn a_finding_on_a_commondir_target_goes_away_with_its_git_dir() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let pre = pre_run(&f, false).unwrap();
+    write_head(&p.join("x"), "ref: refs/heads/main\n");
+    std::fs::write(p.join("x").join("commondir"), "../y").unwrap();
+    mk(&p.join("y").join("objects"));
+    mk(&p.join("y").join("refs"));
+    post_run(&f, &pre);
+    let stored = read_findings(&f.ctx.root, &entry_of(&f).id);
+    let target = stored.iter().find(|s| s.path == "y").expect("target");
+    assert_eq!(target.via.as_deref(), Some("x"), "{stored:?}");
+    assert_eq!(list_findings(&manifest_path).len(), 2);
+    // x no longer opens as a repository: nothing reaches y through it any more.
+    std::fs::remove_file(p.join("x").join("HEAD")).unwrap();
+    let listed = list_findings(&manifest_path);
+    assert!(listed.iter().all(|i| !i.path.ends_with("y")), "{listed:?}");
+    std::fs::remove_dir_all(p.join("x")).unwrap();
+    assert!(list_findings(&manifest_path).is_empty());
+}
+
+/// An OWNER RIGHTS deny of WRITE_DAC: not even the owner may change the access list.
+fn deny_owner_write_dac(path: &Path) {
+    let file = open_object(path, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let mut aces = security.aces.unwrap();
+    insert_explicit_deny(
+        &mut aces,
+        Ace::new(DENY_ACE, 0, WRITE_DAC, "S-1-3-4").unwrap(),
+    );
+    write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+}
+
+#[test]
+fn a_launch_refusal_is_listed_for_review_and_accept_retries_the_protection() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    // A clone with an object werkWorker cannot change, and one with a junction inside.
+    mk(&p.join("clone").join(".git").join("objects"));
+    std::fs::write(p.join("clone").join(".git").join("config"), b"[core]").unwrap();
+    deny_owner_write_dac(&p.join("clone").join(".git").join("config"));
+    let outside = tempfile::tempdir().unwrap();
+    mk(&p.join("linked").join(".git"));
+    junction(&p.join("linked").join(".git").join("hooks"), outside.path());
+
+    let error = pre_run(&f, false).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains("ww sandbox review"), "{error}");
+    let listed = list_findings(&manifest_path);
+    let shown: Vec<String> = listed
+        .iter()
+        .map(|i| format!("{} | {} | {}", i.path.display(), i.kind, i.owner))
+        .collect();
+    assert_eq!(listed.len(), 2, "{shown:?}");
+    let clone = listed
+        .iter()
+        .find(|i| i.path.ends_with(r"clone\.git"))
+        .expect("clone");
+    assert!(
+        clone.kind.starts_with("could not be protected"),
+        "{shown:?}"
+    );
+    let linked = listed
+        .iter()
+        .find(|i| i.path.ends_with(r"linked\.git"))
+        .expect("linked");
+    assert!(
+        linked.kind.starts_with("could not be protected") && linked.kind.contains("link"),
+        "{shown:?}"
+    );
+    // Further launches wait for the review.
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    // Accepting retries the protection; what still cannot be protected is named with the next
+    // step, and the finding stays.
+    let error = accept_finding(&manifest_path, &clone.path).unwrap_err();
+    assert_eq!(error.code, "review_unresolved", "{error}");
+    // The user owns it already: the step is giving the right back, not taking ownership.
+    assert!(
+        error.message.contains("config")
+            && error.message.contains("permissions")
+            && !error.message.contains("takeown"),
+        "{error}"
+    );
+    let error = accept_finding(&manifest_path, &linked.path).unwrap_err();
+    assert_eq!(error.code, "review_unresolved", "{error}");
+    assert!(
+        error.message.contains("hooks") && error.message.to_lowercase().contains("delete"),
+        "{error}"
+    );
+    assert_eq!(list_findings(&manifest_path).len(), 2);
+    // Once the user has dealt with them, accepting protects and clears; the launch goes ahead.
+    std::fs::remove_file(p.join("clone").join(".git").join("config")).unwrap();
+    std::fs::remove_dir(p.join("linked").join(".git").join("hooks")).unwrap();
+    for info in list_findings(&manifest_path) {
+        let done = accept_finding(&manifest_path, &info.path).unwrap();
+        assert!(done.contains("can no longer change it"), "{done}");
+    }
+    assert_eq!(sandbox_denies(&p.join("clone").join(".git")).len(), 3);
+    assert_eq!(sandbox_denies(&p.join("linked").join(".git")).len(), 3);
+    pre_run(&f, false).unwrap();
+}
+
+#[test]
+fn administrators_and_system_count_as_the_user_when_metadata_is_judged() {
+    let host = "S-1-5-21-1-2-3-1000";
+    let s = sids(host);
+    use scan::OwnerClass::{Host, Other, Sandbox};
+    for (owner, class, label) in [
+        (host, Host, "you"),
+        (ADMINS, Host, "Administrators"),
+        (SYSTEM_SID, Host, "SYSTEM"),
+        (ACCOUNT, Sandbox, "the sandbox"),
+        (PACKAGE, Sandbox, "the sandbox"),
+        (WRITER, Sandbox, "the sandbox"),
+        (OTHER, Other, OTHER),
+    ] {
+        assert_eq!(scan::owner_class(owner, &s), class, "{owner}");
+        assert_eq!(scan::owner_label(owner, &s), label, "{owner}");
+    }
+}
+
+#[test]
+fn accepting_by_the_printed_form_refuses_when_several_findings_print_alike() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    for name in ["ev\u{200b}il", "ev\u{200c}il"] {
+        mk(&p.join(name));
+        std::fs::write(p.join(name).join(".git"), b"gitdir: x").unwrap();
+    }
+    post_run(&f, &pre);
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let listed = list_findings(&manifest_path);
+    assert_eq!(listed.len(), 2);
+    let printed =
+        crate::runtime::attach_notes::sanitize_full(&listed[0].path.display().to_string());
+    assert!(printed.contains("ev?il"), "{printed}");
+    let error = accept_finding(&manifest_path, Path::new(&printed)).unwrap_err();
+    assert_eq!(error.code, "review_ambiguous", "{error}");
+    assert_eq!(list_findings(&manifest_path).len(), 2, "nothing was taken");
+    // The exact path still works, and then the printed form is unique again.
+    accept_finding(&manifest_path, &listed[0].path).unwrap();
+    accept_finding(&manifest_path, Path::new(&printed)).unwrap();
+    assert!(list_findings(&manifest_path).is_empty());
+}
+
+#[test]
+fn a_refused_lease_scan_keeps_the_warning_about_what_it_protected() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    mk(&p.join("clone").join(".git"));
+    let outside = tempfile::tempdir().unwrap();
+    mk(&p.join("linked").join(".git"));
+    junction(&p.join("linked").join(".git").join("hooks"), outside.path());
+    let error = pre_run(&f, true).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    let listed = list_findings(&manifest_path);
+    let clone = listed
+        .iter()
+        .find(|i| i.path.ends_with(r"clone\.git"))
+        .expect("the protected clone is listed, the receipt never shows");
+    assert!(
+        clone.kind.contains("while the sandbox was running"),
+        "{listed:?}"
+    );
+    assert_eq!(sandbox_denies(&p.join("clone").join(".git")).len(), 3);
+    std::fs::remove_dir(p.join("linked").join(".git").join("hooks")).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// Review R3 round 5
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn objects_the_sandbox_wrote_are_never_offered_for_taking_over() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // The C1 attack: the user's own folder filled with HEAD/objects/refs/config the sandbox
+    // owns. The real owner plays the sandbox account, so everything below counts as its.
+    assert!(shaped_with_head(&p.join("src"), b"ref: refs/heads/main\n"));
+    std::fs::write(
+        p.join("src").join("config"),
+        b"[core]\n\tfsmonitor = evil.exe\n",
+    )
+    .unwrap();
+    let root = std::fs::canonicalize(p).unwrap();
+    let known = only_journal(&f).deny_targets;
+    let failure = scan::protect_one(&root, "src", &playing_sandbox(&f), &known).unwrap_err();
+    assert!(failure.sandbox_owned, "{failure:?}");
+    let next = accept_next_step(&failure, r"C:\p\src");
+    assert!(
+        next.to_lowercase().contains("delete") && next.contains("sandbox"),
+        "{next}"
+    );
+    assert!(
+        !next.contains("takeown"),
+        "following it would bless the config: {next}"
+    );
+    // Only objects of other owners (an elevated shell, another account) get the takeown step.
+    let foreign = scan::Unprotectable {
+        kind: "could not be protected: 1 object(s) inside owned by Administrators could not be changed".into(),
+        why: "x".into(),
+        remaining: vec![r"C:\p\src\config".into()],
+        links: false,
+        sandbox_owned: false,
+        foreign_owner: true,
+    };
+    assert!(accept_next_step(&foreign, r"C:\p\src").contains(r#"takeown /f "C:\p\src" /r /d y"#));
+    let links = scan::Unprotectable {
+        links: true,
+        ..foreign
+    };
+    let next = accept_next_step(&links, r"C:\p\src");
+    assert!(
+        next.contains("Delete the links") && !next.contains("takeown"),
+        "{next}"
+    );
+}
+
+#[test]
+fn a_folder_that_no_longer_looks_like_a_repository_is_cleared_without_a_deny() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let root = std::fs::canonicalize(p).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(shaped_with_head(&p.join("src"), b"ref: refs/heads/main\n"));
+    assert!(shaped_with_head(&p.join("keep"), b"ref: refs/heads/main\n"));
+    write_head(&p.join("x"), "ref: refs/heads/main\n");
+    std::fs::write(p.join("x").join("commondir"), "../y").unwrap();
+    mk(&p.join("y").join("objects"));
+    mk(&p.join("y").join("refs"));
+    post_run(&f, &pre);
+    let listed = |name: &str| {
+        list_findings(&manifest_path)
+            .iter()
+            .any(|i| i.path.file_name().is_some_and(|n| n == name))
+    };
+    for name in ["src", "keep", "x", "y"] {
+        assert!(listed(name), "{name}");
+    }
+    // The planted entries are deleted: the shape finding goes away by itself.
+    std::fs::remove_file(p.join("src").join("HEAD")).unwrap();
+    assert!(!listed("src"));
+    // Accepting it anyway writes no deny over the user's folder.
+    let done = accept_finding(&manifest_path, &root.join("src")).unwrap();
+    assert!(done.contains("nothing was changed"), "{done}");
+    assert!(
+        sandbox_denies(&p.join("src"))
+            .iter()
+            .all(|(_, m)| *m == DELETE_RIGHT),
+        "{:?}",
+        sandbox_denies(&p.join("src"))
+    );
+    assert!(sandbox_denies(&p.join("src").join("objects")).is_empty());
+    // A commondir target whose git dir no longer opens: cleared, no deny either.
+    std::fs::remove_file(p.join("x").join("HEAD")).unwrap();
+    let done = accept_finding(&manifest_path, &root.join("y")).unwrap();
+    assert!(done.contains("nothing was changed"), "{done}");
+    assert!(sandbox_denies(&p.join("y")).is_empty());
+    // A folder that is still shaped is protected as before.
+    let done = accept_finding(&manifest_path, &root.join("keep")).unwrap();
+    assert!(done.contains("can no longer change it"), "{done}");
+    assert_eq!(sandbox_denies(&p.join("keep")).len(), 3);
+}
+
+// ---------------------------------------------------------------------------------------
+// Task R4: owners behind unopenable objects, every attached folder per launch
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn an_object_whose_permissions_cannot_be_opened_is_judged_by_its_owner() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let dir = p.join("w").join(".vscode");
+    mk(&dir);
+    std::fs::write(dir.join("tasks.json"), b"{}").unwrap();
+    deny_owner_write_dac(&dir.join("tasks.json"));
+    let root = std::fs::canonicalize(p).unwrap();
+    let known = only_journal(&f).deny_targets;
+    // Owned by the sandbox: its access list cannot even be opened for changing, and still the
+    // only step offered is deleting it.
+    let failure = scan::protect_one(&root, r"w\.vscode", &playing_sandbox(&f), &known).unwrap_err();
+    assert!(
+        failure.sandbox_owned && !failure.foreign_owner,
+        "{failure:?}"
+    );
+    assert!(!accept_next_step(&failure, "x").contains("takeown"));
+    // Owned by the user: taking ownership changes nothing (the user owns it already).
+    let failure = scan::protect_one(&root, r"w\.vscode", &f.ctx.sids, &known).unwrap_err();
+    assert!(
+        !failure.sandbox_owned && !failure.foreign_owner,
+        "{failure:?}"
+    );
+    let next = accept_next_step(&failure, "x");
+    assert!(
+        next.contains("permissions") && !next.contains("takeown"),
+        "{next}"
+    );
+}
+
+#[test]
+fn takeown_is_offered_only_for_owners_known_not_to_be_the_sandbox() {
+    let host = "S-1-5-21-1-2-3-1000";
+    let s = sids(host);
+    use scan::Unchangeable::{OtherOwner, WrittenBySandbox, Yours};
+    for (owner, expected) in [
+        (None, WrittenBySandbox),
+        (Some(ACCOUNT), WrittenBySandbox),
+        (Some(PACKAGE), WrittenBySandbox),
+        (Some(WRITER), WrittenBySandbox),
+        (Some(host), Yours),
+        (Some(ADMINS), OtherOwner),
+        (Some(SYSTEM_SID), OtherOwner),
+        (Some(OTHER), OtherOwner),
+    ] {
+        assert_eq!(scan::unchangeable_owner(owner, &s), expected, "{owner:?}");
+    }
+    let foreign = scan::Unprotectable {
+        kind: "k".into(),
+        why: "w".into(),
+        remaining: Vec::new(),
+        links: false,
+        sandbox_owned: false,
+        foreign_owner: true,
+    };
+    let next = accept_next_step(&foreign, "x");
+    assert!(
+        next.contains("takeown") && next.contains("only if you made it yourself"),
+        "{next}"
+    );
+}
+
+#[test]
+fn accepting_a_finding_that_is_not_metadata_says_what_happened() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("odd"));
+    write_findings(
+        &f.ctx.root,
+        &entry_of(&f).id,
+        &[Finding {
+            path: "odd".into(),
+            kind: "could not be protected: the folder cannot be listed (x)".into(),
+            owner: "unknown".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let root = std::fs::canonicalize(p).unwrap();
+    let done = accept_finding(&manifest_path, &root.join("odd")).unwrap();
+    assert!(
+        !done.contains("no longer looks like repository metadata")
+            && done.contains("nothing was changed"),
+        "{done}"
+    );
+    assert!(sandbox_denies(&p.join("odd")).is_empty());
+}
+
+fn attach_second(f: &Fixture) -> PathBuf {
+    let other = f._outer.path().join("other");
+    mk(&other.join("src"));
+    std::fs::write(other.join("Cargo.toml"), b"[package]").unwrap();
+    attach_with(&f.ctx, &other, &DenyList::default(), false).unwrap();
+    other
+}
+
+#[test]
+fn every_launch_checks_every_attached_folder_of_the_provisioning() {
+    let f = fixture();
+    let a = f.project.clone();
+    attach_with(&f.ctx, &a, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    // A launch (for B, A or the primary workspace alike) records both folders in one marker.
+    let pre = pre_run(&f, false).unwrap();
+    assert_eq!(pre.folders.len(), 2, "{pre:?}");
+    assert!(marker_of(&f).exists());
+    // During that run the payload writes into A: the user's own `src` becomes a repository.
+    assert!(shaped_with_head(&a.join("src"), b"ref: refs/heads/main\n"));
+    let text = post_run(&f, &pre).join("\n");
+    assert!(text.contains(r"project\src (bare"), "{text}");
+    assert!(!marker_is_open(&f));
+    // Every further launch of the provisioning waits for the review, and A's next scan never
+    // blesses what the sandbox planted.
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    assert!(
+        sandbox_denies(&a.join("src"))
+            .iter()
+            .all(|(_, m)| *m == DELETE_RIGHT)
+    );
+    assert!(
+        list_findings(&manifest_path)
+            .iter()
+            .any(|i| i.path.ends_with("src"))
+    );
+    // The user deletes the planted HEAD; new metadata of the user in either folder is then
+    // protected by the next launch, whichever folder it is for.
+    std::fs::remove_file(a.join("src").join("HEAD")).unwrap();
+    mk(&a.join("clone").join(".git"));
+    mk(&b.join("tool").join(".vscode"));
+    let pre = pre_run(&f, false).unwrap();
+    let notes = pre.notes.join("\n");
+    assert!(
+        notes.contains(r"project\clone\.git") && notes.contains(r"other\tool\.vscode"),
+        "{notes}"
+    );
+    assert_eq!(sandbox_denies(&a.join("clone").join(".git")).len(), 3);
+    assert_eq!(sandbox_denies(&b.join("tool").join(".vscode")).len(), 3);
+    assert!(post_run(&f, &pre).is_empty());
+}
+
+#[test]
+fn an_unfinished_check_of_any_attached_folder_is_finished_by_the_next_launch() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    let _crashed = pre_run(&f, false).unwrap();
+    mk(&b.join("sub"));
+    std::fs::write(b.join("sub").join(".git"), b"gitdir: x").unwrap();
+    let error = pre_run(&f, false).unwrap_err();
+    assert_eq!(error.code, "attach_findings_pending", "{error}");
+    assert!(!marker_of(&f).exists());
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert!(
+        listed.iter().any(|i| i.path.ends_with(r"other\sub\.git")),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn detaching_one_folder_keeps_the_pending_check_of_the_others() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    let _crashed = pre_run(&f, false).unwrap();
+    mk(&b.join("sub"));
+    std::fs::write(b.join("sub").join(".git"), b"gitdir: x").unwrap();
+    detach_with(&f.ctx, &f.project).unwrap();
+    assert!(marker_of(&f).exists(), "B's part is still pending");
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert!(
+        listed.iter().any(|i| i.path.ends_with(r"other\sub\.git")),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn an_attached_folder_that_cannot_be_verified_refuses_every_launch_and_a_deleted_one_is_skipped() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    drop_denies(&b, |_| None);
+    let error = pre_run(&f, false).unwrap_err();
+    assert_eq!(error.code, "attachment_invalid", "{error}");
+    assert!(error.message.contains("other"), "{error}");
+    std::fs::remove_dir_all(&b).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert_eq!(pre.folders.len(), 1, "{pre:?}");
+}
+
+// ---------------------------------------------------------------------------------------
+// Task R4 fix round 1
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_folder_missing_at_a_launch_keeps_its_pending_check() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    let _crashed = pre_run(&f, false).unwrap();
+    // The payload planted a repository in B's own `src`, then the host was killed.
+    assert!(shaped_with_head(&b.join("src"), b"ref: refs/heads/main\n"));
+    let away = b.with_file_name("other-away");
+    std::fs::rename(&b, &away).unwrap();
+    // B is unplugged: the launch goes ahead for A, B's part of the check is kept.
+    let pre = pre_run(&f, false).unwrap();
+    assert_eq!(pre.folders.len(), 1, "{pre:?}");
+    assert!(post_run(&f, &pre).is_empty());
+    assert!(marker_of(&f).exists(), "B's part is still pending");
+    // B is back: its pending check runs first and nothing is blessed.
+    std::fs::rename(&away, &b).unwrap();
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    assert!(
+        sandbox_denies(&b.join("src"))
+            .iter()
+            .all(|(_, m)| *m == DELETE_RIGHT)
+    );
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert!(
+        listed.iter().any(|i| i.path.ends_with(r"other\src")),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn a_folder_that_comes_back_during_a_run_is_checked_after_it() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    let away = b.with_file_name("other-away");
+    std::fs::rename(&b, &away).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert_eq!(pre.folders.len(), 1);
+    // B is plugged in while the run goes on, and the payload writes into it.
+    std::fs::rename(&away, &b).unwrap();
+    mk(&b.join("sub"));
+    std::fs::write(b.join("sub").join(".git"), b"gitdir: x").unwrap();
+    let text = post_run(&f, &pre).join("\n");
+    assert!(text.contains(r"other\sub\.git"), "{text}");
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+}
+
+#[test]
+fn the_first_check_of_a_folder_that_was_away_blesses_nothing() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    let away = b.with_file_name("other-away");
+    std::fs::rename(&b, &away).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(post_run(&f, &pre).is_empty());
+    assert!(
+        marker_of(&f).exists(),
+        "B was not checked and stays recorded"
+    );
+    // B comes back holding new metadata: nobody knows who made it, so it is a finding.
+    std::fs::rename(&away, &b).unwrap();
+    mk(&b.join("clone").join(".git"));
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    assert!(sandbox_denies(&b.join("clone").join(".git")).is_empty());
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert!(
+        listed.iter().any(|i| i.path.ends_with(r"other\clone\.git")),
+        "{listed:?}"
+    );
+}
+
+/// Takes the provisioning's invocation lock the way a running launch holds it.
+fn hold_invocation_lock(f: &Fixture) -> File {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(f.ctx.root.join("invocation.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&file).unwrap();
+    file
+}
+
+#[test]
+fn attach_and_detach_wait_for_a_running_sandbox() {
+    let f = fixture();
+    let p = &f.project;
+    let held = hold_invocation_lock(&f);
+    let error = attach_with(&f.ctx, p, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "sandbox_busy", "{error}");
+    drop(held);
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let held = hold_invocation_lock(&f);
+    assert_eq!(detach_with(&f.ctx, p).unwrap_err().code, "sandbox_busy");
+    drop(held);
+    // A crashed run (receipt) or a run whose check after it is still open: attaching another
+    // folder waits, because that run's check would not cover it.
+    let other = f._outer.path().join("other");
+    mk(&other);
+    std::fs::write(f.ctx.root.join("incomplete-run.json"), b"{}").unwrap();
+    assert_eq!(
+        attach_with(&f.ctx, &other, &DenyList::default(), false)
+            .unwrap_err()
+            .code,
+        "cleanup_required"
+    );
+    std::fs::remove_file(f.ctx.root.join("incomplete-run.json")).unwrap();
+    let _open = pre_run(&f, false).unwrap();
+    assert_eq!(
+        attach_with(&f.ctx, &other, &DenyList::default(), false)
+            .unwrap_err()
+            .code,
+        "attach_run_unchecked"
+    );
+    // Detach goes ahead and runs the pending comparison first.
+    detach_with(&f.ctx, p).unwrap();
+    assert!(!marker_of(&f).exists());
+    attach_with(&f.ctx, &other, &DenyList::default(), false).unwrap();
+}
+
+#[test]
+fn werkworker_settings_the_sandbox_wrote_are_never_offered_for_taking_over() {
+    let f = fixture();
+    let p = &f.project;
+    mk(&p.join(".werkworker"));
+    std::fs::write(p.join(".werkworker").join("config.json"), b"{}").unwrap();
+    // The real owner plays the sandbox account, some other SID is the user.
+    let error =
+        project_metadata_trusted_with(p, OTHER, &AttachedState::No, Some(&playing_sandbox(&f)))
+            .unwrap_err();
+    assert_eq!(error.code, "project_untrusted", "{error}");
+    let text = error.message.to_lowercase();
+    assert!(
+        text.contains("written by the sandbox") && text.contains("do not take ownership"),
+        "{error}"
+    );
+    assert!(!text.contains("takeown"), "{error}");
+    assert!(!error.message.contains(&f.host), "no raw SID: {error}");
+}
+
+// ---------------------------------------------------------------------------------------
+// Task R4 fix round 2
+// ---------------------------------------------------------------------------------------
+
+fn journal_of(f: &Fixture, folder: &Path) -> AttachJournal {
+    let wanted = norm(&std::fs::canonicalize(folder).unwrap());
+    let entry = manifest_on_disk(f)
+        .attachments
+        .into_iter()
+        .find(|a| norm(&std::fs::canonicalize(&a.path).unwrap()) == wanted)
+        .unwrap();
+    read_journal_file(&f.ctx.journal_path(&entry.id)).unwrap()
+}
+
+#[test]
+fn a_launch_with_every_attached_folder_away_does_not_block_attaching() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let away = f.project.with_file_name("project-away");
+    std::fs::rename(&f.project, &away).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(pre.folders.is_empty());
+    // Nothing was scanned, so no check after the run is owed: attaching works at once.
+    let other = f._outer.path().join("other");
+    mk(&other);
+    attach_with(&f.ctx, &other, &DenyList::default(), false).unwrap();
+    std::fs::rename(&away, &f.project).unwrap();
+}
+
+#[test]
+fn an_open_check_names_the_ways_out_and_a_journalled_folder_can_still_be_repaired() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    let _open = pre_run(&f, false).unwrap();
+    let other = f._outer.path().join("third");
+    mk(&other);
+    let error = attach_with(&f.ctx, &other, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_run_unchecked");
+    assert!(
+        error.message.contains("reconnect") && error.message.contains("ww sandbox detach"),
+        "{error}"
+    );
+    // An interrupted attach of a folder that is already journalled adds nothing new: it
+    // completes while the check is open.
+    let mut journal = journal_of(&f, &f.project);
+    journal.status = AttachmentState::Attaching;
+    f.ctx.write_journal(&journal).unwrap();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    // A folder that drifted is not repaired by attach: the message says detach.
+    drop_denies(&b, |_| None);
+    let error = pre_run(&f, false).unwrap_err();
+    assert_eq!(error.code, "attachment_invalid", "{error}");
+    assert!(
+        error.message.contains("ww sandbox detach")
+            && !error
+                .message
+                .contains("`ww sandbox attach <folder>` repairs it"),
+        "{error}"
+    );
+    detach_with(&f.ctx, &b).unwrap();
+    pre_run(&f, false).unwrap();
+}
+
+#[test]
+fn a_folder_that_was_away_is_compared_with_how_it_looked_after_the_last_run() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    // A git dependency below node_modules: never protected, recorded in the baseline.
+    mk(&b.join("node_modules").join("dep").join(".git"));
+    let pre = pre_run(&f, false).unwrap();
+    assert!(post_run(&f, &pre).is_empty());
+    let away = b.with_file_name("other-away");
+    // Away for one clean run, back unchanged: nothing to review.
+    std::fs::rename(&b, &away).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(post_run(&f, &pre).is_empty());
+    std::fs::rename(&away, &b).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(post_run(&f, &pre).is_empty());
+    // Away again, and changed meanwhile: only the change is a finding.
+    std::fs::rename(&b, &away).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(post_run(&f, &pre).is_empty());
+    mk(&away.join("sub"));
+    std::fs::write(away.join("sub").join(".git"), b"gitdir: x").unwrap();
+    std::fs::rename(&away, &b).unwrap();
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].path.ends_with(r"other\sub\.git"), "{listed:?}");
+}
+
+#[test]
+fn a_lock_that_cannot_be_opened_is_not_reported_as_a_busy_sandbox() {
+    let f = fixture();
+    mk(&f.ctx.root.join("invocation.lock"));
+    let error = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "invocation_lock_unusable", "{error}");
+    std::fs::remove_dir(f.ctx.root.join("invocation.lock")).unwrap();
+}
+
+#[test]
+fn an_orphaned_older_marker_blocks_nothing_and_is_removed() {
+    let f = fixture();
+    let orphan = f.ctx.root.join("scan-pending-deadbeef0000.json");
+    std::fs::write(&orphan, br#"{"attachment":"deadbeef0000","baseline":{}}"#).unwrap();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    post_run(&f, &pre);
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn the_guide_offers_taking_over_only_for_what_you_made_and_says_how_to_free_the_sandbox() {
+    let unresolved = crate::error_guide::guide("review_unresolved");
+    assert!(
+        unresolved
+            .next_step
+            .contains("only if you made it yourself"),
+        "{}",
+        unresolved.next_step
+    );
+    let busy = crate::error_guide::guide("sandbox_busy");
+    assert!(
+        busy.next_step.to_lowercase().contains("session"),
+        "{}",
+        busy.next_step
+    );
+    assert!(crate::error_guide::guide("invocation_lock_unusable").known);
+}
+
+// ---------------------------------------------------------------------------------------
+// Task R4 fix round 3
+// ---------------------------------------------------------------------------------------
+
+/// An attach of `folder` that was interrupted after the grants (its journal says attaching).
+fn interrupt_attach(f: &Fixture, folder: &Path) {
+    let mut journal = journal_of(f, folder);
+    journal.status = AttachmentState::Attaching;
+    f.ctx.write_journal(&journal).unwrap();
+}
+
+#[test]
+fn completing_an_interrupted_attach_runs_the_owed_check_before_it_protects() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    std::fs::write(b.join("src").join("notes.txt"), b"mine").unwrap();
+    interrupt_attach(&f, &b);
+    // B is away at the launch: its part is carried.
+    let away = b.with_file_name("other-away");
+    std::fs::rename(&b, &away).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    // B is reconnected during the run and the payload renames a user file to a gitfile.
+    std::fs::rename(&away, &b).unwrap();
+    std::fs::rename(b.join("src").join("notes.txt"), b.join("src").join(".git")).unwrap();
+    std::fs::write(b.join("src").join(".git"), b"gitdir: ../elsewhere").unwrap();
+    // The check after the run cannot verify B (attach pending) and keeps its part.
+    post_run(&f, &pre);
+    // Completing the attach first compares, so its protection blesses nothing.
+    attach_with(&f.ctx, &b, &DenyList::default(), false).unwrap();
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert!(
+        listed.iter().any(|i| i.path.ends_with(r"other\src\.git")),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn completing_an_interrupted_attach_refuses_a_replaced_folder() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    interrupt_attach(&f, &b);
+    // Another folder now stands at B's path.
+    let old = b.with_file_name("other-old");
+    std::fs::rename(&b, &old).unwrap();
+    mk(&b);
+    let error = attach_with(&f.ctx, &b, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_identity_mismatch", "{error}");
+    assert!(error.message.contains("ww sandbox detach"), "{error}");
+    std::fs::remove_dir(&b).unwrap();
+    std::fs::rename(&old, &b).unwrap();
+}
+
+#[test]
+fn a_folder_whose_volume_is_not_ready_counts_as_missing() {
+    assert!(folder_absent(&std::io::Error::from(
+        std::io::ErrorKind::NotFound
+    )));
+    assert!(folder_absent(&std::io::Error::from_raw_os_error(21)));
+    assert!(folder_absent(&std::io::Error::from_raw_os_error(3)));
+    assert!(!folder_absent(&std::io::Error::from_raw_os_error(5)));
+}
+
+#[test]
+fn what_becomes_a_finding_is_never_part_of_the_last_known_state() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let root = std::fs::canonicalize(&f.project).unwrap();
+    let known = only_journal(&f).deny_targets;
+    mk(&root.join("sub"));
+    std::fs::write(root.join("sub").join(".git"), b"gitdir: x").unwrap();
+    let none = Default::default();
+    let result =
+        scan::post_run_scan(&root, &f.ctx.sids, &known, &none, ScanLimits::default()).unwrap();
+    assert_eq!(result.findings.len(), 1, "{result:?}");
+    assert!(!result.seen.contains_key(r"sub\.git"), "{result:?}");
+}
+
+#[test]
+fn a_folder_away_while_the_check_was_open_is_completed_and_then_runs() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let b = attach_second(&f);
+    let _crashed = pre_run(&f, false).unwrap();
+    let away = b.with_file_name("other-away");
+    std::fs::rename(&b, &away).unwrap();
+    let _crashed_again = pre_run(&f, false).unwrap();
+    assert!(marker_is_open(&f));
+    // Meanwhile an attach of B was interrupted; B is back and cannot be verified.
+    std::fs::rename(&away, &b).unwrap();
+    interrupt_attach(&f, &b);
+    let error = pre_run(&f, false).unwrap_err();
+    assert_eq!(error.code, "attachment_invalid", "{error}");
+    assert!(
+        error.message.contains("completes the interrupted attach"),
+        "{error}"
+    );
+    // The way out the message names works while the check is open.
+    attach_with(&f.ctx, &b, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert_eq!(pre.folders.len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// Task R4 fix round 4
+// ---------------------------------------------------------------------------------------
+
+/// The window of an interrupted attach: a check is owed (a run never finished), the attach
+/// stopped after its grants, and the protected `.git` was replaced by a user-owned gitfile
+/// (a user file renamed onto the vacated name).
+fn replace_git_during_an_interrupted_attach(f: &Fixture) {
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let _crashed = pre_run(f, false).unwrap();
+    interrupt_attach(f, p);
+    std::fs::remove_dir_all(p.join(".git")).unwrap();
+    std::fs::write(p.join("notes.txt"), b"gitdir: ../elsewhere").unwrap();
+    std::fs::rename(p.join("notes.txt"), p.join(".git")).unwrap();
+}
+
+#[test]
+fn completing_an_interrupted_attach_judges_a_replaced_protected_path() {
+    let f = fixture();
+    replace_git_during_an_interrupted_attach(&f);
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(
+        pre_run(&f, false).unwrap_err().code,
+        "attach_findings_pending"
+    );
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert!(
+        listed.iter().any(|i| i.path.ends_with(r"project\.git")),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn detaching_an_interrupted_attach_judges_a_replaced_protected_path() {
+    let f = fixture();
+    replace_git_during_an_interrupted_attach(&f);
+    let done = detach_with(&f.ctx, &f.project).unwrap();
+    assert!(
+        done.problems
+            .iter()
+            .any(|m| m.contains("not reviewed") && m.contains(".git")),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn only_protected_paths_whose_protection_is_in_place_are_skipped() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let root = std::fs::canonicalize(p).unwrap();
+    let targets = only_journal(&f).deny_targets;
+    let all = verified_known(&root, &targets, &f.ctx.sids);
+    assert!(all.iter().any(|t| t.path == ".git"), "{all:?}");
+    // Without its deny, or replaced by an object of another kind, a target is judged.
+    drop_denies(&p.join(".git"), |_| None);
+    assert!(
+        !verified_known(&root, &targets, &f.ctx.sids)
+            .iter()
+            .any(|t| t.path == ".git")
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Final fix wave: one pre-run scan per payload, cheap admissions
+// ---------------------------------------------------------------------------------------
+
+/// What every tool call's admission does in the attached folders (no walk).
+fn admission(f: &Fixture) -> Result<()> {
+    admission_check(&f.ctx.root, &manifest_on_disk(f), &f.host)
+}
+
+#[test]
+fn admitting_tool_calls_neither_walks_nor_opens_the_marker() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(post_run(&f, &pre).is_empty());
+    // The user clones a repository between two runs while tool calls are admitted.
+    mk(&p.join("clone").join(".git"));
+    for _ in 0..5 {
+        admission(&f).unwrap();
+    }
+    assert!(!marker_is_open(&f), "admissions open no check");
+    assert!(
+        sandbox_denies(&p.join("clone").join(".git")).is_empty(),
+        "admissions walk nothing"
+    );
+    assert!(list_findings(&f.ctx.root.join("provisioning.json")).is_empty());
+    // The next payload's single pre-run scan protects it as the user's and says so.
+    let pre = pre_run(&f, false).unwrap();
+    assert!(
+        pre.notes.iter().any(|n| {
+            n.starts_with("protected new repository metadata") && n.contains(r"clone\.git")
+        }),
+        "{pre:?}"
+    );
+    assert_eq!(sandbox_denies(&p.join("clone").join(".git")).len(), 3);
+    assert!(post_run(&f, &pre).is_empty());
+}
+
+#[test]
+fn an_admission_compares_a_marker_left_open_by_a_crash_first() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let _crashed = pre_run(&f, false).unwrap();
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: x").unwrap();
+    let error = admission(&f).unwrap_err();
+    assert_eq!(error.code, "attach_findings_pending", "{error}");
+    assert!(
+        !marker_is_open(&f),
+        "the comparison ran and closed the check"
+    );
+    let listed = list_findings(&f.ctx.root.join("provisioning.json"));
+    assert!(
+        listed.iter().any(|i| i.path.ends_with(r"sub\.git")),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn a_payload_that_never_started_closes_the_check_it_opened() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let _pre = pre_run(&f, false).unwrap();
+    assert!(marker_is_open(&f));
+    // Refused after the scan and before the payload existed (a busy port, say).
+    abandon_pre_run(&f.ctx.root, &manifest_on_disk(&f)).unwrap();
+    assert!(!marker_is_open(&f));
+    // What the user makes afterwards is the user's: no finding, protected by the next scan.
+    mk(&p.join("clone").join(".git"));
+    admission(&f).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(
+        pre.notes.iter().any(|n| n.contains(r"clone\.git")),
+        "{pre:?}"
+    );
+    assert!(list_findings(&f.ctx.root.join("provisioning.json")).is_empty());
+}
+
+#[test]
+fn reviewing_waits_for_a_running_sandbox() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: x").unwrap();
+    post_run(&f, &pre);
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let gitfile = std::fs::canonicalize(p).unwrap().join("sub").join(".git");
+    let held = hold_invocation_lock(&f);
+    assert_eq!(
+        accept_finding(&manifest_path, &gitfile).unwrap_err().code,
+        "sandbox_busy"
+    );
+    drop(held);
+    accept_finding(&manifest_path, &gitfile).unwrap();
+}

@@ -31,6 +31,8 @@ const RUNNER_ERROR: i32 = 125;
 const LOGON_ID: u32 = 0xc000_0000;
 const SE_GROUP_ENABLED: u32 = 0x4;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
+/// Well-known Everyone SID; see `restricted_payload_token`.
+pub(super) const EVERYONE: &str = "S-1-1-0";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -294,18 +296,29 @@ fn approved_environment_temp<'a>(
     windows: &Path,
 ) -> io::Result<&'a Path> {
     for (name, value) in values {
-        if !super::windows_provision::is_toolchain_environment_key(name)
+        if name == super::windows_provision::OFFLINE_ENVIRONMENT_KEY
+            && value != super::windows_provision::OFFLINE_ENVIRONMENT_VALUE
+        {
+            return Err(invalid("CARGO_NET_OFFLINE must be exactly true"));
+        }
+        if !super::windows_provision::is_approved_payload_environment_key(name)
             && !matches!(
                 name.as_str(),
                 "SystemRoot" | "WINDIR" | "TEMP" | "TMP" | "HOME" | "USERPROFILE"
             )
         {
+            // The host already validated toolchain values against the read-only
+            // roots (windows_provision::validate_environment); only keys are checked here.
             return Err(invalid("Unapproved payload environment variable"));
         }
-        if value.is_empty() {
+        // Only NO_PROXY is meant to be empty (network option: no host bypasses the proxy).
+        if value.is_empty() && !super::windows_net_env::may_be_empty(name) {
             return Err(invalid("Empty payload environment variable"));
         }
     }
+    // The network option's variables are all-or-none with strictly validated values
+    // (loopback proxy URL with a 256-bit token, one CA bundle path, one ceiling directory).
+    super::windows_net_env::validate_runner(values).map_err(invalid)?;
     for name in ["SystemRoot", "WINDIR"] {
         if values.get(name).map(Path::new) != Some(windows) {
             return Err(invalid(
@@ -324,6 +337,14 @@ fn approved_environment_temp<'a>(
                 "Payload profile and temp paths must use the same private directory",
             ));
         }
+    }
+    if values.get("CARGO_NET_OFFLINE").map(String::as_str) != Some("true") {
+        return Err(invalid("Payload must set CARGO_NET_OFFLINE=true"));
+    }
+    if values.get("CARGO_HOME").map(Path::new) != Some(temp.join("cargo").as_path()) {
+        return Err(invalid(
+            "Cargo home must be the provisioned private temp's cargo directory",
+        ));
     }
     Ok(temp)
 }
@@ -534,10 +555,16 @@ fn verify_restricted_token(token: HANDLE, writer_sid: &str) -> io::Result<()> {
         return Err(invalid("Payload token lacks restricting SIDs"));
     }
     let storage = token_information(token, TokenRestrictedSids)?;
-    let restricted = token_groups(&storage)?;
-    if restricted.len() != 1 || sid_text(restricted[0].Sid)? != writer_sid {
+    let mut restricted = token_groups(&storage)?
+        .iter()
+        .map(|entry| sid_text(entry.Sid))
+        .collect::<io::Result<Vec<_>>>()?;
+    restricted.sort();
+    let mut expected = vec![EVERYONE.to_owned(), writer_sid.to_owned()];
+    expected.sort();
+    if restricted != expected {
         return Err(invalid(
-            "Payload lacks its exclusive provisioned write restriction",
+            "Payload restricting SIDs differ from the provisioned writer and Everyone",
         ));
     }
     let ordinary = token_information(token, TokenGroups)?;
@@ -592,24 +619,13 @@ fn verify_restricted_token(token: HANDLE, writer_sid: &str) -> io::Result<()> {
     }
     Ok(())
 }
-/// Only objects provisioned for the separate write-restricting group or created
-/// inside this invocation can pass the extra write access check.
+/// Writes must pass the extra check against the provisioned writer group or
+/// Everyone, in addition to the account and AppContainer checks.
 fn restricted_payload_token(
     host_sid: &str,
     package_sid: &str,
     writer_sid: &str,
 ) -> io::Result<OwnedHandle> {
-    let host = parse_sid(host_sid)?;
-    let host = sid_text(host.0)?;
-    let package = parse_sid(package_sid)?;
-    if !package_sid.starts_with("S-1-15-2-")
-        || unsafe { *GetSidSubAuthorityCount(package.0) } != 8
-        || sid_text(package.0)? != package_sid
-    {
-        return Err(invalid(
-            "Expected one canonical individual AppContainer SID",
-        ));
-    }
     let mut base = null_mut();
     if unsafe {
         OpenProcessToken(
@@ -626,9 +642,31 @@ fn restricted_payload_token(
         return Err(native_error("Open runner token for restriction"));
     }
     let base = unsafe { owned(base)? };
-    let user = token_information(raw(&base), TokenUser)?;
+    restricted_token_from(raw(&base), host_sid, package_sid, writer_sid)
+}
+/// Builds the payload token from `base`, a token of the dedicated account. The runner passes its
+/// own token; the read-only sandbox audit passes a fresh logon token of the same account, so both
+/// go through this one construction and its verification.
+pub(super) fn restricted_token_from(
+    base: HANDLE,
+    host_sid: &str,
+    package_sid: &str,
+    writer_sid: &str,
+) -> io::Result<OwnedHandle> {
+    let host = parse_sid(host_sid)?;
+    let host = sid_text(host.0)?;
+    let package = parse_sid(package_sid)?;
+    if !package_sid.starts_with("S-1-15-2-")
+        || unsafe { *GetSidSubAuthorityCount(package.0) } != 8
+        || sid_text(package.0)? != package_sid
+    {
+        return Err(invalid(
+            "Expected one canonical individual AppContainer SID",
+        ));
+    }
+    let user = token_information(base, TokenUser)?;
     let user_sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let groups = token_information(raw(&base), TokenGroups)?;
+    let groups = token_information(base, TokenGroups)?;
     // CreateProcessWithLogonW(NULL desktop) can copy the host's interactive
     // logon SID into this trusted bootstrap. Mandatory groups may be disabled
     // with CreateRestrictedToken: none may grant authority to the payload.
@@ -655,17 +693,34 @@ fn restricted_payload_token(
             "Expected an independent local write-restriction group",
         ));
     }
-    let restrictions = [SID_AND_ATTRIBUTES {
-        Sid: writer.0,
-        Attributes: 0,
-    }];
+    // Everyone is a required restricting SID. System DLL initialization opens
+    // devices for write access: bcrypt.dll opens \Device\KsecDD with
+    // FILE_WRITE_DATA, granted to Everyone and ALL APPLICATION PACKAGES but never
+    // to a private writer group. With the writer as sole restricting SID every
+    // Rust/MSVC tool that imports bcrypt.dll ends with STATUS_DLL_INIT_FAILED.
+    // The payload also runs in an AppContainer, whose access check ignores
+    // Everyone ACEs, so ordinary host objects writable by Everyone stay closed.
+    // A write now needs a package/AC grant, the account check, and a grant to
+    // Everyone or the private writer. This matches OpenAI Codex's restricted
+    // SID list (Everyone, logon, synthetic writer); logon SIDs remain deny-only.
+    let everyone = parse_sid(EVERYONE)?;
+    let restrictions = [
+        SID_AND_ATTRIBUTES {
+            Sid: writer.0,
+            Attributes: 0,
+        },
+        SID_AND_ATTRIBUTES {
+            Sid: everyone.0,
+            Attributes: 0,
+        },
+    ];
     let mut token = null_mut();
     // Values are defined by CreateRestrictedToken / winnt.h. WRITE_RESTRICTED
     // restricts write checks only; native tests must not mistake it for LPAC.
     const FLAGS: u32 = 0x1 | 0x4 | 0x8; // DISABLE_MAX_PRIVILEGE | LUA_TOKEN | WRITE_RESTRICTED
     if unsafe {
         CreateRestrictedToken(
-            raw(&base),
+            base,
             FLAGS,
             disabled.len() as u32,
             disabled.as_ptr(),
@@ -1251,8 +1306,13 @@ mod restricted_token_tests {
             ("INCLUDE", r"C:\Toolchain\include"),
             ("LIBPATH", r"C:\Toolchain\lib"),
             ("RUSTUP_HOME", r"C:\Toolchain\rust"),
-            ("CARGO_HOME", r"C:\Toolchain\cargo"),
+            ("CARGO_HOME", r"C:\private\AC\Temp\cargo"),
+            ("CARGO_NET_OFFLINE", "true"),
             ("RUSTC", r"C:\Toolchain\bin\rustc.exe"),
+            (
+                "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
+                r"C:\Toolchain\link.exe",
+            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
@@ -1261,10 +1321,21 @@ mod restricted_token_tests {
             approved_environment_temp(&values, windows).unwrap(),
             Path::new(temp)
         );
+        for bad in ["false", "TRUE", "1", "", " true", "true ", "true;"] {
+            values.insert("CARGO_NET_OFFLINE".into(), bad.into());
+            assert!(
+                approved_environment_temp(&values, windows).is_err(),
+                "{bad:?}"
+            );
+        }
+        values.remove("CARGO_NET_OFFLINE");
+        assert!(approved_environment_temp(&values, windows).is_err());
+        values.insert("CARGO_NET_OFFLINE".into(), "true".into());
         for name in [
             "LOCALAPPDATA",
             "RUSTC_WRAPPER",
-            "HTTP_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
             "Path",
             "Windir",
         ] {
@@ -1275,7 +1346,16 @@ mod restricted_token_tests {
             );
             values.remove(name);
         }
-        for name in ["SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"] {
+        for name in [
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+            "CARGO_HOME",
+            "CARGO_NET_OFFLINE",
+        ] {
             let expected = values.remove(name).unwrap();
             assert!(
                 approved_environment_temp(&values, windows).is_err(),
@@ -1288,6 +1368,64 @@ mod restricted_token_tests {
             );
             values.insert(name.into(), expected);
         }
+    }
+
+    #[test]
+    fn network_variables_are_accepted_only_as_the_complete_validated_set() {
+        let windows = Path::new(r"C:\Windows");
+        let temp = r"C:\private\AC\Temp";
+        let base: BTreeMap<String, String> = [
+            ("SystemRoot", r"C:\Windows"),
+            ("WINDIR", r"C:\Windows"),
+            ("TEMP", temp),
+            ("TMP", temp),
+            ("HOME", temp),
+            ("USERPROFILE", temp),
+            ("CARGO_HOME", r"C:\private\AC\Temp\cargo"),
+            ("CARGO_NET_OFFLINE", "true"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        approved_environment_temp(&base, windows).unwrap();
+        let token = "ab".repeat(32);
+        let url = format!("http://run:{token}@127.0.0.1:60081");
+        let ca = r"C:\root\toolchains\net\ca-bundle.crt";
+        let mut full = base.clone();
+        for (k, v) in [
+            ("HTTPS_PROXY", url.as_str()),
+            ("HTTP_PROXY", url.as_str()),
+            ("PIP_PROXY", url.as_str()),
+            ("NO_PROXY", ""),
+            ("GIT_SSL_CAINFO", ca),
+            ("PIP_CERT", ca),
+            ("SSL_CERT_FILE", ca),
+            ("GIT_CEILING_DIRECTORIES", r"C:\work"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "http.sslBackend"),
+            ("GIT_CONFIG_VALUE_0", "openssl"),
+            ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+        ] {
+            full.insert(k.into(), v.into());
+        }
+        approved_environment_temp(&full, windows).unwrap();
+        // A foreign proxy, a partial set or an empty value elsewhere is refused.
+        let mut other = full.clone();
+        other.insert(
+            "HTTPS_PROXY".into(),
+            "http://run:x@evil.example:3128".into(),
+        );
+        assert!(approved_environment_temp(&other, windows).is_err());
+        let mut partial = full.clone();
+        partial.remove("PIP_CERT");
+        assert!(approved_environment_temp(&partial, windows).is_err());
+        let mut lone = base.clone();
+        lone.insert("HTTP_PROXY".into(), url.clone());
+        assert!(approved_environment_temp(&lone, windows).is_err());
+        let mut empty = full.clone();
+        empty.insert("PIP_CERT".into(), String::new());
+        assert!(approved_environment_temp(&empty, windows).is_err());
     }
 
     #[test]
@@ -1322,7 +1460,9 @@ mod restricted_token_tests {
             .iter()
             .map(|entry| sid_text(entry.Sid).unwrap())
             .collect();
-        assert_eq!(sids, [TEST_WRITER]);
+        assert_eq!(sids.len(), 2);
+        assert!(sids.iter().any(|sid| sid == TEST_WRITER));
+        assert!(sids.iter().any(|sid| sid == EVERYONE));
         assert!(!sids.iter().any(|sid| sid.starts_with("S-1-5-5-")));
         let groups = token_information(raw(&token), TokenGroups).unwrap();
         for entry in token_groups(&groups)
@@ -1365,6 +1505,114 @@ mod restricted_token_tests {
         }
         assert!(owner_rights && host_observer && package_grant && writer_grant);
     }
+    /// Root cause of the earlier `0xC0000142` Cargo failures, reproduced without
+    /// provisioning: a write-restricted token whose only restricting SID is a
+    /// private writer cannot initialize bcrypt.dll. Adding Everyone fixes it.
+    #[test]
+    fn native_bcrypt_import_requires_everyone_restricting_sid() {
+        // Cargo sets CARGO to the real toolchain executable, which imports bcrypt.dll.
+        let cargo = PathBuf::from(env!("CARGO"));
+        let mut base = null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+                    &mut base,
+                )
+            },
+            0
+        );
+        let base = unsafe { owned(base).unwrap() };
+        let writer = parse_sid(TEST_WRITER).unwrap();
+        let everyone = parse_sid(EVERYONE).unwrap();
+        // Cargo also imports user32.dll, whose initialization needs desktop
+        // access. The default desktop grants the logon SID; the product payload
+        // uses a private desktop that grants its writer instead. Keeping the
+        // logon SID in both arms isolates the bcrypt.dll device check.
+        let groups = token_information(raw(&base), TokenGroups).unwrap();
+        let logon = token_groups(&groups)
+            .unwrap()
+            .iter()
+            .find(|entry| entry.Attributes & LOGON_ID == LOGON_ID)
+            .expect("interactive test token has a logon SID")
+            .Sid;
+        let run = |restricting: &[PSID]| -> u32 {
+            let sids: Vec<_> = restricting
+                .iter()
+                .map(|sid| SID_AND_ATTRIBUTES {
+                    Sid: *sid,
+                    Attributes: 0,
+                })
+                .collect();
+            let mut token = null_mut();
+            assert_ne!(
+                unsafe {
+                    CreateRestrictedToken(
+                        raw(&base),
+                        0x1 | 0x4 | 0x8,
+                        0,
+                        null(),
+                        0,
+                        null(),
+                        sids.len() as u32,
+                        sids.as_ptr(),
+                        &mut token,
+                    )
+                },
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+            let token = unsafe { owned(token).unwrap() };
+            let mut command = quote_arg(cargo.as_os_str());
+            command.extend(" --version".encode_utf16());
+            command.push(0);
+            let mut startup: STARTUPINFOW = unsafe { zeroed() };
+            startup.cb = size_of::<STARTUPINFOW>() as u32;
+            let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+            assert_ne!(
+                unsafe {
+                    CreateProcessAsUserW(
+                        raw(&token),
+                        wide(&cargo).unwrap().as_ptr(),
+                        command.as_mut_ptr(),
+                        null(),
+                        null(),
+                        0,
+                        DETACHED_PROCESS,
+                        null(),
+                        null(),
+                        &startup,
+                        &mut info,
+                    )
+                },
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+            let mut payload = Payload {
+                process: unsafe { owned(info.hProcess).unwrap() },
+                thread: unsafe { owned(info.hThread).unwrap() },
+                finished: false,
+            };
+            assert_eq!(
+                unsafe { WaitForSingleObject(raw(&payload.process), 60_000) },
+                WAIT_OBJECT_0
+            );
+            payload.finished = true;
+            let mut exit = 0;
+            assert_ne!(
+                unsafe { GetExitCodeProcess(raw(&payload.process), &mut exit) },
+                0
+            );
+            exit
+        };
+        const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
+        assert_eq!(run(&[writer.0, logon]), STATUS_DLL_INIT_FAILED);
+        assert_eq!(run(&[writer.0, logon, everyone.0]), 0);
+    }
+
     #[test]
     fn native_same_account_restricted_process_creation() {
         restricted_process_creation(false, 1);

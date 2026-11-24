@@ -1,40 +1,200 @@
 # Dedicated-account Windows process-tree provisioning
 
-The administrator helper is separate from runtime launch. It never requests UAC,
-installs a service, starts a sandbox workload or selects the process-tree profile.
-Run it only after reviewing its request on a native Windows host. Building the
-helper or passing its read-only preflight is not native sandbox qualification.
+The Windows process-tree profile runs `process.run` and `process.start` commands
+with real child processes: Cargo can start rustc, the linker and the test
+binary, and those may start further programs. All of them stay inside one
+sandbox boundary that is established before the first payload instruction and
+holds until the last descendant has exited.
 
-This local continuation starts at PR #24's `2398f9f`; the original implementation
-started at `main` (`8cbefc0`). The PR #24 investigation
-at `a2bed0a` and its earlier `ca8d664` evidence reject the LPAC capability
-expansion and PSEC/MXC route; they are decision inputs, not an enabled backend.
-The existing single-process LPAC mode remains the default.
+The profile is an explicit host choice. Without `windows_process_tree` in the
+trusted native sandbox configuration, the existing single-process LPAC mode
+remains the default. `ww sandbox setup` and `ww sandbox remove` guide the one-time
+administrator steps and ask for UAC exactly once; the administrator helper itself
+never requests UAC, installs a service or starts a sandbox workload.
 
-**The process-tree profile remains disabled pending native qualification.**
-Selecting it returns `sandbox_unqualified` before workspace admission.
-The schema-5 backend combines a zero-capability AppContainer with the
-dedicated-account Job and network filters. Release qualification requires the
-complete native tree suite and an installed offline Cargo invocation on the
-same package. [Native validation results](windows-process-tree-validation.md)
+## Boundary
 
-## Setup request
+Each payload process runs with:
 
-Install the Windows ZIP, which includes `ww-windows-provision.exe` and
+| Layer | Effect |
+| --- | --- |
+| Dedicated local account `wwbox_…` | The principal is not the host user. Files of the host profile are not readable or writable. |
+| Write-restricted token | `DISABLE_MAX_PRIVILEGE`, `LUA_TOKEN` and `WRITE_RESTRICTED`. Only the traversal privilege remains; logon SIDs are deny-only. Restricting SIDs are the private writer group and Everyone (see below). |
+| Zero-capability AppContainer | Low integrity, no capabilities and therefore no network capability. Access checks ignore Everyone ACEs: an object must grant the package or ALL APPLICATION PACKAGES. |
+| Private window station and desktop | No access to the interactive desktop, its windows, clipboard or input. |
+| Host-owned Job Object | Kill-on-close, aggregate memory and CPU limits, an active-process ceiling and UI restrictions. No breakaway; the Job handle is never inherited. |
+| Account-scoped WFP filters | Persistent block filters for connect, accept and resource assignment (IPv4/IPv6) plus RPC calls by the account, which covers brokered DNS. |
+
+Children inherit the token, the AppContainer, the desktop and the Job. A write
+therefore needs a grant to the package (or ALL APPLICATION PACKAGES), the
+account check and a grant to the private writer group or Everyone. In practice
+the payload can write to the provisioned workspace and its private temp
+directory, plus system objects that grant both ALL APPLICATION PACKAGES and
+Everyone, such as the CNG device that every crypto-using program opens.
+
+### Why Everyone is a restricting SID
+
+`bcrypt.dll` opens `\Device\KsecDD` with `FILE_WRITE_DATA` while it initializes,
+before the program's first instruction runs. That device grants write access to
+Everyone, ALL APPLICATION PACKAGES and ALL RESTRICTED APPLICATION PACKAGES, but
+never to a private group. With the writer group as the only restricting SID,
+every program that imports `bcrypt.dll` (Cargo, `ww.exe` and most Rust
+binaries) ended with `0xC0000142` (`STATUS_DLL_INIT_FAILED`). The unit test
+`native_bcrypt_import_requires_everyone_restricting_sid` reproduces this without
+provisioning. OpenAI Codex uses the same restricted SID list (Everyone, logon,
+synthetic writer). Here logon SIDs stay deny-only, because the private desktop
+grants the writer group instead.
+
+## Guided setup
+
+On Windows one command sets everything up, as the normal user, with exactly one
+administrator (UAC) approval:
+
+```powershell
+ww sandbox setup
+```
+
+It detects the Rust toolchain (`rustc --print sysroot`, the real toolchain folder),
+the newest Visual Studio C++ tools through vswhere and the newest Windows SDK, and
+selects the narrow subsets (`<sysroot>`, `<msvc>\bin\Hostx64\x64`, `<msvc>\lib\x64`,
+`<sdk>\um\x64`, `<sdk>\ucrt\x64`). Before anything changes it shows the plan:
+
+```text
+werkWorker process sandbox setup
+
+Detected toolchain (read-only copies are made; the originals stay untouched)
+  Rust          C:\Users\me\.rustup\toolchains\stable-x86_64-pc-windows-msvc
+  MSVC 14.51.36231 C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\bin\Hostx64\x64
+                C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.51.36231\lib\x64
+  Windows SDK   10.0.26100.0 (um\x64, ucrt\x64)
+  Copy size     2 GiB in 4690 files
+
+Will be created (one administrator prompt, UAC)
+  Local account    wwbox_<random>, no interactive sign-in, random password kept encrypted
+  Local group      wwrite_<same random>, empty
+  User profile     C:\Users\wwbox_<random> (private temp and cargo home)
+  Network filters  7 persistent Windows Filtering Platform blocks, for that account only
+  Runtime folder   C:\Users\me\AppData\Local\werkWorker\sandbox\runtime-1
+  Workspace        C:\Users\me\werkworker-workspace (new; the only place programs can write besides their temp)
+  Settings file    C:\Users\me\AppData\Roaming\werkworker\native-sandbox.json
+
+Not changed: your own folders, the firewall profile, services, other users.
+Limits: 64 processes, 8 GiB memory, 10 min CPU time, 5 min per command.
+Remove everything again with: ww sandbox remove
+```
+
+After you type `yes` (or pass `--yes`) the elevated step shows live progress ("Creating
+the sandbox account...", "Copying toolchain 1/5 ...", "Installing network filters...")
+with an elapsed-time indicator; Ctrl-C only stops waiting, the step continues and
+`ww sandbox status` shows the result. It writes the request to a protected temporary
+file, launches `ww-windows-provision.exe --request <file>` (found next to `ww.exe`)
+once through `ShellExecuteExW` with the `runas` verb, waits for it, reads its exit code
+and the text it reports through a private pipe, and deletes the request file. The
+runtime folder and the workspace must be new; `--workspace DIR` chooses another
+workspace. `--dry-run` prints the preview and the request and changes nothing.
+
+On success it saves the trusted host configuration (below) and runs the doctor for the
+new profile as a self-check. `ww sandbox status` then reports the state at any time
+without elevation (provisioned, account, folders and sizes, last workspace change,
+unfinished-run receipt). If the administrator step fails, the message names the
+leftovers and the exact command to remove them.
+
+The request sets `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` to the provisioned
+`link.exe`, so Cargo links without a `.cargo/config.toml`; the runner accepts this one
+additional key and the host validates its value (see "Advanced").
+
+### Full-screen wizard
+
+At a terminal, `ww sandbox setup`, `ww sandbox remove` and `ww sandbox status` open a
+full-screen wizard in the same style as the other werkWorker screens (title bar, list with
+a selected row, details panel, progress gauge, live output, two hint lines). `--plain`
+(global flag), `--dry-run`, `--yes`, `--json` or a non-terminal keep the text flow described
+here. `NO_COLOR` or `--plain` removes all colour; the selected row stays visible in reverse
+video. Below 60 x 16 a short "Enlarge the terminal" message replaces the layout.
+
+Setup steps: 1 Detect (Rust, MSVC and SDK rows with version and size; the runtime and
+workspace folders are editable and validated while typing), 2 Review (scrollable list of
+everything that will be created; Enter opens the confirm pop-up `[y] Execute / [n/Esc] Back`),
+3 Administrator (one row per step with spinner, bar and elapsed time, fed live from the report
+pipe), 4 Self-check (doctor summary, green ready or amber attention), 5 Done (next steps,
+`ww --workspace "<ws>"`). Removal has Review (workspace deletion is a checkbox that starts
+unticked and shows the size; Space toggles it), Administrator and Report.
+
+Keys: Up/Down/PgUp/PgDn/Home/End select, Tab or Up/Down move between the folder fields,
+Space toggles, Enter confirms, q or Esc goes back (quits on the first screen), Ctrl-C quits.
+During the administrator step Esc or Ctrl-C only stops waiting; the step keeps running and
+`ww sandbox status` shows the result. In the main TUI, F5 then the Sandbox tab offers `S`
+(Set up...) and `R` (Remove...): the main screen is suspended, the wizard runs and the main
+screen returns.
+
+### Saved host configuration
+
+`%APPDATA%\werkworker\native-sandbox.json` holds what the host selected:
+
+```json
+{
+  "windows_process_tree": { "provisioning": "C:\\...\\runtime-1\\provisioning.json" },
+  "process_limits": { "timeout_ms": 300000, "memory_bytes": 8589934592, "cpu_seconds": 600, "processes": 64 }
+}
+```
+
+`ww` uses it whenever `--native-sandbox-config` / `--process-limits` are not given and
+the current `--workspace` is the provisioned workspace (same canonical directory). In any
+other workspace the default single-process profile is used, never a weaker one; doctor,
+the Sandbox tab and the approval line then name the active profile and the provisioned
+workspace. The flags still override it. It is trusted host input and never read from a workspace. The
+file is created with a protected DACL (SYSTEM, Administrators, the current user). On
+every load the file is rejected if it is a reparse point, is owned by anyone else, or if
+the file or its folder grants write, delete or ACL-change access to any other
+principal. A rejected file is an error, not a silent fallback.
+
+### Removal
+
+```powershell
+ww sandbox remove [--remove-workspace | --keep-workspace] [--yes] [--dry-run]
+```
+
+reads the saved configuration, lists what will be removed (account and group, profile,
+filters, runtime folder; the workspace only on request), asks for confirmation, then asks
+separately "Also delete the workspace ...? [y/N]" (default No; `--remove-workspace` answers
+yes, `--yes` alone keeps it), launches `ww-windows-provision.exe --deprovision <root>
+[--remove-workspace]` once with `runas`, prints the report in plain words and deletes
+the configuration entry (the file itself when empty). The elevated tool re-verifies
+every object itself (see "Removing a provisioning").
+
+### User binding: logoff, reboot and user switching
+
+A provisioned sandbox is bound to the Windows user who set it up, not to one sign-in
+session. Every launch requires the manifest `host_sid` to equal the launching user's SID,
+and the provisioning directory, manifest, credential blob and lock must be owned by that
+user, Administrators or SYSTEM and grant nobody else access. Any interactive sign-in
+session of that user (console, remote desktop, fast user switching, after sign-out or
+reboot) may use the sandbox; session numbers do not matter. No other Windows user can
+use it. A launch still needs an interactive (non-zero) session, because the payload's
+private window station and desktop are created in the caller's session. The `session_id`
+in the manifest is informational only. When another user tries, the doctor and
+`ww sandbox status` say that the sandbox belongs to a different Windows user and what to
+do: sign in as the user who ran setup, or `ww sandbox remove` followed by
+`ww sandbox setup` as the current user.
+
+## Advanced: manual setup request
+
+`ww sandbox setup` builds this request for you. Use the manual route to choose other
+toolchain subsets or locations. Install the Windows ZIP, which includes `ww-windows-provision.exe` and
 `ww-windows-runner.exe` alongside both host commands, or build these helpers with
-the native MSVC Rust toolchain. Use the installed runner as `runner_source` when
-validating a fresh installation. The setup executable accepts one JSON file:
+the native MSVC Rust toolchain. Run setup from an elevated PowerShell in the
+same interactive session as the normal host user:
 
 ```powershell
 ww-windows-provision.exe --request C:\Reviewed\process-tree-setup.json
 ```
 
-The process must already have an elevated administrator token. Without one it
-returns `admin_required` before reading the request or changing host state. The
-host account remains the ordinary user; record that individual account SID in
-`host_sid`, even when a different administrator performs setup.
+Without an elevated administrator token it returns `admin_required` before
+reading the request or changing host state. The host account remains the
+ordinary user; record its SID in `host_sid`, even when a different administrator
+performs setup.
 
-Example request (replace paths and the host SID with reviewed local values):
+Example request (replace paths, versions and the host SID with local values):
 
 ```json
 {
@@ -43,200 +203,583 @@ Example request (replace paths and the host SID with reviewed local values):
   "runner_source": "C:\\Reviewed\\ww-windows-runner.exe",
   "host_sid": "S-1-5-21-REPLACE-WITH-HOST-USER-SID",
   "toolchain_sources": [
-    "C:\\Prepared\\rust",
-    "C:\\Prepared\\msvc",
-    "C:\\Prepared\\windows-sdk"
+    "C:\\Users\\me\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc",
+    "C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\14.51.36231\\bin\\Hostx64\\x64",
+    "C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\14.51.36231\\lib\\x64",
+    "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64",
+    "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\ucrt\\x64"
   ],
   "toolchain_environment": {
-    "PATH": "{toolchain0}\\bin;{toolchain1}\\bin\\Hostx64\\x64",
+    "PATH": "{toolchain0}\\bin;{toolchain1}",
     "RUSTC": "{toolchain0}\\bin\\rustc.exe",
     "CARGO_HOME": "{temp}\\cargo",
-    "INCLUDE": "{toolchain1}\\include;{toolchain2}\\Include",
-    "LIB": "{toolchain1}\\lib\\x64;{toolchain2}\\Lib"
+    "LIB": "{toolchain2};{toolchain3};{toolchain4}"
   }
 }
 ```
 
-Paths and layout are examples; real MSVC/SDK versions have versioned include/lib
-subdirectories. Supply only the exact compiler/runtime/cache inputs needed by the
-workload. Setup copies the explicitly named trees into new numbered toolchain
-roots; it does not expose or change ACLs on an entire developer profile. Reparse
-points are rejected. Source directories remain untouched. Both output roots must
-be new, with existing local parents. Environment entries are limited to PATH,
-LIB, INCLUDE, LIBPATH, CARGO_HOME, RUSTUP_HOME and RUSTC. Their paths must stay in
-the new toolchain, workspace or private-temp roots.
+Setup copies each named tree into a new numbered root below
+`provisioning_root\toolchains` and grants the account and package read/execute.
+Source directories and their ACLs are never changed, and a developer's entire
+profile is never exposed. Scope each source to the components the workload
+needs; the five roots above (about 2 GB) are enough for pure Rust crates.
+Reparse points are rejected. Both output roots must be new, with existing local
+parents.
+
+Environment entries are limited to PATH, LIB, INCLUDE, LIBPATH, CARGO_HOME,
+RUSTUP_HOME, RUSTC and `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`. Compiler and
+search paths must resolve inside the read-only toolchain roots. An explicit
+CARGO_HOME must be `{temp}\cargo`. Cargo does not find MSVC on its own inside the
+sandbox, so the linker key points it at the provisioned linker without any project
+file: its value must be one absolute path to a file named `link.exe` inside a
+toolchain root, for example `"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER":
+"{toolchain1}\\link.exe"` (add it to the request above). No `.cargo/config.toml` is
+needed.
+
+`installed_toolchain_indices` can reuse a machine-installed tree in place
+instead of copying it. Before setup, run
+`ww-windows-provision.exe --inspect-installed-toolchain DIRECTORY` as the normal
+host user. It requires machine-trusted owners, immutable effective ACLs and
+existing read/execute access for Users and both application-package groups.
+Every launch re-walks and re-hashes such a tree and holds its handles for the
+lease, so large trees such as a complete Windows Kits directory make each
+`process.run` slow. Prefer narrow copies.
 
 ## Created state
 
 Setup creates a generated `wwbox_…` local account, initially disabled, with a
-cryptographically generated password. While it is disabled, setup adds its exact
-SID to the built-in Users group (`S-1-5-32-545`), resolving that group's localized
-name from its SID. `NetUserAdd` alone left the native test account without this
-membership and with a `USER_PRIV_GUEST` classification. Runtime continues to
-require `USER_PRIV_USER` and rejects any local group other than Users.
-The password is stored as a DPAPI
-LocalMachine ciphertext in `credential.dpapi`; its ACL allows only SYSTEM,
-Administrators and the configured host SID. The plaintext is never written to a
-log, command line or JSON manifest. Protected `provisioning.json` and
-`invocation.lock` have the same trusted principals. The sandbox account receives
-read/execute on the copied runner/toolchains and modify access on the dedicated
-workspace/private temp. Existing user directories, host firewall profiles and
-services are not modified.
+cryptographically generated password, and adds it to the built-in Users group
+(`S-1-5-32-545`). The password is stored as a DPAPI LocalMachine ciphertext in
+`credential.dpapi`; its ACL allows only SYSTEM, Administrators and the host SID.
+The plaintext is never written to a log, command line or JSON manifest.
+Protected `provisioning.json` and `invocation.lock` have the same trusted
+principals. Existing user directories, host firewall profiles and services are
+not modified.
 
-A transaction adds a new persistent WFP sublayer and seven account-scoped block
-filters. Six cover ALE_AUTH_CONNECT, ALE_AUTH_RECV_ACCEPT and
-ALE_RESOURCE_ASSIGNMENT for IPv4 and IPv6, with no address, protocol, port or
-loopback exception. The seventh blocks RPC calls matching the dedicated client
-account at RPC_UM through REMOTE_USER_TOKEN. This is an account-specific rule;
-other users' RPC and DNS configuration are unchanged.
+| Object | Name or location |
+| --- | --- |
+| Local account | `wwbox_<12 hex>` |
+| Empty writer group | `wwrite_<same 12 hex>` |
+| User profile with AppContainer registration | `C:\Users\wwbox_…`; the private temp is the package's `AC\Temp` |
+| WFP sublayer and seven filters | Keys recorded in `provisioning.json` |
+| Optional: four proxy permit filters, two listen blocks, loopback exemption, network tree | Only with `--network` (see "Network for approved hosts"); keys and tree recorded in `provisioning.json` (schema 7) |
+| Provisioning root | Runner copy, toolchain copies, credential, manifest, lock |
+| Workspace | Modify access for account, package and writer; inheritable Low label |
+| Attached project folders | Optional; Modify entries added to the existing DACL, hard denies, journal (see "Attaching an existing project folder") |
 
-In schema 4 a mediated `DnsQueryEx` reached the synthetic DNS server with
-all seven filters installed. Schema 5 also places the actual workload in an
-individual AppContainer with zero capabilities. The runner checks its package
-SID, Low integrity, restricting SID and empty capability list on the suspended
-token. The DNS acceptance test measures each of three generations between
-two positive host queries.
+A transaction adds the persistent WFP sublayer and seven account-scoped block
+filters: ALE_AUTH_CONNECT, ALE_AUTH_RECV_ACCEPT and ALE_RESOURCE_ASSIGNMENT for
+IPv4 and IPv6, and RPC calls by the dedicated account at RPC_UM. Other users'
+networking is unchanged. Setup records the effective sublayer weight and every
+filter identity. On failure the helper disables the account and rolls back the
+new profile and writer group; the retained root keeps `provisioning.pending`
+so `--deprovision` can remove the rest.
 
-Setup records the actual BFE sublayer weight and the identities of all seven
-filters. The host checks their layer, condition, SID, action, weight and
-persistence against the protected manifest at launch. Schema 5 also binds
-the individual package SID, writer SID and nonzero interactive session.
-Earlier experimental receipts require fresh provisioning.
+## Removing a provisioning
 
-Setup creates an empty SAM group for the individual write restriction and a
-fresh profile for the dedicated user. A trusted helper running as that user
-registers its unique AppContainer. The private temporary directory is the
-package's Windows-selected `AC\Temp`. Together with the workspace, it receives
-the dedicated user, package and writer grants and an inheritable Low integrity
-label. The individual host receives a non-inheriting metadata, traversal and
-synchronization grant on the new profile directories leading to that temp.
-Before execution the runner checks the actual suspended token's effective
-access to package storage, including the package registry.
+`ww sandbox remove` (see above) is the normal way. Manually, stop every werkWorker host
+that uses the provision, then run from an elevated PowerShell:
 
-The runner and host authenticate the package-private named-object directory
-using the suspended token, session, object type, name, owner and DACL. The host
-adds a non-inheriting `0x000f` grant there for the individual writer so Rustc
-can create its jobserver semaphore. It restores the original DACL after all
-retained processes signal and the Job drains. An unexpected DACL change keeps
-the workspace lease held.
+```powershell
+ww-windows-provision.exe --deprovision C:\werkWorker\coding-runtime
+ww-windows-provision.exe --deprovision C:\werkWorker\coding-runtime --remove-workspace
+ww-windows-provision.exe --deprovision C:\werkWorker\coding-runtime --dry-run
+ww-windows-provision.exe --list
+```
 
-The payload uses a write-restricted primary token of the dedicated account.
-The empty writer group is its sole restricting SID. Logon SIDs are deny-only
-and only the traversal privilege is enabled.
+`--dry-run` runs the complete verification phase (it needs administrator rights because
+it queries the WFP policy) and prints what would be removed, changing nothing. `--list`
+enumerates local accounts named `wwbox_<12 hex>` with the werkWorker comment, their
+SID, whether the writer group and profile exist, and says that the provisioning root is
+unknown, because only the manifest records it.
 
-Before starting that payload, the trusted runner protects its own process,
-threads and primary token with explicit DACLs. It also sets a protected default
-for objects created by future runner threads before enumerating existing threads.
-The sandbox account receives only process query and synchronization; it cannot reopen these objects for
-injection, handle duplication or token duplication. OWNER RIGHTS removes implicit
-owner permission to rewrite those DACLs. The trusted host retains process query,
-synchronization and termination rights. The runner verifies the applied DACLs
-and the suspended payload's restricted token before permitting execution.
+The command reads `provisioning.json` (or `provisioning.pending`, which setup
+writes as soon as the account and writer group exist, so even a setup that failed
+or died early can be removed). The manifest and root are writable by the host
+user, so nothing in them is taken on trust. Before anything is changed it checks:
 
-The trusted dedicated-account bootstrap creates a fresh noninteractive Window
-Station and UUID-named Desktop, then associates only its own process/thread with
-them. It reports their handles over authenticated pipes. The host immediately
-owns each successful duplicate, checks the exact creation ACLs, then sets and
-reads back protected ACLs owned by the host: SYSTEM/host have full access, while
-the sandbox has station `0x2037b` and desktop `0x20087`. These sandbox grants omit
-DELETE, WRITE_DAC, WRITE_OWNER and station clipboard access. A native control
-proved that the Job write-clipboard flag alone still allowed EmptyClipboard;
-the separate station ACL denies both opening and clearing it. Existing USER objects and their ACLs are never
-changed. The host itself never switches station or desktop.
+- the account and writer group still resolve to the manifest SIDs (only
+  "not mapped" counts as absent; other lookup errors abort);
+- every WFP filter and the sublayer is fetched and matched by display name
+  (`werkWorker {account} network deny`), sublayer key and, for filters, the single
+  condition granting exactly the manifest account SID; a mismatch aborts before
+  any deletion;
+- the root and (with `--remove-workspace`) the workspace have no reparse point in
+  the path or at the target, are owned by Administrators or SYSTEM, are not a
+  system location or a user profile folder, and the workspace ACL names the
+  account while the root contains the manifest just read.
 
-Before acknowledging this stage, the host applies and reads back the eight
-selected Job UI restrictions (`0xff`). SDK 10.0.26100.0 also defines IME (`0x100`)
-and INJECTION (`0x200`), with `JOB_OBJECT_UILIMIT_ALL=0x3ff`; those additional
-bits were not applied or qualified by these tests. The runner then derives the restricted payload token,
-seals its own objects and creates the payload suspended with an explicit private
-station/desktop and exactly three inherited stdio handles. A second authenticated
-handoff lets the host retain the payload, verify its initial suspension and
-membership in the exact owned Job, and recheck effective limits. In version 3 of
-this handoff the host resumes the verified main thread. The runner waits for
-the payload to exit. The host accepts a normal completion only when the retained
-payload handle is signaled and its own exit code matches the runner's.
-The trusted supervisor retains both USER resources and the workspace lease until
-the complete process-handle ledger matches the Job lifetime process count,
-every recorded process is signaled, the Job is empty and USER closure succeeds.
+Then the account is disabled, and only afterwards are its processes looked for:
+if any run, the command stops with `cleanup_required` (the account stays
+disabled; rerun after stopping them). Removal follows in this order: WFP filters
+and sublayer, the user profile (only for the verified SID; with the account
+already gone, only if its registered profile folder is named after the account;
+otherwise it is reported under `warnings` and left), the account, the writer
+group, the workspace (only on request) and the provisioning root. The root's
+other entries are deleted first and the manifest last, and already absent
+objects count as removed, so an interrupted run can simply be repeated. The
+workspace holds user data and is deleted only with `--remove-workspace`. A JSON
+report of every step is printed.
 
-Native controls proved that Win32k system-call lockdown caused Cargo and Rustc
-DLL initialization to fail with `0xC0000142`; the same binaries started without
-that mitigation. Cross-account explicit-desktop bootstrap also failed User32
-initialization. NULL startup alone was unsafe because it copied the enabled host
-logon SID and a broad WinSta0 handle. Only trusted bootstrap code uses that initial
-association. The actual payload uses the new station and disabled logon SIDs.
-The candidate now passes native USER initialization/handle checks and selected
-real-tool UI and file/registry/IPC/direct-socket controls. It must still pass the
-complete resource, DNS-broker, Cargo and lifecycle acceptance. Failure
-at either authenticated barrier refuses startup without a fallback.
+## Attaching an existing project folder
 
+Setup creates a fresh, empty workspace. Most people work in a checkout they already have, so
+`ww sandbox attach <folder>` (Windows, process-tree profile) lets the same provisioning use an
+existing folder. Several folders can be attached to one provisioning. Each attach and each
+detach is one administrator (UAC) step of `ww-windows-provision.exe`:
 
-Setup enables the dedicated account after securing its credentials, pending
-receipt and filters. It checks group membership, registers the package and
-binds its private temporary directory before publishing `provisioning.json`.
-On failure the helper records the account-disable and rollback outcomes.
-Administrative recovery of incomplete provisioning uses the retained identity
-and directory.
+```powershell
+ww-windows-provision.exe --attach  ROOT FOLDER [--deny-file LIST] [--accept-large]
+ww-windows-provision.exe --detach  ROOT FOLDER
+ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
+```
 
-## Read-only launch checks
+### What it changes
+
+- **Adds, never replaces.** Explicit, inheritable Modify entries (`0x1301bf`, object and
+  container inherit) for the sandbox account, its package and the writer group are *merged*
+  into the existing DACL of the root. Every entry the folder already has stays; the DACL is
+  never protected, and inheritance from the parent is untouched. A progress walk then gives
+  every descendant the inherited entries, opening each object without following a reparse
+  point (junctions and links are counted and skipped). An object that blocks inheritance stays
+  closed to the sandbox and is reported.
+- **Hard-linked files are never modified.** A file with more than one name
+  (`FILE_STANDARD_INFO.NumberOfLinks > 1`, for example a pnpm `node_modules` entry linked into
+  the user's global store) shares its security descriptor with the other names, so changing
+  it would change files outside the folder. Preflight and the walk read the link count of every
+  file: such files get no allow entry, no label and no deny entry, are counted
+  (`hardlinks_skipped`), and are listed (bounded) as "not writable by the sandbox (hard link)".
+  Attach never adds anything to them. Detach only takes access away: it strips the three
+  sandbox SIDs' ALLOW entries from them (never deny entries: the descriptor may be shared with another attached folder; the payload can give a file a second name, so an entry may
+  appear later), leaves their label and owner alone and lists only the files where something was removed
+  in `problems` ("has several names; sandbox entries removed, label left", bounded, plus
+  `hardlinks_stripped`).
+- **Low integrity label.** An inheritable Low mandatory label (`S:(ML;OICI;NW;;;LW)`) is
+  added to the root and to every existing descendant in the same walk. The payload runs at
+  Low integrity, so without it the mandatory no-write-up rule would block every write to
+  existing Medium files. Objects with an explicit label of their own, or a protected SACL,
+  are left alone and listed in the report (the children of such a directory keep inheriting
+  its label); a root that already carries another label is refused. The journal stores the
+  root's original label state (`original_label`) and whether attach added it
+  (`label_added`); detach restores the root's label entries as saved and removes only the
+  inherited Low labels it applied below it. Launch verification requires the label on the
+  root. (The primary workspace keeps its own Low label and strict checks.) The intent
+  (`label_added = true`) is journalled BEFORE the root label is written, so a crash in between
+  cannot leave Low labels that detach would not remove. No label is written inside protected
+  paths, on secret files or on objects behind a protected DACL (the sandbox cannot write them
+  anyway). A sub-folder that already carries the user's own inheritable Low label is recorded
+  in `prelabelled` (bounded); attach adds nothing below it and detach leaves every label
+  below it alone.
+- **Hard denies.** Explicit deny entries for the three SIDs, written after the allows:
+  write access (`FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_WRITE_EA`, `FILE_WRITE_ATTRIBUTES`,
+  `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, plus add-file, add-subdirectory and delete-child on
+  directories, inheritable) on `.git`, `.werkworker`, `.vscode`, `.husky` and
+  `.github\workflows` (reading stays possible), and read plus write on existing `.env*`,
+  `*.pem` and `*.key` files at any depth. Files created *later* (for example a new
+  `.env.local`) cannot be covered by an entry on the folder; the host file tools refuse such
+  paths as well. `--deny-file` extends the defaults with lines `write <relative path>` or
+  `secret <file name with at most one *>`.
+  - **Every depth.** The built-in names match at every depth (nested repositories such as
+    `projA\.git`, `projA\.github\workflows`, `tools\x\.vscode`); a nested match inside an
+    already protected folder is not listed again. Paths added with `--deny-file` stay relative
+    to the root.
+  - **Ancestors.** Every directory between the root and a protected path gets an explicit,
+    non-inheritable deny for `DELETE`, `WRITE_DAC` and `WRITE_OWNER`, so `.github` cannot be
+    renamed and `.github\workflows\x.yml` recreated under the old name. Creating other files
+    in such a directory stays allowed. The protected path itself denies the same three rights.
+    Detach removes them with all other sandbox entries; launch verification checks them
+    (`ancestors_denied` in the journal; older journals are not required to have them). Cost: the
+    sandbox cannot delete or rename those directories. Everything below a `node_modules` folder
+    is exempt from the nested name matching and from ancestor denies (so `npm ci` and package
+    updates work); secret patterns still apply there.
+  - **`.werkworker` is host-only.** The folder (ww's API key file `secrets.json`, endpoint
+    `werk-config.json`) at any depth is read AND write denied for the sandbox. Nothing in the
+    sandbox payload path reads it: ww reads it in the host process.
+  - **Placeholders.** Missing protected directories at the root (`.werkworker`, `.git`,
+    `.vscode`, `.husky`, `.github\workflows`) are created empty at attach time and protected,
+    so the sandbox cannot create them itself: a `.git\config` with `core.fsmonitor` would run on
+    the user's next `git status`, a `.werkworker\werk-config.json` would redirect ww's model
+    endpoint. An empty `.git` directory is not a valid repository (git skips it during
+    discovery; `git init` still works in it). The preview lists them ("placeholder, removed on
+    detach if empty"); the journal records the ones attach created (`created_placeholders`);
+    detach removes them only while they are still empty and reports the others (with the real
+    error, or "no longer a plain folder"). Placeholders are created FIRST, before the sandbox
+    has any right on the folder, with the user as owner set at creation (an elevated creator
+    would own it and git would report "dubious ownership") and with their denies already in
+    place. A resumed attach accepts an existing placeholder only if it is a plain, empty folder
+    owned by the user; otherwise it stops with `attach_placeholder` naming it (never re-owned);
+    a protected path with a file in the way (for example a file named `.github`) is reported as
+    NOT protected in the preview.
+  - **Sandbox-created arming names.** The payload can create `sub\.git\config`
+    (`core.fsmonitor`), `.husky`, `.vscode` or `.werkworker` in a folder that has none. While
+    attached this is harmless (the owner is the sandbox account, git's ownership check refuses),
+    so detach does NOT hand such objects (or anything below them, at any depth) to the user: they
+    stay owned by the sandbox account and are listed in `problems` ("created by the sandbox, left
+    owned by the sandbox account; review before use", `left_sandbox_owned`).
+  - **Size limits.** The protected-path list is refused above 4000 entries or 512 KiB of journal
+    JSON; the manifest keeps only the first 20 paths plus "... and N more" (the journal is the
+    authority).
+  - **Existing folders cannot be renamed or deleted (review R3, G1).** The payload could rename
+    a user-owned folder to `sub\.git` (or `.husky`, `.vscode`) and fill it: the owner stays the
+    user, so git's ownership check passes and VS Code reads it while still attached. The walk
+    therefore adds an explicit, NON-inheritable deny of `DELETE` for the three sandbox SIDs to
+    every folder that exists at attach time, the root included, except everything below a
+    `node_modules` folder (a folder named `node_modules` itself is covered). Rename and delete
+    both need `DELETE` on the folder (the grant has no `FILE_DELETE_CHILD`). The root is
+    covered although its parent grants the sandbox nothing: the Modify grant includes `DELETE`
+    on the root, and a rename inside the parent needs no right on the parent, so it could be
+    renamed to `.git` next to the user's other folders (the entry goes with the restored
+    descriptor at detach; launch verification checks it).
+    Known gap: a folder below `node_modules` (user-owned, written by the package manager) can
+    still be renamed into a protected name elsewhere; the exemption keeps `npm ci` working. Folders the sandbox creates are unaffected
+    (they only inherit the allow); files inside protected folders keep their inherited denies.
+    Where a folder also needs the ancestor deny, the two are one widened entry. The entries are
+    applied by the walk like the inherited grant, not recorded one by one: the journal holds
+    only the flag `dirs_delete_denied`. Detach strips every sandbox-SID entry, explicit denies
+    included; the multi-link rule (remove ALLOW entries only) is unaffected because the denies
+    are on folders only. Cost: tools that remove or rename a folder that existed before the
+    attach fail (`cargo clean` with a `target` folder from before, `rm -rf dist`); the process
+    result then carries a hint ("Folder kept") that says to delete the folder yourself or let
+    the sandbox create it after attaching. The files inside such a folder can still be
+    changed and deleted.
+  - **Repository metadata created after the attach (review R3, G2).** A repository the user
+    clones into the folder, or a `.vscode` or `.husky` folder the user creates, is user-owned,
+    inherits the sandbox's Modify grant and has no deny. Before EVERY launch of the
+    provisioning - in the primary workspace or in any attached folder, because all launches
+    share the three sandbox SIDs and a run anywhere can write into every attached folder (Task
+    R4) - and for EVERY attached folder of it (after the invocation lock is taken, so no
+    payload of this provisioning can be running; `Provisioning::scan_attachment`) a bounded
+    scan runs as the launching user,
+    with no privilege (the owner may always change the DACL of its own objects). It finds
+    `.git`, `.husky`, `.vscode`, `.werkworker` and `.github\workflows` at any depth outside
+    `node_modules`, never follows reparse points and never enters `.git`, `node_modules` or the
+    protected paths the journal knows (it does list below `node_modules` to record a baseline,
+    see the post-run scan). The bound is an entry count only (1,000,000, plus a 60 s safety
+    net against a stuck disk), so the result does not depend on disk speed. Above it the
+    scan REFUSES the launch (`attach_scan_limit`, naming the largest subfolder; sandbox build
+    output such as `target` counts, nothing is exempted): an unfinished scan verifies
+    nothing. A folder shaped like a bare repository (HEAD, objects, refs) is treated like
+    `.git`. A junction, symbolic link or multi-link file with a protected name, and any link
+    inside a new `.git`, is never followed and never blessed: the launch is refused
+    (`attach_metadata_unsafe`). Per object without the sandbox deny:
+    - owned by the user, BUILTIN\Administrators (what an elevated shell of the user makes
+      objects owned by, for example an elevated `git clone`) or SYSTEM: the same denies attach
+      would have applied (and the ancestor guard on the folders above) are written, below first
+      and the object last, so an interrupted scan is finished by the next one; an object inside
+      it that none of them owns, or that cannot be changed, stops the launch. The run receipt lists it ("protected new repository metadata: <path>"; the path
+      is shown locally only, like denied hosts). Detach removes these entries with all other
+      sandbox entries;
+    - owned by the sandbox account: left as it is and listed by `ww sandbox doctor`. For `.git`
+      this is inert while attached (Git for Windows refuses a repository, a gitdir or a gitfile
+      not owned by the current user, "dubious ownership"; this is the documented behaviour of
+      git and is relied on, not tested here, because a sandbox-owned object cannot be created
+      without elevation); detach never hands such objects over;
+    - owned by anyone else, or unreadable: the launch is refused (`attach_metadata_unsafe`)
+      naming the path.
+    Every refusal of this scan is also recorded as a finding ("could not be protected: N
+    object(s) inside owned by X could not be changed", "... link inside", "... its commondir
+    points outside the attached folder", a link named like repository metadata, and so on),
+    so `ww sandbox review` lists it and `--accept` can retry; the scan goes on after a refusal
+    so every such object is listed at once.
+    Detach runs the same scan in report mode before it strips anything and lists host-owned
+    metadata that was never protected (`unprotected_metadata`, and a line in `problems`): review
+    it before using git or the editor in the folder again. Detach also never re-owns
+    sandbox-created folders that are bare-repository-shaped or that a protected-name junction
+    points to (and everything below them); it lists them.
+  - **Post-run scan and review (review R3, C1).** The rename ban cannot stop the sandbox from
+    producing USER-owned repository metadata without renaming a folder: overwrite a user file
+    with `gitdir: ../src`, rename it to `sub\.git` (files keep DELETE) and fill a user-owned
+    folder with HEAD/objects/refs/config; hard-link a user file as `sub\.git`; make a junction
+    named `.git`; build a bare repository inside any user-owned folder (git's
+    `safe.bareRepository` defaults to `all`). A file DELETE deny would break ordinary tools,
+    so this is detected and blocked instead. After every run, once the payload's job has
+    drained and while the invocation lock is still held, the folder is scanned again,
+    below `node_modules` too. Anything that is a protected-name object, a gitfile, a link or
+    multi-link file with a protected name, or a user-owned bare-repository-shaped folder, and
+    that is neither protected by the host nor in the baseline the pre-run scan recorded, did
+    not exist when the run began and is sandbox-made by elimination. The attached ROOT is
+    judged like any folder (HEAD, objects and refs at the root make git open it as a bare
+    repository and skip the empty `.git` placeholder; a pre-run scan that finds the root
+    shaped refuses the launch), and a junction or symbolic link in the place of HEAD, objects
+    or refs counts as a member of the shape AND is a finding itself. BLOCKING findings are
+    only: user-owned protected-name objects that appeared during the run, gitfiles, links and
+    multi-link files with protected names, bare-repository shapes (root and link members
+    included) and anything unreadable. Objects owned by the SANDBOX account are report-only
+    (receipt and `doctor`, never blocking): a sandbox-owned `.git` is inert by git's ownership
+    check, `.werkworker` by the host-side ownership check below; a sandbox-owned nested
+    `.vscode` or `.husky` is NOT inert (nothing checks its owner) and stays a documented risk,
+    so a sandboxed `npm install` or `git clone` does not block every launch. Findings whose
+    object no longer exists are dropped automatically, and `--accept` of a missing path just
+    clears it. Findings go to the host-only file
+    `findings-<id>.json` in the provisioning area (removed by `detach`), the run receipt prints
+    them ("the sandbox created repository/config metadata that your own git or editor could
+    run: <path> ... review it"), and every further launch is refused
+    (`attach_findings_pending`) until each finding is reviewed. `ww sandbox review` lists them;
+    `ww sandbox review --accept <path>` retries what the pre-run scan would do for that one
+    object: for an object the user, Administrators or SYSTEM own it writes the protection deny
+    and clears the finding; a sandbox-owned object (inert for git) is cleared and left as it
+    is; below `node_modules` (never protected) it only clears. When something is still in the
+    way the finding STAYS and `review_unresolved` names it with the next step: a link (delete
+    the link itself; `rmdir` leaves a junction's target alone), objects owned by the sandbox
+    account inside it (the sandbox wrote them, so the only step offered is deleting them -
+    taking them over would bless, say, a planted `core.fsmonitor` config), objects of another
+    owner or objects whose permissions cannot be changed (delete them, or
+    `takeown /f "<path>" /r /d y`, elevated if needed, then accept again), a link member or an unresolvable `commondir` in a
+    repository-shaped folder, or - for `.`, the folder itself, which is never write-denied - a
+    root that still looks like a repository. Accepting therefore never clears something the
+    next launch would only refuse again. An object that is neither a protected name nor
+    repository-shaped any more (the planted HEAD was deleted, or the git dir whose commondir
+    led there no longer opens) is cleared WITHOUT writing any deny, so no deny is ever spread
+    over an ordinary folder of the user; findings that exist only because of a shape are
+    dropped by themselves once the folder no longer has it. The path may be passed as `review` printed it
+    (invisible characters shown as `?`) only when exactly one finding prints like that;
+    otherwise `review_ambiguous` refuses and nothing is accepted.
+    A check that cannot finish counts as a finding. The post-run check cannot be skipped: before
+    the payload starts, the pre-run scan persists its baseline in the host-only marker
+    `scan-pending.json` (one marker for all attached folders; older per-folder
+    `scan-pending-<id>.json` files are migrated into it); the marker is closed only after the
+    post-run check ran AND its findings are on disk. A launch that finds the marker (the host was killed during the check,
+    the findings could not be written, a panic unwound) first runs that comparison against the
+    persisted baseline, so everything new is a finding and nothing is blessed; an unwinding
+    panic never clears it. The error shown to the model (`attach_findings_pending`) carries no
+    paths (the sandbox chose them); `ww sandbox review`, `doctor` and the receipt strip control
+    and bidirectional characters. `ww data list` shows the findings as the kind
+    `review-findings`; `ww data purge` refuses to clear them and points to
+    `ww sandbox review`. `detach` lists findings that were never reviewed before it deletes
+    the file. The pre-run scan runs EXACTLY ONCE per payload: in the supervisor, after the
+    program, the working directory and the proxy port range are settled and right before the
+    payload can exist (`begin_invocation`); only there is the marker opened, and a refusal
+    after it that prevents the payload (the launcher cannot be created, say) closes it again.
+    Admissions - every tool call of a session, host-side file tools included - walk nothing:
+    they run the load, lock and cleanup checks, compare a marker a crash left open first, and
+    wait while any attached folder has unreviewed findings. So what the user creates between
+    runs (a clone, `.vscode`) is protected by the next payload's scan and named in its receipt
+    ("protected new repository metadata"), never a finding.
+  - **What counts as a repository shape (review R3, round 3).** One shared rule (root, pre-run,
+    post-run and detach): a folder is repository-shaped when it has a HEAD that git opens AND
+    (an `objects` and a `refs` entry of any kind, or a `commondir` entry of any kind). A HEAD
+    counts when it is a link, a multi-link file or unreadable (fail closed), or a plain file
+    whose raw bytes (no text decoding, nothing trimmed in front) start with `ref:`, any run of
+    space, tab, CR and LF, and `refs/`, or are at least 40 bytes long with 40 hex digits first
+    (git's `validate_headref` ignores whatever follows the id: trailing spaces, garbage, a NUL,
+    a second line, a 64-digit id; review R3 round 4, every case checked against Git for
+    Windows 2.56). A HEAD folder, a leading space or byte order mark, `ref: heads/...` or a
+    shorter id do not count, so ordinary folders that merely contain entries named head,
+    objects or refs are neither protected nor refused. A git directory can borrow
+    objects AND configuration through `commondir` (tested with Git for Windows: an alias in
+    the borrowed directory's config ran), so the TARGET of a `commondir` file is repository
+    metadata too: protected by the pre-run scan, judged by the post-run scan, never re-owned at
+    detach; a commondir that is absolute, points outside the attached folder or cannot be
+    resolved refuses the launch (pre-run) or is a finding (post-run). The file is read like git
+    reads it: the text ends at a NUL and only trailing CR/LF are dropped; Windows then resolves
+    `.`, `..` and a trailing space or dot of the last name (GetFullPathNameW); a name with a
+    trailing space or dot elsewhere is refused, and the result is never followed through a
+    link. Only a git dir that is NOT owned by the sandbox is followed: git refuses a
+    sandbox-owned one, and following it would let the sandbox get any user folder protected
+    (or reported) through a `commondir` it wrote. A finding on a commondir target remembers its
+    git dir and is dropped when that git dir is gone or no longer repository-shaped. When
+    protecting a folder is refused the message names what was in the way and points to
+    `ww sandbox review`, which lists it. `detach` runs the post-run
+    comparison of a pending marker BEFORE it strips anything (the denies the comparison relies
+    on are still there) and lists the result. `ww sandbox review` prints whole paths (control,
+    bidi, zero-width, invisible-operator, soft-hyphen, filler, interlinear-annotation, tag,
+    line-separator and BOM characters become `?`, and the printed form is accepted by
+    `--accept` when it is unambiguous); receipts truncate.
+  - **Project settings are not read from sandbox-made folders (review R3, I4).** On Windows the
+    host reads `.werkworker\config.json`, `werk-config.json` and `secrets.json` only when the
+    `.werkworker` folder and the file are not links and are owned by the current user,
+    BUILTIN\Administrators (an elevated shell) or SYSTEM; volumes without persistent access
+    lists (FAT, exFAT, shares) cannot be attached and are not checked. A folder counts as
+    attached when the trusted manifest named in `native-sandbox.json` lists it or a folder above it
+    (not guessed from its permissions; a configuration or manifest that cannot be read fails
+    closed: some explicit sandbox deny is then required); then `.werkworker` must also carry the explicit sandbox deny
+    (`project_untrusted`). The message names the file, its owner and how to restore ownership
+    (`takeown`); it never advises deleting `.werkworker`, which holds the API key.
+  - **Older attachments.** A journal without `ancestors_denied` or `dirs_delete_denied`
+    (attached before these protections) does not verify at launch (`Partial`: "attached by an
+    older version; run detach and attach again"); detach still works.
+- **Before the first change** the elevated tool writes the journal (see below). Detach reads
+  it; so do `doctor` and the launch check.
+
+### What it refuses
+
+Not a local fixed NTFS drive (network, mapped, removable, ReFS); a UNC path; a drive root; a
+root or file that is a reparse point or a cloud placeholder (OneDrive and similar); the user
+profile folder itself, anything below its `AppData`, `.ssh`, `.aws` or `.gnupg` (or any folder
+of those names), browser profile folders; Windows, Program Files, ProgramData and anything
+containing them; the provisioning root, the sandbox profile, private temp and toolchains; the
+primary workspace and other attached folders (either way round); a folder owned by someone
+else. Profile folders other than the above are allowed (most repositories live there).
+Before the administrator prompt the host counts the objects (with progress) and shows the
+plan; above 100,000 files and folders it asks for explicit confirmation (`--accept-large`
+for the elevated tool), above 1,000,000 it refuses.
+
+### Journal format
+
+`attachment-<12 hex>.json` next to `provisioning.json`, written with the same host-only ACL
+(SYSTEM, Administrators, the host SID), by temporary file and atomic rename, flushed before
+the first ACL change:
+
+| Field | Meaning |
+| --- | --- |
+| `schema`, `id`, `path` | Version 1, the 12-hex id, the folder |
+| `status` | `attaching`, `attached` or `detaching` |
+| `volume_serial`, `file_id` | Identity of the root (`FILE_ID_INFO`) |
+| `host_sid`, `account_sid`, `package_sid`, `writer_sid` | Principals involved |
+| `original_owner`, `original_descriptor`, `original_sddl` | Owner, group and DACL as read before the first change (self-relative binary in Base64, and SDDL) |
+| `added_aces` | The three explicit entries added to the root |
+| `deny_targets` | Relative paths with `dir` and `secret` flags (`secret` = read denied too: secret files and `.werkworker`) |
+| `created_placeholders` | Empty protected directories attach created (parents first); detach removes them while empty. Default empty |
+| `prelabelled` | Sub-folders that already had the user's own inheritable Low label; detach keeps labels below them. Default empty |
+| `ancestors_denied` | The directories above protected paths carry the delete/DAC/owner deny. Default `false` (older journals; they do not verify at launch) |
+| `dirs_delete_denied` | Every pre-existing folder (the root included, except below `node_modules`) carries the non-inheritable delete deny. A flag only, never one entry per folder. Default `false` (older journals; they do not verify at launch) |
+| `phase`, `objects_total`, `objects_done` | Progress |
+
+The manifest (schema 6; schema 5 without attachments still loads) lists `attachments: [{id,
+path, volume_serial, file_id, deny_paths, state}]`. Both files are writable by the host user,
+so neither is trusted by itself.
+
+### Resuming and detaching
+
+Every step is idempotent. A crash leaves the journal in `attaching` (or `detaching`); running
+`attach` (or `detach`) again continues from it, and the original descriptor in the journal is
+never replaced by an already changed one. `detach` verifies the root first (same identity, owned
+by the host, journal SIDs equal to the manifest's), strips only the three sandbox SIDs from
+every descendant (entries of any other principal stay), removes the deny entries it added,
+hands objects owned by a sandbox SID back to the host, restores the root's saved descriptor
+(byte-identical when nothing else changed it; the report says so) and deletes the journal
+last. A replaced or moved folder is refused; a deleted folder only loses its journal.
+`--deprovision` detaches every attachment first and refuses when one cannot be detached unless
+`--keep-unrestorable-attachments` is passed.
+
+### Launch check
+
+`load()` and the host's profile choice accept the primary workspace *or* an attachment. The
+manifest is not trusted: for an attachment the host re-reads the journal (host-only ACL,
+status `attached`, same SIDs as the manifest) and the real folder: identity equal to the
+journal, not a reparse point, the three explicit inheritable allow entries on the root, the
+deny entries on every recorded target that still exists, no link on the way to a target. A
+forged manifest entry for a folder without real permissions never verifies (and gives the
+sandbox no access anyway). Once the invocation lock is held, the launch scan described above
+runs (new repository metadata is protected, an unfinishable or unsafe folder refuses the run). The primary workspace always takes its own strict path first.
+Approvals stay bound to the workspace identity: the backend description carries the admitted
+folder (and, for an attachment, its denied paths), so an approval for one folder does not
+apply to another.
+
+### Risks that remain
+
+- The agent can change and delete real source files in the folder (the approval line says
+  so: "Can modify and delete files in this folder; denied: .git, .env* ..."), and the attach
+  step warns when the git working tree is dirty. Git itself stays reachable for the host.
+- Hooks and tool configuration that later run with your rights are write-denied by default;
+  paths added later are not covered.
+- The Low label lets the sandbox write to existing files, so the boundary is the account, the
+  package, the writer group and the deny entries; the first live run must confirm that
+  writes inside the folder work.
+- Attached folders cannot be made fully safe against a sandbox that can write files: it can
+  produce user-owned repository or editor configuration that the user's own git, VS Code or
+  other tools run later. The defence is detection after the fact (the post-run scan above), not
+  prevention, and it covers the names and shapes it knows. Folders below `node_modules` stay
+  exempt from the rename ban (a package folder can be renamed into a protected name; the
+  post-run scan then reports it). A sandbox-owned `.vscode`, `.husky` or `.werkworker` is not
+  inert (nothing checks its owner); only `.git` relies on Git for Windows refusing a
+  repository the user does not own. Other files that tools run on their own (`*.code-workspace`,
+  `.envrc`, `.npmrc`, build scripts, `package.json` scripts, test configs) are NOT covered at
+  all: review every change the sandbox made before you run or open it. Both scans walk the
+  folder on every launch (the pre-run scan also lists `node_modules`, the post-run scan walks
+  everything again after the run), so a launch costs time proportional to the folder size.
+  Recommended: `git config --global safe.bareRepository
+  explicit`, VS Code Workspace Trust (keep the attached folder untrusted), and run
+  `ww sandbox review` when a run says it found something.
+- "Inert" for sandbox-owned repositories rests entirely on Git's ownership check ("dubious
+  ownership"). With `safe.directory = *` in your git config, or with the attached folder (or
+  a folder above it) listed in `safe.directory`, Git opens repositories the sandbox owns and
+  runs their configuration: they are NOT inert, and the scans do not block them.
+  `ww sandbox doctor` reads `git config --system/--global --get-all safe.directory` (as you,
+  read-only, from `%SystemRoot%` with `GIT_CEILING_DIRECTORIES` set, output read on its own
+  thread, at most 3 s; no git installed means no warning) and warns for `*`, for an entry
+  naming an attached folder or a repository inside it, and for a `/*` prefix entry (git
+  2.46+) above one.
+- Every payload checks every attached folder: the cost is one pre-run walk and one post-run
+  walk per attached folder per payload (tool calls that start no payload walk nothing) (each with its own 1,000,000-entry bound), and one
+  attached folder that cannot be verified (drift, a pending journal) refuses every launch
+  until it is repaired (`ww sandbox attach`) or detached; a folder that no longer exists is
+  skipped. One marker, `scan-pending.json`, holds the baseline of every folder; `detach`
+  takes only its own folder's part out of it (older per-folder markers
+  `scan-pending-<id>.json` are still read and removed). A folder that is missing (unplugged,
+  renamed) keeps its part, with its baseline or an empty one, until it is back: then it is
+  compared first against its last known state, so only what changed while it was away
+  becomes a finding (nothing is protected silently; a folder with no recorded state at all
+  has everything new and unprotected as findings), and a folder that comes back during a run
+  is compared by that run's post-run check. After every clean run the marker keeps what the
+  post-run check saw in each folder as its last known state (closed marker; a launch only
+  compares against it when the folder was away or the run never finished); the 768 KiB bound
+  covers all folders together and the refusal names the largest. Should the last known states
+  not fit, the post-run check writes the baselines its pre-run scan took instead for the
+  folders it scanned (a folder that came back during the run has only what the check saw);
+  if even that does not fit, the marker is not rewritten and stays open, so the next launch
+  compares every folder again (fail-safe) and attaching waits until then. What becomes a finding is never part of a last known state. A folder whose volume is
+  not ready (unplugged, removable media) counts as missing, not as invalid. A launch that finds every
+  attached folder missing leaves the marker closed.
+- Attach and detach (elevated) take the provisioning's invocation lock and refuse with
+  `sandbox_busy` while a sandbox run is active; attach also refuses while a crash receipt
+  (`incomplete-run.json`, `cleanup_required`) or an open scan marker (`attach_run_unchecked`:
+  the check after the last run has not run) exists, because that run's checks would not cover
+  the new folder. Completing an interrupted attach of an already journalled folder is not
+  held back by an open check; it first re-checks that the folder is the one that was started
+  (volume serial and file id, else `attach_identity_mismatch`) and runs the comparison the
+  folder owes (it was away, or a run never finished) BEFORE it protects anything, so its
+  protection cannot bless what the sandbox planted meanwhile. That comparison, and detach's,
+  skip only those recorded protected paths whose protection is verifiably in place (the
+  user's object of the recorded kind, not a link, with the explicit sandbox deny); an object
+  put at a protected path the interrupted attach had not denied yet is judged like any
+  other. Detach goes ahead and runs the pending comparison of its folder
+  first. A lock file that cannot be opened at all is `invocation_lock_unusable`, not "busy".
+  Older per-folder markers of folders without a journal are ignored and removed.
+- The PRIMARY workspace is sandbox output and is not scanned at all: do not run your own git,
+  editor or build tools there without reviewing what the sandbox wrote.
+- A `.werkworker` folder or settings file owned by the sandbox account is reported as written
+  by the sandbox (delete it, never take it over); for any other foreign owner (named by
+  account, not by SID) the advice leads with deleting it unless you made it yourself.
+- When werkWorker cannot change the permissions of an object while protecting, it reads the
+  owner with READ_CONTROL alone (never through a link): an object owned by the sandbox, or
+  whose owner cannot be read at all, counts as written by the sandbox and only deleting it is
+  offered; `takeown` is offered only for Administrators, SYSTEM or another known account; for
+  an object you own the advice is to give yourself back the right to change it.
+- A user-owned git dir whose `commondir` points at a folder that does not exist yet is not
+  covered: when the sandbox later creates that folder, it supplies the objects and the
+  configuration git reads through the user's git dir, and no scan protected or judged the
+  target beforehand (the post-run scan only notices it if the git dir itself is new).
+
+## Launch checks
 
 The host loads the exact configured manifest for the exact workspace, pins
-trusted files and ancestor directories, verifies their owner/ACL and runner hash,
-checks the local account SID and nonprivileged group membership, and queries each
-actual WFP filter. A copied manifest, missing filter, different SID, unexpected
-filter shape, denied WFP query or changed runner is a launch error. A receipt does
-not substitute for those checks. The loader grants no global WFP permissions: if
-the ordinary host cannot query the required WFP objects, that is a concrete setup
-blocker that must be resolved explicitly before qualification.
+trusted files and ancestor directories, verifies their owner/ACL and the runner
+hash, checks the account SID and nonprivileged group membership, and queries
+each WFP filter. A copied manifest, missing filter, different SID, unexpected
+filter shape, denied WFP query or changed runner is a launch error. There is no
+fallback to another profile.
 
-The runtime must retain its workspace lease and protected invocation lock until
-owned-Job drain and all I/O cleanup are confirmed. Provisioning alone does not
-prove cross-user startup, creation-time Job membership, descendant restrictions,
-resource budgets or cleanup after host death. Keep the profile disabled until the
-native acceptance harness establishes those guarantees, including offline Cargo
-with the explicitly supplied Rust/MSVC toolchain.
+A trusted launcher uses the provisioned credentials for a local logon, starts
+the account runner suspended in the host-owned Job and briefly impersonates the
+account only to open that child's token with `TOKEN_QUERY`. The host verifies
+the runner's identity, primary-token type and non-elevated state before
+resuming it. The runner creates the private window station and desktop; the
+host takes ownership of both, applies protected ACLs and the Job UI
+restrictions. The runner then derives the payload token, seals its own process,
+threads and token against the account, and creates the payload suspended with
+exactly three inherited stdio handles. The host verifies Job membership,
+effective limits, the restricting SIDs and the AppContainer identity, grants the
+writer access to the package's named-object directory (Rustc's jobserver
+semaphore lives there) and resumes the payload.
 
-The host queries its exact owned Job handle and verifies the suspended runner's
-membership before execution. `QueryInformationJobObject(NULL)` in the runner
-instead describes its [immediate Job](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-queryinformationjobobject).
-On the native cross-account path that query returned zero limits while the same
-process belonged to the correctly limited host-owned Job. A runner-local NULL
-query therefore cannot validate this contract. No Job handle is passed into the
-tree: retaining one there would defeat kill-on-close when the host dies. The
-acceptance suite queries the exact host-owned Job and exercises its limits.
+Both trusted startup stages use System32 as their working directory and a
+minimal system environment. TEMP, TMP, HOME and USERPROFILE identify the
+package temp; LOCALAPPDATA comes from the account's profile.
 
-For the private-desktop runner, the ordinary host cannot assume direct access to
-the other account's primary token. The trusted launcher uses the already
-provisioned credentials for a local interactive logon, briefly impersonates that
-account solely to open the actual suspended child's token with `TOKEN_QUERY`,
-and reverts before any reply or subsequent I/O. A failed revert terminates the
-launcher; the independent host supervisor still owns the Job and cleanup. The
-authenticated version-4 handoff retains that query-only token until the host has
-duplicated it without inheritance and checked its SID, primary-token type and
-non-elevated state. The host never impersonates the account and no token ACL is
-expanded. This follows the documented
-[cross-account token access rules](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocesstoken)
-and [explicit-credential impersonation](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-impersonateloggedonuser).
+## Host selection
 
-Both trusted startup stages use System32 as their working directory and a minimal
-system environment. The host sends approved toolchain values only to the
-dedicated runner. Provisioning checks the values against the allowed roots.
-Before creating private USER objects the runner checks each environment name
-against the same toolchain allowlist or one of the six fixed host fields. It
-checks SystemRoot and WINDIR against the native Windows directory. TEMP, TMP,
-HOME and USERPROFILE must all identify the dedicated package temp. The
-runner checks its own primary token's user SID, the derived package SID and
-the temp directory's file identity, then supplies LOCALAPPDATA from that
-account's Windows profile.
-
-The payload receives the approved workspace directory. For programs such as `cmd.exe`, a verbatim
-drive path is converted to DOS spelling only after that spelling resolves back
-to the identical canonical workspace path; a mismatch refuses execution.
-
-## Host selection and approval
-
-Store the host-selected configuration outside the workspace. Runtime verifies
-the administrator-provisioned state before taking the private namespace grant.
+Store the host-selected configuration outside the workspace:
 
 ```json
 {
@@ -246,175 +789,446 @@ the administrator-provisioned state before taking the private namespace grant.
 }
 ```
 
-The configuration spelling is `ww.exe --native-sandbox-config C:\Reviewed\native.json` and
-`--workspace C:\werkWorker\coding-workspace`. Omitting `windows_process_tree`
-selects the existing LPAC backend. The SDK equivalent is
+`ww sandbox setup` writes this to the saved host configuration automatically (see
+"Saved host configuration"). To pass it explicitly, use `ww.exe --native-sandbox-config C:\Reviewed\native.json --workspace
+C:\werkWorker\coding-workspace`. The SDK equivalent is
 `NativeSandboxConfig { windows_process_tree: Some(WindowsProcessTreeConfig {
 provisioning: manifest_path }), ..Default::default() }`. Only the trusted host
-chooses this field. The current qualification guard rejects this selection with
-`sandbox_unqualified`, including otherwise valid provisioning. Once qualified,
-the profile requires workspace write authority; there is no read-only downgrade
-or fallback after a provisioning error.
+chooses this field. The profile requires workspace write authority; there is no
+read-only downgrade.
 
-`--process-limits C:\Reviewed\process-limits.json` selects the existing finite
-limits. A coding example is:
+`--process-limits C:\Reviewed\process-limits.json` selects the finite limits:
 
 ```json
 {
-  "timeout_ms": 120000,
-  "output_bytes": 262144,
-  "memory_bytes": 4294967296,
-  "cpu_seconds": 120,
-  "processes": 16,
+  "timeout_ms": 300000,
+  "output_bytes": 1048576,
+  "memory_bytes": 8589934592,
+  "cpu_seconds": 600,
+  "processes": 64,
   "browser_processes": 512
 }
 ```
 
-The process ceiling includes the trusted runner. During startup a trusted
-launcher uses one temporary slot and exits before payload execution. At a limit
-of two the root receives the child-process restriction at creation. The runner
-checks this policy before resume. The native console cases count every live
-member, including an implicit console host. Memory and
-user CPU time are aggregate Job limits. The `process.run` tool accepts at most
-32768 UTF-8 bytes of stdin; direct SDK execution has a 1 MiB transport ceiling.
-Each output stream uses the selected byte ceiling and is still drained after
-truncation.
-The full backend descriptor, manifest digest, account, explicit runtime roots,
-environment and effective limits participate in the existing approval hash and
-are rechecked before dispatch. `process.run`, `process.start`, `process.status`
-and `process.cancel` use the same selected profile and JobManager lifecycle.
+The process ceiling counts every live Job member, including the trusted runner
+and console hosts (`conhost.exe`) that Windows starts for console children.
+Leave headroom for Cargo, which runs rustc and the linker in parallel; 64 is a
+reasonable start. At exactly two the payload root gets the
+child-process restriction at creation (one runner plus one single process).
+Memory and user CPU time are aggregate Job limits. The full backend descriptor,
+manifest digest, account, runtime roots, environment and effective limits are
+part of the approval hash and are rechecked before dispatch. `process.run`,
+`process.start`, `process.status` and `process.cancel` use the same profile.
+
+`ww sandbox doctor` with the same configuration validates the provisioned state
+and starts `cmd.exe /c exit 0` through the complete path.
+
+By default the doctor prints a short summary (`--verbose` adds the account and
+container identifiers; `--json` prints the full report). It also reports whether
+an unfinished-run receipt `incomplete-run.json` exists next to the manifest; that
+receipt blocks new runs until the provisioning is removed with
+`ww-windows-provision --deprovision <root>` and created again. The summary exits
+with status 3 when process tools are unavailable.
+
+## Verification
+
+Unit tests cover token construction, the bcrypt root cause, Job nesting and
+deprovision safety; they need no provisioning:
 
 ```powershell
-ww.exe --native-sandbox-config C:\Reviewed\native.json `
-  --process-limits C:\Reviewed\process-limits.json sandbox doctor
+cargo test --lib -- restricted_token_tests windows_process_tree windows_provision
 ```
 
-The current Doctor returns unavailable for this profile. The candidate's
-underlying Doctor validates provisioned state and probes startup in the
-provisioned workspace; that startup probe cannot certify Cargo, descendants,
-network denial or host-death cleanup. It must not override the qualification
-guard merely because a command starts successfully.
-
-## Native acceptance
-
-Use a fresh provisioning workspace for this test: it writes synthetic fixtures
-and a dependency-free Cargo project. Prepare a real Rust toolchain directory
-(`rustc --print sysroot`), the matching MSVC tools, and Windows SDK inputs. Do not
-use rustup proxy executables without their toolchain. In a normal x64 Developer
-PowerShell, build and test from a native NTFS source checkout:
+The end-to-end check needs a provision and runs as the normal host user. It
+generates a crate in the workspace and runs `cargo test --offline` through the
+real CLI. The crate's tests start a `cmd.exe` grandchild, write inside the
+workspace, and must fail to write outside it or open TCP connections. Everything
+it creates is removed afterwards:
 
 ```powershell
-cargo build --locked --offline --target x86_64-pc-windows-msvc --bins
-python scripts/validate-windows-process-tree.py suite --source . --manifest C:\werkWorker\coding-runtime\provisioning.json --evidence C:\werkWorker\fresh-suite-evidence --bind-address <assigned-nonloopback-ip>
+cargo build --bins
+python scripts/windows-tree-e2e.py
+python scripts/windows-tree-e2e.py --manifest C:\werkWorker\coding-runtime\provisioning.json
 ```
 
-The validator binds its TCP witness to the chosen local interface. The host
-sends distinct controls before and after the boundary case. Each must receive
-an acknowledgement. After the suite exits, the validator obtains a final
-acknowledgement and checks that the listener accepted exactly those connections.
+Without `--manifest` the script uses the saved host configuration and starts `ww`
+without sandbox flags. It also asserts the run receipt of the Cargo run: backend
+`windows-account-job-tree`, exit class `zero`, at least three processes, cleanup
+confirmed.
 
-The delivered guard also makes the required process-tree gate fail until the
-backend is corrected and qualified. Previously recorded candidate runs use
-explicitly frozen diagnostic builds, not a runtime bypass in the delivered
-binary. The required gate fails when provisioning is missing; an optional `NOT RUN`
-message is never a successful feature qualification. The harness enters through
-the real Engine/tool interfaces and checks parent/child/grandchild receipts,
-offline Cargo output/artifact, exact owned-Job membership/limits, bounded I/O,
-synthetic file/registry/IPC/network controls, timeout, cancellation, dropped
-caller, Engine close and abrupt host death. Existing single-process native tests
-remain an independent required gate. Toolchain source copies and admin setup are
-explicit prerequisites; a host-side Cargo build is not the sandbox acceptance.
+The native integration suite `tests/windows_process_tree.rs` and
+`scripts/validate-windows-process-tree.py` exercise further cases (timeout,
+cancellation, dropped caller, abrupt host death, DNS and network witnesses).
+`scripts/test-windows-process-tree.ps1` automates package build, fresh install,
+provisioning and both stages; it requires an elevated token in the intended
+interactive session and runs the tests as the same user's Medium token.
 
-For regular `process.run` completion, the harness checks retained process handles
-with a zero timeout immediately after the real tool returns, before another
-provider turn or fixture read. Timeout, cancellation and Engine close also
-require signaled handles without a cleanup grace period. Abrupt host termination
-is a separate case with a bounded observation deadline and a required persistent
-cleanup marker. See [the recorded validation status](windows-process-tree-validation.md)
-for completed checks and any outstanding qualification blocker.
+### Running the native suite on a self-hosted runner
 
-A separate preparation can be used when the administrator and acceptance host
-run in different processes. In the normal user's session, first run
-`scripts/test-windows-process-tree.ps1 -EvidenceRoot <new-dir> -PreflightOnly -RequirePsec`.
-Use the verified host SID from `preflight/preflight-result.json` for both setup
-requests. Have the administrator provision two fresh runtimes and empty
-workspaces using the setup contract above in the same Windows session. Use the
-runner from the candidate archive and an administrator-controlled copy of
-the provisioning executable and reviewed requests. Record the archive SHA-256.
-Then run this command in the ordinary user's x64 MSVC environment with the
-locked Cargo dependencies cached:
+`scripts/run-native-suite.ps1` runs the same suite (timeout, cancellation, abort,
+host crash and restart, process and console budget, resource limits, DNS and
+network witnesses, offline Cargo) against an **existing** provisioning, from a
+normal non-elevated terminal, with no UAC prompt, no provisioning and no push:
 
 ```powershell
-./scripts/test-windows-process-tree.ps1 -EvidenceRoot $newEvidence -BindAddress $assignedIPv4 `
-    -Archive $candidateZip -ArchiveSha256 $reviewedDigest -RustProbe $originalProbe `
-    -SuiteManifest $suiteProvision -InstalledManifest $installedProvision
+pwsh scripts\run-native-suite.ps1 -Manifest C:\werkWorker\runtime\provisioning.json `
+    -ResultFile D:\runner\results\native-suite.json
 ```
 
-This mode installs the archive into a new directory. It verifies both
-manifests against the running Medium user's SID and session, matches the
-provisioned runners to the installed package, and checks that workspaces are
-empty and distinct before running the suite. Setup exit codes remain null
-because provisioning took place separately. The evidence includes the verified
-manifest and executable hashes. `GATES_PASSED` describes the two test commands
-for this combination of source checkout and archive. Technical qualification
-also requires evidence that both used the intended candidate executor and policy.
+The runner machine needs the Rust toolchain (cargo on `PATH`), Python, a Windows 11
+x64 host and an assigned non-loopback IPv4 address (`-BindAddress`, default: the
+first adapter address). Provision the sandbox once, as the runner's user, with
+`ww sandbox setup`; schedule the command with the runner's own scheduler or job. The
+sandbox needs an interactive session of that user: a Task Scheduler task must use
+"Run only when user is logged on" (session 0, "run whether user is logged on or not",
+is refused). Preconditions: no werkWorker session of that user is open (it holds the
+sandbox), `ww sandbox review` lists nothing, and ideally the provisioning has no attached
+folders. The script is not read-only towards the host: like every launch it scans every
+attached folder, protects new repository metadata the user created there and writes the
+scan marker and findings in the provisioning folder. The script exits with 1 unless every
+test and every acceptance check passed.
 
-The checked-in `scripts/test-windows-process-tree.ps1 -EvidenceRoot <new-dir>
--BindAddress <assigned-nonloopback-ip>` automates package build, fresh install,
-provisioning and the two acceptance stages. Provisioning requires an already
-elevated token in the intended nonzero interactive session. Native tests and the
-installed CLI then run as the same user's verified Medium token, with no UAC
-prompt, inherited token handle or inherited Job handle. If the normal linked
-host logon cannot be established, acceptance fails explicitly. When necessary,
-the launcher reads only the same user's pinned system Explorer token and checks
-its exact SID, session and linked-logon identity before duplication; it never
-changes privileges. An owner-held outer kill-on-close Job drains the trusted
-test-host tree, independently of each actual sandbox Job and its unchanged
-limits. Product and diagnostic source builds use separate output directories.
-The installed CLI runs on a second fresh provision even when the mandatory
-suite fails. Both stages must pass. The CI artifact includes their exit codes
-and the tested archive's SHA-256 in `qualification-result.json`. The original
-workspace retains any crash receipt.
+The result file (never overwritten) is JSON with `schema`, `ww_version`,
+`started_utc`, `status` (`PASS`, `FAIL`, `INFRASTRUCTURE_BLOCKED`, `ERROR`),
+`passed`, `exit_codes`, `duration_seconds`, `tests` (name and `ok`/`FAILED`/`ignored`
+for each libtest case, including cases that print output), `totals` (passed, failed,
+ignored), `missing_acceptance_evidence` (the validator's own list of acceptance
+markers that did not appear) and `temp_removed`. It holds no command output and no
+content, so it is safe to publish as a badge or report.
+Per-test durations are not available on stable libtest; the total is. Evidence and
+the private Cargo target directory live in one directory under `%TEMP%` that the
+script removes at the end, also after a failure.
+
+The write-surface audit (`ww sandbox doctor --audit`, see
+[security](security.md#measured-write-surface)) can be run on the same machine and
+saved next to the result with `--out`.
 
 ## Cleanup and interrupted-host recovery
 
 The trusted supervisor owns the Job, its handles, the workspace lease and the
-provisioning lock until every process object in its complete retained ledger is
-signaled, the Job is empty, and its independent Desktop and Window Station handles
-are successfully closed. A host-only completion-port monitor starts before the
-first Job assignment and retains each discovered process object, verified against
-the exact owned Job. Notifications are only discovery hints. After sampling every
-process handle, the host requires the authoritative lifetime `TotalProcesses` to
-equal the number of unique retained objects. Missing events, inaccessible objects,
-monitor failures, or more than 4096 lifetime processes keep cleanup unconfirmed;
-no count is subtracted for a limit event. This history cap is bound into approvals.
-Native controls showed that `ActiveProcesses == 0` and an empty current PID list
-can both precede process-handle signaling, so neither alone is a completion
-barrier. The supervisor survives the loss of its asynchronous caller.
-Kill-on-close handles abrupt host death;
-neither launcher nor payload inherits an owned-Job handle or breakaway authority.
-Before the first process is created, the host also flushes a protected
-`incomplete-run.json` receipt. Only confirmed cleanup removes it. The OS releasing
-a crashed host's lock therefore cannot silently admit workspace tools while
-cleanup is uncertain: subsequent tool preparation and execution fail with
-`cleanup_required`. The engine acquires the cross-host invocation lock before
-workspace preparation reads and retains the same guard through approval and
-execution. Background jobs pass that guard to their trusted cleanup supervisor.
-Status, log, wait and cancel remain available. Direct builtin calls reacquire the
-guard at each entry point; arbitrary trusted SDK or external filesystem access
-is outside this cooperative tool contract.
+provisioning lock until every process in its retained ledger is signaled, the
+Job is empty, and the private desktop and window station are closed. A
+host-only completion-port monitor retains each discovered process object.
+`ActiveProcesses == 0` alone is not treated as completion. Kill-on-close handles
+abrupt host death; neither launcher nor payload inherits a Job handle or
+breakaway authority.
 
-The host-death acceptance case runs last and preserves this receipt. Stop all
-hosts using the provision and verify the disposition of every process belonging
-to its exact user SID. A crash after the temporary package-directory grant can
-also leave the writer ACE in place. Schema 5 checks for that condition on
-admission. Retain the receipt and use a new provision if the original private
-namespace descriptor and its restoration cannot be verified. The private temp
-and workspace retain their build outputs and caches.
+Before the first process is created, the host flushes a protected
+`incomplete-run.json` receipt. Only confirmed cleanup removes it, so after a
+host crash further tool calls fail with `cleanup_required` instead of reusing a
+workspace whose cleanup is uncertain. Stop all hosts, verify that no process of
+the account remains, and use `--deprovision` plus a new provision if the
+original state cannot be restored. Workspace and private temp keep their build
+outputs and caches until removed.
 
-The reference architecture is the pinned OpenAI Codex implementation:
+## Offline builds and dependencies
+
+The sandbox has no network. The host therefore sets `CARGO_NET_OFFLINE=true` in the
+payload environment of every launch (the runner accepts the key only with exactly
+that value and requires it; it is not a provisionable toolchain key, so neither the
+manifest nor the caller can change it). Cargo then fails at once with its offline
+messages. When a failed `process.run` shows them on stderr, the tool result carries
+`hint = "dependencies_missing_offline"`, shown as "Dependencies not downloaded", with
+the next step "Run `ww sandbox fetch` in this project folder, then run the command
+again."
+Cargo runs with the private `CARGO_HOME` (`{temp}\cargo`), not the user's one; a plain
+`cargo fetch` in the user's terminal fills the user's own cache, which the sandbox never
+reads. The load step is `ww sandbox fetch [--workspace DIR] [--dry-run] [--yes]`
+("load outside, build offline"). It runs as the host user, needs no elevation, and
+gives these guarantees:
+
+- **Target.** The folder must be the provisioned workspace or a verified attachment
+  (the launch-time verification is reused). The cache is the manifest's `CARGO_HOME`,
+  which must be exactly `{private_temp}\cargo`. No reparse point may exist on the way
+  from the cache up to the sandbox profile root (the parent of `AppData`), on the private
+  temp or the cache itself, or anywhere inside the cache (the sandbox account could have
+  planted a junction to redirect the host user's writes). `ww data purge --kind
+  sandbox-cargo-cache` applies the same ancestor check.
+- **crates.io only.** `Cargo.lock` is required; `cargo fetch --locked` never resolves.
+  Every package source must be crates.io (`registry+https://github.com/rust-lang/crates.io-index`
+  or `sparse+https://index.crates.io/`) or a path dependency. All git dependencies are
+  refused for now ("git dependencies are not supported by `ww sandbox fetch` yet; vendor
+  them or use path dependencies"), as are alternative registries, ssh, http and file URLs.
+  Every copied `Cargo.toml` is walked completely: any `git`, `registry` or `registry-index`
+  key in `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, `[target.*.*]`,
+  `[workspace.dependencies]`, `[patch]` or `[replace]` (inline or sub-table, renamed or
+  not) is refused, and `[patch]` may only target crates.io. The manifests and the lock
+  must agree: each workspace package needs a lock entry that names all its required
+  dependencies and nothing it no longer declares, so `--locked` has nothing to resolve
+  beyond crates.io. Path dependencies, `package.workspace` and members outside the
+  workspace, and `.cargo` names in manifest paths are refused.
+- **Only manifests leave the project, read once.** After the invocation lock is held,
+  `Cargo.lock` and each `Cargo.toml` are read once into memory, validated, and exactly
+  those bytes are written into a fresh `ww-fetch-<uuid>` folder in `%LOCALAPPDATA%\werkWorker\fetch`, plus empty stubs
+  for the targets cargo looks for. Never copied: sources, `build.rs`, `.cargo`, anything
+  else. The fetch folder must have no `.cargo\config(.toml)`, `rust-toolchain(.toml)`
+  or `Cargo.toml` in any ancestor (otherwise the command refuses). The fetch root is not
+  TEMP (other tools and accounts may hold write access there): `ww` creates
+  `%LOCALAPPDATA%\werkWorker\fetch` itself with a protected security descriptor (owner and
+  full control for the host user, SYSTEM; nothing inherited) at creation time, verifies it on
+  every run and re-creates it if it drifted or became a link. Each run's `ww-fetch-<uuid>`
+  folder and its `ws`, `home` and `cargo-home` children are verified host-only. Folders older
+  than 24 hours (a crashed run) are removed at the next run; `ww data list --kind fetch-work`
+  shows leftovers, `ww data purge --kind fetch-work --all` and `ww uninstall` remove them.
+- **No project code, no foreign settings.** The cargo binary must be the real toolchain
+  `cargo.exe` inside a provisioned toolchain root (never a rustup proxy such as
+  `~\.cargo\bin`). It runs `cargo fetch --locked` as the host user in the copy with a
+  scrubbed environment: no `CARGO_*`, `RUSTC_WRAPPER`, `RUSTFLAGS` or git variables from the
+  user environment; `CARGO_NET_GIT_FETCH_WITH_CLI=false`, `GIT_TERMINAL_PROMPT=0`,
+  `GIT_CONFIG_NOSYSTEM`, and `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
+  `PROGRAMDATA` and `ALLUSERSPROFILE` pointing at an empty folder. Only Windows basics and
+  proxy and certificate variables pass through. A timeout and bounded output apply;
+  format and bidirectional control characters are removed from output shown to you.
+- **cargo never writes into the sandbox-writable cache.** `CARGO_HOME` is a host-only
+  staging folder in the temporary directory (protected DACL: only the host user and
+  SYSTEM, verified, no sandbox SID). After cargo exits, the staging tree is scanned: no
+  reparse points, no `config`, `config.toml`, `credentials*`, nothing except
+  `registry/{cache,index,src}` (cargo's own lock files are skipped). Only then is it
+  copied file by file into the sandbox cache: directories are created or reused only when
+  they are plain folders, files are created fresh, and any link in the destination
+  aborts the copy. The staging folder is deleted. If the cache holds `config`,
+  `config.toml`, `credentials` or `credentials.toml` (the sandbox could have written
+  one), the command refuses and offers to remove it after confirmation (`--yes` confirms).
+- **Cleanup and receipt.** The temporary folder is deleted on success and failure. The
+  report shows crates downloaded and the cache size. A content-free receipt
+  `fetch-receipt.json` (counts only) is written next to the manifest, created new and
+  renamed, only if that folder is a plain folder whose access list names only the host
+  user, SYSTEM and administrators; otherwise a note says it was not written.
+- **No parallel use.** `ww sandbox fetch` holds the provisioning's invocation lock and
+  also requires confirmed cleanup (no crash receipt): it refuses while a sandbox run is
+  active or an earlier run did not finish cleanly.
+
+`--dry-run` performs every check and prints the plan (sources, copy set, hosts,
+settings found) without creating or changing anything. The cache is listed by
+`ww data list` as `sandbox-cargo-cache`; `ww data purge --kind sandbox-cargo-cache --all`
+empties it without deprovisioning and refuses while a run is active.
+
+What `cargo fetch` needs from the manifests alone: `Cargo.lock` and each `Cargo.toml`
+are enough, except that cargo refuses to load a package without a target. A stub
+`src/lib.rs` (unless `[lib]` names a path) and, for `[[bin]]`, `[[example]]`,
+`[[test]]` and `[[bench]]` entries without an explicit `path`, a stub at the default
+location (`src/bin/<name>.rs`, `examples/<name>.rs`, ...) are therefore created. Explicit
+`path` targets and explicit `build` scripts need no file. A project's own
+`.cargo\config.toml` is deliberately ignored.
+
+The reference architecture is the OpenAI Codex Windows sandbox:
 [trusted account runner](https://github.com/openai/codex/blob/95dcd1e8378021080bf380e42587ef891f611897/codex-rs/windows-sandbox-rs/src/elevated/runner_client.rs),
-[account-scoped WFP setup](https://github.com/openai/codex/blob/95dcd1e8378021080bf380e42587ef891f611897/codex-rs/windows-sandbox-rs/src/wfp.rs).
-The schema-4 DNS test reached its witness through the Windows DNS service
-with all account WFP filters installed. Schema 5 also requires a verified
-zero-capability AppContainer and a passing three-generation DNS test.
+[account-scoped WFP setup](https://github.com/openai/codex/blob/95dcd1e8378021080bf380e42587ef891f611897/codex-rs/windows-sandbox-rs/src/wfp.rs),
+[design write-up](https://openai.com/index/building-codex-windows-sandbox/).
+
+## Network for approved hosts (optional)
+
+A provisioning has no network. `ww sandbox setup --network` (or the checkbox "Allow network for
+approved hosts (git, pip) through a local proxy" in the wizard, key `n` on the Continue row)
+adds one opt-in capability on top of the seven blocks: the payload may reach a **local proxy of
+the host** on a fixed loopback port range, and through it only hosts you approved by exact name.
+The payload stays a zero-capability AppContainer; nothing grants it `internetClient`. Cargo does
+not use this path (it stays offline, see above); the proxy is for tools with their own TLS stack
+(Git for Windows with the OpenSSL backend, `pip`).
+
+Existing provisionings are not changed: without the option they keep exactly the seven blocks and
+no network. Turning the option on needs a new provisioning (`ww sandbox remove`, then
+`ww sandbox setup --network`; one administrator prompt each).
+
+### Request fields
+
+`ww-windows-provision --request` accepts two more optional fields; both or neither:
+
+```json
+"network_proxy_ports": { "start": 47820, "end": 47829 },
+"network_ca_bundle": "C:\\Program Files\\Git\\mingw64\\etc\\ssl\\certs\\ca-bundle.crt"
+```
+
+The range must lie inside 1024-65535, `start <= end`, at most 16 ports. `ww sandbox setup
+--network [--network-ports START-END] [--ca-bundle FILE]` builds them (default 47820-47829; the
+bundle of Git for Windows in Program Files is found automatically, anything else needs
+`--ca-bundle`). The CA bundle is the trust anchor for everything the sandbox fetches, so it is
+checked before anything is created (plain `CERTIFICATE` PEM blocks only, at most 1 MiB, no keys
+or stray text) and the preview shows its path, certificate count and SHA-256.
+
+### What is installed
+
+In the same persistent sublayer and transaction as the seven blocks, four PERMIT filters and two
+listen BLOCK filters for the sandbox account only (`ALE_USER_ID` security descriptor, as in the
+blocks). The permits have an explicit `FWP_UINT64` weight in the top of weight range 15, above the
+blocks (`FWP_UINT8` 15):
+
+| Layer | Action | Conditions (all for the sandbox account) | Why |
+| --- | --- | --- | --- |
+| `ALE_AUTH_CONNECT_V4` / `_V6` | PERMIT | TCP, remote address `127.0.0.1` / `::1`, remote port in the range | the connect to the proxy |
+| `ALE_RESOURCE_ASSIGNMENT_V4` / `_V6` | PERMIT | TCP, requested local port 0 | connecting binds an implicit local port, which the existing block would deny; an explicit bind to a port stays blocked |
+| `ALE_AUTH_LISTEN_V4` / `_V6` | **BLOCK** (weight 15, like the other blocks) | the account | nothing else blocks listening; with this the sandbox cannot accept connections at all |
+
+There is **no `ALE_AUTH_RECV_ACCEPT` permit**: the replies of an outbound TCP connection belong
+to its ALE flow, and the proxy's accept is the host's, not the account's. Without a receive
+permit nothing can reach a socket of the account, whoever sources from a range port (the
+default range is outside the dynamic range, but another account with the same range could still
+try). The startup probe confirms that the proxy is reachable without it; if it is not, the probe
+fails and the run goes without network rather than widening the filters. The resource assignment
+permit is narrowed to TCP and local port 0 on the reading that an implicit bind requests port 0
+at that layer; if a real system classifies differently, connecting fails, the probe reports the
+proxy as unreachable, and nothing is opened. The listen blocks are recorded in the manifest like
+the permits (`permit_filter_keys` lists all six filters), verified at launch and removed by
+`--deprovision`; they belong to provisionings with the network option only, so older manifests
+keep verifying with the filters they recorded.
+
+The RPC layer stays blocked (names are resolved by the host, never in the sandbox). A loopback
+exemption for the provisioning's AppContainer package SID is added with
+`NetworkIsolationSetAppContainerConfig`. Because that API writes the whole list, the current list
+is read first and only this SID is added (or later removed); the list is re-read afterwards and
+the call fails if anything else changed. The SID goes in only after the filters are committed; a
+failure in between leaves a recoverable state (`--deprovision` removes the exemption only if it
+is listed).
+
+The layer choice (in particular the resource assignment permit and whether the exemption is
+enough without `internetClient`) follows from the documentation and is confirmed by the startup
+probe and the live test, not by this document.
+
+The manifest becomes schema 7 and gains `network_proxy` (ports, the six filter keys (four permits, two listen blocks),
+`loopback_exempt`, the network tree, the CA bundle hash). Without the option the manifest is
+schema 6 and byte for byte what it was; schema 5 and 6 manifests load unchanged.
+
+The **network tree** is `toolchains\net\` inside the runtime folder: `ca-bundle.crt` (the copied
+bundle) and `ww-net-probe.exe` (a copy of the runner, used as the network probe). It is listed
+as the last toolchain root, so it has the same read-only ACL and is pinned like any toolchain.
+
+### Port range
+
+The default range is **47820-47829**: below 49152, where Windows takes the source ports of
+outgoing connections (so no ordinary connection can sit on a range port), and in a quiet part of
+the registered ports, away from the usual developer-tool clusters (5000-9999, 10000-30000, the
+Docker, Jupyter and debugger ports). `ww sandbox setup --network-ports` accepts only ranges below
+49152. Setup warns when something already listens in the range, because the startup probe fails
+while a foreign service holds a range port. A running proxy holds **every** range port on
+`127.0.0.1` and `::1` with `SO_EXCLUSIVEADDRUSE`: no other process can bind the same loopback
+address and port, not even with `SO_REUSEADDR`. (A foreign bind to a wildcard address, `0.0.0.0` or
+`[::]`, can still succeed next to it, but the specific loopback listener wins the connections; at
+launch such a wildcard listener makes the range count as taken anyway, see below.) The proxy's
+other ports answer by accepting and dropping.
+
+The filters permit the range for the sandbox at any time, also in runs without approved hosts.
+Therefore **every** launch of a provisioning with the network option holds the whole range on
+`127.0.0.1` and `::1` (exclusive) before the payload process is created and until its whole Job
+has ended: the proxy does it in a networked run; otherwise a deny-all holder does (it accepts and
+drops; concurrent runs in one host process share it). This also applies after
+`network_probe_failed`, after `proxy_bind_failed` and for the doctor probe. If a range port cannot
+be held because another program uses it (a wildcard listener on `0.0.0.0` or `[::]` counts), the
+run is **refused** with `network_range_busy`, which names the port; find the program with
+`netstat -ano | findstr :<port>` and stop it, or run `ww sandbox doctor`. A run never continues
+silently "without network" in that case. If the end of a run cannot be confirmed
+(`cleanup_failed`), the ports stay held until the host process exits. The sandbox also cannot
+listen or accept (listen blocks, no receive permit) and cannot reach anything outside the range.
+
+The holders refuse each other, which is intended: a networked run and another run of a provisioning
+with an overlapping range, runs in different `ww` processes, and a run next to a second host process
+all see the other's holder as a busy range port and are refused with `network_range_busy` until it
+ends. Only concurrent runs inside one host process without a proxy share one deny-all holder. The
+holder is made of plain listening sockets (no accept loop, no async runtime): connections to a held
+port are never answered. The wildcard check at launch only binds (never listens), so it triggers no
+firewall prompt and accepts no LAN connection. A holder, and the proxy of a networked run, belong
+to the supervisor thread that owns the Job: they are released only after the whole Job has ended,
+also when the caller gave up, and stay until the host exits when the end is unconfirmed or that
+thread dies.
+
+### Launch checks
+
+Beside everything in "Launch checks", loading verifies the optional part independently: every
+permit filter by key, layer, sublayer, flags, weight, action, name and conditions (account
+descriptor, remote address, port range), the exemption entry, and the hashes of the CA bundle and
+the probe. A mismatch usually does not fail the launch; it turns the network off for that launch
+(`network_unavailable`) and says why in plain text (the range is still held, see above). The one
+exception is a recorded permit filter that exists but differs from its definition: it stays active
+in the system, so the launch is refused with `network_permit_changed` (next step: `ww sandbox
+remove`, then `ww sandbox setup --network`). The user binding is unchanged.
+
+### A networked run
+
+The host starts the proxy only when the provisioning has the option **and** the policy yields at
+least one approved host (`net.proxy` grants). It then:
+
+1. runs the **startup probe** once per host process and provisioning: the probe payload (the
+   runner copy in the network tree, `--net-probe ...`) must find that external TCP, external UDP,
+   private/LAN addresses (10/8, 172.16/12, 192.168/16, 169.254.169.254), the host's own
+   non-loopback address and decoy listeners of the host on `127.0.0.1` and `::1` outside the range
+   all fail, that the sandbox cannot listen on any port, that no other range port answers like a
+   proxy, and that the proxy port answers. The host counts connections its own decoy listeners
+   see, and starts the probe proxy with all range ports reserved, so a foreign service on a range
+   port fails the probe. (A listen test in which the host dials from an in-range source port is
+   not needed: the sandbox cannot listen at all, so there is nothing to dial.) On any failure (or
+   if the probe cannot run) the run goes on without network (range still held) and shows `network_probe_failed` in
+   plain words; the verdict is remembered until the host restarts;
+2. starts the N1 proxy on the first free port of the range, bound to loopback, with a fresh 256-bit
+   token and the approved hosts, and reserves the other range ports so no other local process can
+   take one the filters permit (if the range is busy, no proxy starts and the launch is refused as above);
+3. gives the payload these variables, set by the host only (the runner accepts exactly this key
+   set, all or none, and checks every value again):
+
+| Variable | Value |
+| --- | --- |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `PIP_PROXY` | `http://run:<token>@127.0.0.1:<port>` (loopback only, 64 hex digits token, port 1024+; names are upper case because Windows folds case) |
+| `NO_PROXY` | empty: no host bypasses the proxy (the only variable allowed to be empty) |
+| `GIT_SSL_CAINFO`, `PIP_CERT`, `SSL_CERT_FILE` | the CA bundle in the read-only network tree |
+| `GIT_CEILING_DIRECTORIES` | the parent of the workspace (git never probes folders the account cannot read) |
+| `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=http.sslBackend`, `GIT_CONFIG_VALUE_0=openssl` | no prompts; OpenSSL, because Schannel fails under the restricted token |
+| `PIP_DISABLE_PIP_VERSION_CHECK=1` | no self-check traffic |
+
+   The CA bundle lives in the read-only network tree rather than in the private temp (which the
+   payload can write) so a run cannot swap its trust store; the host validates the path against
+   the manifest, the runner against the expected shape;
+4. stops the proxy when the run ends, whatever the outcome.
+
+### Git and Python in the sandbox
+
+`ww sandbox setup --network` copies Git for Windows and Python (pip) into the sandbox as extra
+read-only toolchain trees and puts them on `PATH` (the environment allowlist is unchanged; the
+provisioner checks every `PATH` part against the roots). Both are auto-detected and shown in the
+preview; `--with-git` / `--with-python` make a missing tool an error, `--no-git` / `--no-python`
+leave it out. Git is looked for in `Program Files\Git`, Python as `Python3*` in
+`%LOCALAPPDATA%\Programs\Python` or Program Files (newest wins).
+
+- **Git** (measured here: 410 MB, 9,626 files in `C:\Program Files\Git`, the `ucrt64` layout):
+  copied narrowly without headers, libraries, documentation, licences, man pages, locales and
+  `usr\share`, about 310 MB. The in-place reuse of an installed tree was tried first and
+  refused: `C:\Program Files\Git\etc\hosts` is not owned by a machine principal, so the
+  installed-toolchain admission fails (the per-launch cost of a copy is only the directory pins).
+- **Python** (a user install, so always copied): about 60 MB without documentation, headers, Tk,
+  tools, console stubs, the test suite and everything in `site-packages` except pip, setuptools,
+  wheel and pkg_resources (this machine's `site-packages` alone is 5 GB). Use `python -m pip`.
+- Setup refuses a tool tree that contains a link (junction or symlink), because the provisioner
+  never copies one.
+
+The payload token's default DACL already grants the account, the package and the write group
+(a restricting SID), which anonymous pipes need (finding of N0a); nothing was changed there.
+
+### Receipt, approvals, doctor
+
+`data.sandbox_receipt` gets an optional `network: {allowed_connections, denied_connections}`
+(counts only; schema stays 1). The console line reads `network: N allowed · M denied hosts`. The
+refused host names are untrusted text from the sandboxed process: they are kept in memory
+(`runtime::network_notes`), referenced from the tool result by an opaque id only, sanitized and
+shown below the receipt on this machine, never in metrics, the model's result or a stored
+session. Approve a host with `ww sandbox net allow <host[:port]> [--project|--session]` (details
+in [cli.md](cli.md)). The approval boundary line and the doctor say "Network: only approved hosts
+through the local proxy (N hosts approved)"; the count is part of the approved sandbox
+description, so changing the approved hosts asks again.
+
+### Removal
+
+`--deprovision` verifies the six proxy filters like the blocks (nothing is deleted if one is
+foreign), deletes them with the blocks in one transaction and then removes only this package SID
+from the loopback exemption list. `--deprovision --dry-run` prints `network_permit_filters` and
+`loopback_exemption_present`; the report prints `network_permit_filters_removed` and
+`loopback_exemption_removed`. Approved hosts saved by `ww sandbox net allow` are ordinary access
+settings (see [cleanup](cleanup.md)) and are not removed with the sandbox.
+
+### Risks that remain
+
+- The loopback exemption list is one system-wide list that the API only writes as a whole. Adding
+  or removing the package SID reads the list, changes one entry, writes it and re-reads it, but a
+  change made by another tool between the read and the write can be lost (and the re-read then
+  reports the mismatch). Run setup and removal while no other tool edits loopback exemptions.
+- Approved general-purpose hosts (for example github.com) remain possible exfiltration channels.
+- Another process of the same user can connect to a range port while a run is active; the token
+  protects the proxy, and the reservation prevents impersonating it.
+- The exact behaviour of the filters on a real machine (resource assignment permit, exemption
+  without `internetClient`, weights) is what the startup probe and the live test confirm.

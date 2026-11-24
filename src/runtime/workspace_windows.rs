@@ -717,6 +717,13 @@ pub(super) fn write(root: &File, path: &str, bytes: &[u8], expected: Option<&str
     match (expected, read(&directory.file, name, 1_048_576)) {
         (Some(expected), Ok(content)) if hash(&content) == expected => {}
         (None, Err(error)) if error.code == "not_found" => {}
+        // Same model-facing guidance as the Linux backend for an existing target.
+        (None, Ok(_)) => {
+            return Err(WorkerError::new(
+                "write_conflict",
+                "Target already exists. Preserve it and use files.edit with the latest observed expected_hash and a unique nonempty old anchor. Use files.write for replacement only if its advertised schema allows expected_hash.",
+            ));
+        }
         _ => {
             return Err(WorkerError::new(
                 "write_conflict",

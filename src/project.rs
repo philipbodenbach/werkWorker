@@ -252,6 +252,12 @@ pub struct Project {
 /// Optional reads through the native pinned workspace boundary. Missing
 /// metadata is optional; unsafe aliases and unavailable backends are errors.
 async fn optional(workspace: &Workspace, relative: &str, max: usize) -> Result<Option<Vec<u8>>> {
+    // The sandbox may have written project settings (they hold the API key and the model
+    // endpoint): on Windows they are read only from a `.werkworker` the user owns.
+    #[cfg(windows)]
+    if relative.starts_with(".werkworker/") {
+        crate::runtime::windows_provision::project_metadata_trusted(&workspace.path)?;
+    }
     match workspace.read(relative, max).await {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.code == "not_found" => Ok(None),

@@ -703,6 +703,8 @@ async fn timed_out_inference_is_not_retried_and_shared_connection_blocks_followu
         let mut configuration = config(&server.origin, streaming);
         configuration.timeout_ms = 150;
         let provider = Arc::new(WerkProvider::connect(configuration, None).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
         let engine = WorkerEngine::builder(provider.clone())
             .harness(werk_worker::harness::HarnessConfig {
                 coding_checks: false,
@@ -711,7 +713,6 @@ async fn timed_out_inference_is_not_retried_and_shared_connection_blocks_followu
             .build()
             .await
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         let session = engine
             .create_session(
                 AgentProfile {
@@ -766,7 +767,6 @@ async fn timed_out_inference_is_not_retried_and_shared_connection_blocks_followu
         let data = session.snapshot().await.unwrap();
         assert_eq!(data.runs[0].limits.max_retries, 2);
         assert_eq!(data.runs[0].attempts.len(), 1);
-        let other_dir = tempfile::tempdir().unwrap();
         let other_session = engine
             .create_session(
                 data.profile.clone(),
@@ -954,8 +954,8 @@ async fn explicit_http_rejection_keeps_bounded_retry_and_completed_connection_us
             .await
             .unwrap(),
     );
-    let engine = WorkerEngine::builder(provider).build().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let engine = WorkerEngine::builder(provider).build().await.unwrap();
     let session = engine
         .create_session(
             AgentProfile {
@@ -1127,6 +1127,7 @@ async fn native_discovery_then_chat_and_correct_tool_pairs() {
         provider.runtime_capabilities[0].status,
         CapabilityStatus::ExternallyManaged
     );
+    let dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(Arc::new(provider))
         .harness(werk_worker::harness::HarnessConfig {
             coding_checks: false,
@@ -1135,7 +1136,6 @@ async fn native_discovery_then_chat_and_correct_tool_pairs() {
         .build()
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let profile = AgentProfile {
         schema_version: 1,
         name: "test".into(),
@@ -1449,6 +1449,7 @@ async fn protocol_native_count_keeps_large_current_file_work_in_context() {
     let mut configuration = config(&server.origin, false);
     configuration.capabilities.context_tokens = Some(4096);
     let provider = Arc::new(WerkProvider::connect(configuration, None).await.unwrap());
+    let dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(provider.clone())
         .harness(werk_worker::harness::HarnessConfig {
             coding_checks: false,
@@ -1457,7 +1458,6 @@ async fn protocol_native_count_keeps_large_current_file_work_in_context() {
         .build()
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             AgentProfile {
@@ -1606,6 +1606,7 @@ async fn smaller_server_context_is_learned_and_rebuilt_without_identical_retry()
             .await
             .unwrap(),
     );
+    let dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(provider.clone())
         .harness(werk_worker::harness::HarnessConfig {
             coding_checks: false,
@@ -1614,7 +1615,6 @@ async fn smaller_server_context_is_learned_and_rebuilt_without_identical_retry()
         .build()
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             AgentProfile {
@@ -1767,6 +1767,7 @@ async fn coding_image_budget_uses_native_text_without_repeating_unsupported_coun
         let mut configuration = config(&server.origin, false);
         configuration.capabilities.context_tokens = Some(16384);
         let provider = Arc::new(WerkProvider::connect(configuration, None).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
         let engine = WorkerEngine::builder(provider.clone())
             .harness(werk_worker::harness::HarnessConfig {
                 coding_checks: false,
@@ -1775,7 +1776,6 @@ async fn coding_image_budget_uses_native_text_without_repeating_unsupported_coun
             .build()
             .await
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         let session = engine
             .create_session(
                 AgentProfile::bundled("coding-basic").unwrap(),
@@ -2038,6 +2038,7 @@ async fn image_inspection_keeps_file_hash_missing_file_and_listing_until_edit() 
         let mut configuration = config(&server.origin, streaming);
         configuration.capabilities.context_tokens = Some(16384);
         let provider = Arc::new(WerkProvider::connect(configuration, None).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
         let engine = WorkerEngine::builder(provider)
             .harness(werk_worker::harness::HarnessConfig {
                 coding_checks: false,
@@ -2046,7 +2047,6 @@ async fn image_inspection_keeps_file_hash_missing_file_and_listing_until_edit() 
             .build()
             .await
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("index.html"), original).unwrap();
         let session = engine
             .create_session(
@@ -2210,6 +2210,7 @@ async fn image_coding_compaction_fixture(prior_turn: bool) {
     configuration.capabilities.context_tokens = Some(16384);
     let provider = Arc::new(WerkProvider::connect(configuration, None).await.unwrap());
     // Completion gates are tested separately; this fixture isolates image compaction.
+    let dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(provider)
         .harness(werk_worker::harness::HarnessConfig {
             coding_checks: false,
@@ -2218,7 +2219,6 @@ async fn image_coding_compaction_fixture(prior_turn: bool) {
         .build()
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             AgentProfile::bundled("coding-basic").unwrap(),

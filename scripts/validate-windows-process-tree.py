@@ -658,15 +658,26 @@ class Witness:
         self.thread.join(timeout=1)
 
 
+def provisioned_cargo(manifest):
+    # The Rust root may be a verified machine installation or a local copy.
+    rust = Path(manifest["toolchain_roots"][0]).resolve(strict=True)
+    cargo = (rust / "bin" / "cargo.exe").resolve(strict=True)
+    if not cargo.is_file() or not cargo.is_relative_to(rust):
+        raise ValueError("Cargo is outside the provisioned Rust toolchain")
+    return cargo
+
+
 def suite(args, environment):
     if not args.bind_address:
         raise ValueError("--bind-address is required for the native suite")
+    cargo = provisioned_cargo(json.loads(args.manifest.read_text(encoding="utf-8")))
+    cargo_sha = digest(cargo)
     witness = Witness(args.bind_address)
     try:
         environment.update({
             "REQUIRE_WINDOWS_PROCESS_TREE": "1",
             "WW_WINDOWS_PROCESS_TREE_PROVISION": str(args.manifest),
-            "WW_WINDOWS_PROCESS_TREE_CARGO": str(args.manifest.parent / "toolchains/0/bin/cargo.exe"),
+            "WW_WINDOWS_PROCESS_TREE_CARGO": str(cargo),
             "WW_WINDOWS_PROCESS_TREE_EXTERNAL_ENDPOINT": witness.endpoint,
             "WW_WINDOWS_PROCESS_TREE_WITNESS_NONCE": witness.control_nonce,
         })
@@ -679,6 +690,8 @@ def suite(args, environment):
         command += ["--nocapture", "--test-threads=1"]
         label = "diagnostic-" + args.diagnostic if args.diagnostic else "mandatory-suite"
         result = execute(command, args.source, environment, args.evidence / (label + ".log"))
+        result["cargo_input"] = {"path": str(cargo), "sha256": cargo_sha,
+                                "after_sha256": digest(cargo) if cargo.is_file() else None}
         try:
             result["witness_finished"] = witness.finish()
         except OSError as error:
@@ -707,6 +720,7 @@ def suite(args, environment):
         result["missing_acceptance_evidence"] = [item for item in required if item not in output]
         expected_controls = ["before", "after", "finish"] if args.diagnostic in (None, "boundaries") else ["finish"]
         result["passed"] = (result["exit_code"] == 0
+                            and result["cargo_input"]["after_sha256"] == cargo_sha
                             and result["witness_finished"]
                             and result["witness_host_controls"] == expected_controls
                             and result["witness_connections"] == len(expected_controls)
@@ -806,6 +820,18 @@ def workload_verdict(calls, turn, completed, output_matches):
     return "PASS"
 
 
+def write_offline_test_sources(crate):
+    (crate / "src").mkdir()
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname="installed-offline-tree"\nversion="0.0.0"\nedition="2024"\n'
+        '[lib]\ndoctest=false\n[workspace]\n', encoding="utf-8")
+    (crate / "src/lib.rs").write_text(
+        '#[test]\nfn installed_native_test() {\n'
+        'assert_eq!(2+3,5);\n'
+        'std::fs::write("installed-profile-artifact.txt", b"INSTALLED_NATIVE_TREE_OK\\n").unwrap();\n'
+        'println!("INSTALLED_NATIVE_TREE_OK");\n}\n', encoding="utf-8")
+
+
 def installed_start(args, environment):
     if args.installed_bin is None:
         raise ValueError("--installed-bin is required for installed-start")
@@ -822,6 +848,8 @@ def installed_start(args, environment):
             "error": "Missing or different original Rust probe",
         })
         return 1
+    cargo = provisioned_cargo(manifest)
+    cargo_sha = digest(cargo)
     crate = Path(manifest["workspace"]) / ("installed-offline-cargo-" + secrets.token_hex(8))
     crate.mkdir()  # Every attempt gets a new crate with no prior outputs.
     probe = crate / "probe.exe"
@@ -832,21 +860,12 @@ def installed_start(args, environment):
     # process.run verifies text inputs of at most 1 MiB. The host independently
     # hashes the 31 MiB executable before and after the two tool invocations.
     (crate / "probe.sha256").write_text(ORIGINAL_PROBE_SHA256 + "  probe.exe\n", encoding="ascii")
-    (crate / "src").mkdir()
+    write_offline_test_sources(crate)
     (crate / ".cargo").mkdir()
     linker = Path(manifest["toolchain_roots"][1]) / "link.exe"
     (crate / ".cargo/config.toml").write_text(
         "[target.x86_64-pc-windows-msvc]\nlinker = " + json.dumps(str(linker)) + "\n",
         encoding="utf-8")
-    (crate / "Cargo.toml").write_text(
-        '[package]\nname="installed-offline-tree"\nversion="0.0.0"\nedition="2024"\n'
-        '[lib]\ndoctest=false\n[workspace]\n', encoding="utf-8")
-    (crate / "src/lib.rs").write_text(
-        '#[test]\nfn installed_native_test() {\n'
-        'assert_eq!(2+3,5);\n'
-        'std::fs::write("installed-profile-artifact.txt", b"INSTALLED_NATIVE_TREE_OK\\n").unwrap();\n'
-        'println!("INSTALLED_NATIVE_TREE_OK");\n}\n', encoding="utf-8")
-    cargo = Path(manifest["toolchain_roots"][0]) / "bin/cargo.exe"
     script = args.evidence / "installed-start-script.json"
     criteria = ["The original Rust probe lists all eight expected tests",
                 "The provisioned offline Cargo test exits zero",
@@ -937,6 +956,8 @@ def installed_start(args, environment):
                              "staged_path": str(probe),
                              "after_sha256": digest(probe) if probe.is_file() else None}
     result["qualified_invocation_count"] = sum(status == "PASS" for status in result["workloads"].values())
+    result["cargo_input"] = {"path": str(cargo), "sha256": cargo_sha,
+                            "after_sha256": digest(cargo) if cargo.is_file() else None}
     artifact = crate / "installed-profile-artifact.txt"
     executables = (crate / "target/debug/deps").glob("installed_offline_tree-*.exe")
     result["windows_artifacts"] = [{"path": str(path), "sha256": digest(path)}
@@ -944,6 +965,7 @@ def installed_start(args, environment):
     result["passed"] = (result["exit_code"] == 0 and "store_error" not in result and len(calls) == 2
                          and result["qualified_invocation_count"] == 2
                          and result["probe_input"]["after_sha256"] == ORIGINAL_PROBE_SHA256
+                         and result["cargo_input"]["after_sha256"] == cargo_sha
                          and artifact.is_file() and artifact.read_bytes() == b"INSTALLED_NATIVE_TREE_OK\n"
                          and len(result["windows_artifacts"]) == 1
                          and not (args.manifest.parent / "incomplete-run.json").exists())
@@ -1023,60 +1045,29 @@ def inspect_native_host():
     result = {"token": token, "windows_build": version.build, "ubr": revision,
               "workstation": version.product_type == 1, "platform": sysconfig.get_platform(),
               "process_machine": process_machine.value, "native_machine": native_machine.value}
-    # ABI from Microsoft MXC 51805f40, common/secenv.rs. The version call
-    # writes a one-byte BOOLEAN and the feature call writes a UINT64.
-    psec = {"supports_required_policy": False}
-    try:
-        system = ctypes.create_unicode_buffer(32768)
-        length = executor.kernel.GetSystemWindowsDirectoryW(system, len(system))
-        if not 0 < length < len(system):
-            raise RuntimeError("Cannot resolve the system Windows directory")
-        dll = Path(system.value) / "System32" / "processmodel.dll"
-        api = ctypes.WinDLL(str(dll), winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
-        for name in ("CreateProcessSecurityEnvironment", "CloseProcessSecurityEnvironment"):
-            getattr(api, name)
-        query = api.QueryProcessSecurityEnvironmentSupport
-        query.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
-        query.restype = ctypes.c_int32
-        supported = api.IsProcessSecurityEnvironmentVersionSupported
-        supported.argtypes = [wintypes.DWORD, ctypes.POINTER(ctypes.c_ubyte),
-                              ctypes.POINTER(wintypes.DWORD)]
-        supported.restype = ctypes.c_int32
-        flags, available, minor = ctypes.c_uint64(), ctypes.c_ubyte(), wintypes.DWORD()
-        features_hr = query(ctypes.byref(flags))
-        version_hr = supported(1, ctypes.byref(available), ctypes.byref(minor))
-        psec.update({"module": str(dll), "module_sha256": digest(dll),
-                     "features_hresult": features_hr, "version_hresult": version_hr,
-                     "v1_minor": minor.value if version_hr == 0 and available.value else None,
-                     "flags": flags.value if features_hr == 0 else None})
-        psec["supports_required_policy"] = (psec["v1_minor"] is not None and psec["v1_minor"] >= 1
-                                            and features_hr == 0 and flags.value & 0x9 == 0x9)
-    except (OSError, AttributeError, RuntimeError) as error:
-        psec["error"] = str(error)
-    print(json.dumps(dict(result, psec=psec)))
+    print(json.dumps(result))
     return 0
 
 
-def is_psec_qualification_host(host):
+def is_windows11_x64_host(host):
     # IMAGE_FILE_MACHINE_AMD64, with no emulation in the calling process.
     return (host["workstation"] and host["windows_build"] >= 22000
-            and host["native_machine"] == 0x8664 and host["process_machine"] == 0
-            and host["psec"]["supports_required_policy"])
+            and host["native_machine"] == 0x8664 and host["process_machine"] == 0)
 
 
 def preflight(arguments):
     import sys
     parser = argparse.ArgumentParser(description="Check the ordinary Windows acceptance host")
     parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--require-psec", action="store_true",
-                        help="Require Windows 11 x64 and PSEC 1.1 filesystem deny and ingress")
+    parser.add_argument("--require-windows11-x64", action="store_true",
+                        help="Require a native Windows 11 x64 workstation")
     args = parser.parse_args(arguments)
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=False)
     log = evidence / "host.log"
     command = [sys.executable, "-I", str(Path(__file__).resolve()), "--inspect-native-host"]
     receipt = execute(command, evidence, os.environ.copy(), log)
-    result = {"launch": receipt, "require_psec": args.require_psec}
+    result = {"launch": receipt, "require_windows11_x64": args.require_windows11_x64}
     try:
         if receipt["exit_code"] != 0:
             raise RuntimeError(receipt["native_host_token"].get("error")
@@ -1087,8 +1078,8 @@ def preflight(arguments):
         WindowsHostExecution.verify_medium(host["token"], expected)
         if host["token"]["authentication_id"] != expected["authentication_id"]:
             raise RuntimeError("Preflight child logon differs from the verified host logon")
-        if args.require_psec and not is_psec_qualification_host(host):
-            raise RuntimeError("Windows 11 x64 and PSEC 1.1 filesystem deny and ingress are required")
+        if args.require_windows11_x64 and not is_windows11_x64_host(host):
+            raise RuntimeError("A native Windows 11 x64 workstation is required")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         result.update(status="INFRASTRUCTURE_BLOCKED", error=str(error))
     else:
@@ -1107,10 +1098,11 @@ def prepared_manifests(manifests, token, installed_runner):
         path = path.resolve(strict=True)
         data = path.read_bytes()
         manifest = json.loads(data)
+        # The sandbox is bound to the Windows user, not to one sign-in session; the manifest's
+        # session_id is informational (the live session is checked by verify_medium above).
         if (manifest["host_sid"] != token["user_sid"]
-                or type(manifest["session_id"]) is not int
-                or manifest["session_id"] != token["session_id"]):
-            raise ValueError(f"Prepared host SID or Windows session mismatch: {path}")
+                or type(manifest["session_id"]) is not int):
+            raise ValueError(f"Prepared host SID mismatch: {path}")
         workspace = Path(manifest["workspace"])
         runner = Path(manifest["runner"])
         if not workspace.is_absolute() or not runner.is_absolute():

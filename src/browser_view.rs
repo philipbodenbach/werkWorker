@@ -47,6 +47,25 @@ async fn respond(
     socket.write_all(body).await?;
     socket.shutdown().await
 }
+/// Answer 431 and wait for the client to finish sending. Closing a socket that
+/// still has unread request bytes makes Windows reset the connection, which
+/// discards the response before the client reads it; draining (bounded in bytes
+/// and time) lets every platform deliver the explanation.
+async fn reject_oversized_headers(socket: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    respond(socket, 431, "text/plain; charset=utf-8", b"Request headers too large. Open the panel in a private window or clear cookies for 127.0.0.1.").await?;
+    let mut discarded = 0usize;
+    let mut sink = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while discarded < 4 * 1024 * 1024 {
+            match socket.read(&mut sink).await {
+                Ok(n) if n > 0 => discarded += n,
+                _ => break,
+            }
+        }
+    })
+    .await;
+    Ok(())
+}
 pub(crate) struct BrowserView {
     pub url: String,
     frame: Arc<Mutex<Frame>>,
@@ -92,9 +111,9 @@ impl BrowserView {
                             let header_end=loop {
                                 if let Some(pos)=bytes.windows(4).position(|b|b==b"\r\n\r\n"){
                                     if pos+4<=MAX_HEADER_BYTES{break pos+4;}
-                                    return respond(&mut socket,431,"text/plain; charset=utf-8",b"Request headers too large. Open the panel in a private window or clear cookies for 127.0.0.1.").await;
+                                    return reject_oversized_headers(&mut socket).await;
                                 }
-                                if bytes.len()>=MAX_HEADER_BYTES{return respond(&mut socket,431,"text/plain; charset=utf-8",b"Request headers too large. Open the panel in a private window or clear cookies for 127.0.0.1.").await;}
+                                if bytes.len()>=MAX_HEADER_BYTES{return reject_oversized_headers(&mut socket).await;}
                                 let n=socket.read(&mut buffer).await?;if n==0{return Ok(());}bytes.extend_from_slice(&buffer[..n]);
                             };
                             let header=String::from_utf8_lossy(&bytes[..header_end]).to_string();

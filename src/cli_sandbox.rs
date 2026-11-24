@@ -1,0 +1,1688 @@
+//! Plain-language rendering of sandbox state: the `ww sandbox doctor` summary, the TUI Sandbox
+//! tab, the boundary line in process approvals and the per-run sandbox receipt line.
+//!
+//! The rendering functions are pure (JSON in, text out) so they can be snapshot tested.
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::Instant,
+};
+use werk_worker::{error_guide, runtime::Sandbox};
+
+const GIB: u64 = 1 << 30;
+const MIB: u64 = 1 << 20;
+const KIB: u64 = 1 << 10;
+const RECEIPT_FILE: &str = "incomplete-run.json";
+
+static HOST_SANDBOX: OnceLock<Sandbox> = OnceLock::new();
+static OUTSIDE_TREE_WORKSPACE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Remember that a saved process-tree profile exists for another workspace than the current
+/// one, so doctor, the Sandbox tab and approvals can say which profile is active.
+pub fn set_outside_tree_workspace(provisioned: Option<PathBuf>) {
+    let _ = OUTSIDE_TREE_WORKSPACE.set(provisioned);
+}
+
+fn outside_tree_workspace() -> Option<PathBuf> {
+    OUTSIDE_TREE_WORKSPACE.get().cloned().flatten()
+}
+
+/// True when a Windows process-tree profile applies to the current workspace.
+pub fn tree_profile_active() -> bool {
+    host_sandbox().native.windows_process_tree.is_some()
+}
+
+/// Remember the sandbox the host was started with so the TUI can describe it.
+pub fn set_host_sandbox(sandbox: &Sandbox) {
+    let _ = HOST_SANDBOX.set(sandbox.clone());
+}
+
+fn host_sandbox() -> Sandbox {
+    HOST_SANDBOX.get().cloned().unwrap_or_default()
+}
+
+/// Host facts that the doctor JSON does not contain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DoctorContext {
+    /// `std::env::consts::OS`.
+    pub platform: String,
+    /// Windows process tree selected: path of its provisioning manifest.
+    pub manifest: Option<PathBuf>,
+    pub manifest_exists: bool,
+    /// `incomplete-run.json` next to the manifest.
+    pub receipt_exists: bool,
+    /// A saved process-tree profile exists, but for this other workspace; the default
+    /// single-process profile is active here.
+    pub outside_tree_workspace: Option<PathBuf>,
+    /// Attached project folders: (folder, state such as "attached" or "drift", detail).
+    pub attachments: Vec<(PathBuf, String, String)>,
+    /// Per attached folder: repository metadata the sandbox created (left as it is) or a note
+    /// that the check could not finish.
+    pub sandbox_owned_metadata: Vec<(PathBuf, Vec<String>)>,
+    /// What the user's git config (system and global `safe.directory`) trusts of the attached
+    /// folders: repositories the sandbox owns there are then not inert for git. Only looked up
+    /// when folders are attached.
+    pub git_trust: GitTrust,
+}
+
+/// `safe.directory` as it concerns attached folders: everything (`*`), or these folders (an
+/// entry naming the folder, a folder inside it, or a `/*` prefix above it).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitTrust {
+    pub every: bool,
+    pub folders: Vec<PathBuf>,
+}
+
+/// A path as git compares `safe.directory` on Windows: forward slashes, no trailing slash, no
+/// `\\?\` prefix, case-insensitive.
+fn git_path_key(text: &str) -> String {
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    text.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// Reads `git config --get-all safe.directory` output (system first, then global, as git
+/// does; an empty value resets the list) against the attached folders.
+pub fn safe_directory_trust(values: &str, folders: &[PathBuf]) -> GitTrust {
+    let mut every = false;
+    let mut entries: Vec<String> = Vec::new();
+    for value in values.lines().map(str::trim) {
+        match value {
+            "" => {
+                every = false;
+                entries.clear();
+            }
+            "*" => every = true,
+            entry => entries.push(entry.to_owned()),
+        }
+    }
+    let covered = |folder: &Path| {
+        let key = git_path_key(&folder.to_string_lossy());
+        entries.iter().any(|entry| {
+            if let Some(prefix) = entry.strip_suffix("/*") {
+                let prefix = git_path_key(prefix);
+                // Above the folder, or inside it (repositories there are trusted).
+                key == prefix
+                    || key.starts_with(&format!("{prefix}/"))
+                    || prefix.starts_with(&format!("{key}/"))
+            } else {
+                let entry = git_path_key(entry);
+                // The folder itself, or a repository inside it.
+                entry == key || entry.starts_with(&format!("{key}/"))
+            }
+        })
+    };
+    GitTrust {
+        every,
+        folders: folders.iter().filter(|f| covered(f)).cloned().collect(),
+    }
+}
+
+/// `git config <scope> --get-all safe.directory` for the system and the global config, run as
+/// the user, read-only, from a neutral folder with discovery fenced (`GIT_CEILING_DIRECTORIES`),
+/// output read on its own thread, at most 3 s in all. No git, a failure or a timeout: `None`.
+#[cfg(windows)]
+fn safe_directory_values() -> Option<String> {
+    safe_directory_values_with(&[])
+}
+
+/// [`safe_directory_values`] with extra environment for git (tests point it at a config file).
+#[cfg(windows)]
+fn safe_directory_values_with(env: &[(&str, &std::ffi::OsStr)]) -> Option<String> {
+    let neutral = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut all = String::new();
+    for scope in ["--system", "--global"] {
+        // `--includes` follows include files; `--type=path` expands `~/` and `%(prefix)/` the
+        // way git does before it compares. A value git cannot expand (`~nosuchuser/x`) makes it
+        // fail and print nothing, so the scope is then read again without expanding: a `*`
+        // there must still be seen.
+        let typed = run_git(
+            &[scope, "--includes", "--type=path"],
+            env,
+            &neutral,
+            deadline,
+        )?;
+        let text = match typed {
+            (Some(0 | 1), text) => text,
+            _ => run_git(&[scope, "--includes"], env, &neutral, deadline)?.1,
+        };
+        all.push_str(&text);
+        if !all.is_empty() && !all.ends_with('\n') {
+            all.push('\n');
+        }
+    }
+    Some(all)
+}
+
+/// One `git config <args> --get-all safe.directory` call: (exit code, output). `None`: no git,
+/// or the deadline passed (the child is then killed).
+#[cfg(windows)]
+fn run_git(
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+    neutral: &Path,
+    deadline: std::time::Instant,
+) -> Option<(Option<i32>, String)> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new("git")
+        .arg("config")
+        .args(args)
+        .args(["--get-all", "safe.directory"])
+        .current_dir(neutral)
+        .env("GIT_CEILING_DIRECTORIES", neutral)
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = send.send(out.read_to_string(&mut text).map(|_| text));
+    });
+    let text = receive
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .ok()
+        .and_then(std::result::Result::ok);
+    let Some(text) = text else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some((status.code(), text)),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Timed out, or its state cannot be read: never left running.
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+#[cfg(not(windows))]
+fn safe_directory_values() -> Option<String> {
+    None
+}
+
+fn git_trust_of(attachments: &[(PathBuf, String, String)]) -> GitTrust {
+    if attachments.is_empty() {
+        return GitTrust::default();
+    }
+    let folders: Vec<PathBuf> = attachments.iter().map(|(f, _, _)| f.clone()).collect();
+    safe_directory_values().map_or_else(GitTrust::default, |values| {
+        safe_directory_trust(&values, &folders)
+    })
+}
+
+/// [`context_for`] off the async threads: it scans attached folders (bounded, but disk work).
+pub async fn context_for_blocking(sandbox: &Sandbox) -> DoctorContext {
+    let sandbox = sandbox.clone();
+    tokio::task::spawn_blocking(move || context_for(&sandbox))
+        .await
+        .unwrap_or_default()
+}
+
+/// Collect the host facts for `sandbox`; reads the manifest and scans attached folders.
+pub fn context_for(sandbox: &Sandbox) -> DoctorContext {
+    let manifest = sandbox
+        .native
+        .windows_process_tree
+        .as_ref()
+        .map(|tree| tree.provisioning.clone());
+    let attachments = attachments_of(manifest.as_deref());
+    let manifest_for_scan = manifest.clone();
+    DoctorContext {
+        platform: std::env::consts::OS.into(),
+        manifest_exists: manifest.as_deref().is_some_and(Path::exists),
+        receipt_exists: manifest
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|dir| dir.join(RECEIPT_FILE).exists()),
+        manifest,
+        outside_tree_workspace: outside_tree_workspace(),
+        sandbox_owned_metadata: sandbox_owned_metadata_of(manifest_for_scan.as_deref()),
+        git_trust: git_trust_of(&attachments),
+        attachments,
+    }
+}
+
+/// Verified state of each attached folder (read-only; empty off Windows).
+#[cfg(windows)]
+fn attachments_of(manifest: Option<&Path>) -> Vec<(PathBuf, String, String)> {
+    manifest
+        .filter(|m| m.is_file())
+        .map(|m| {
+            werk_worker::runtime::windows_provision::list_attachments(m)
+                .into_iter()
+                .map(|i| (i.path, i.health.label().to_owned(), i.detail))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+#[cfg(not(windows))]
+fn attachments_of(_: Option<&Path>) -> Vec<(PathBuf, String, String)> {
+    Vec::new()
+}
+
+/// Repository metadata owned by the sandbox account inside attached folders (bounded scan).
+#[cfg(windows)]
+fn sandbox_owned_metadata_of(manifest: Option<&Path>) -> Vec<(PathBuf, Vec<String>)> {
+    manifest
+        .filter(|m| m.is_file())
+        .map(werk_worker::runtime::windows_provision::sandbox_owned_metadata)
+        .unwrap_or_default()
+}
+#[cfg(not(windows))]
+fn sandbox_owned_metadata_of(_: Option<&Path>) -> Vec<(PathBuf, Vec<String>)> {
+    Vec::new()
+}
+
+/// Why a provisioning is refused for another Windows account. Any sign-in session of the user
+/// who set the sandbox up may use it; no other Windows user may.
+pub const USER_MISMATCH_HELP: &str = "Why: the sandbox belongs to the Windows user who set it up, and any sign-in session of that user (console, remote, user switching) may use it, but no other Windows user can. Next step: sign in as the user who ran `ww sandbox setup`, or run `ww sandbox remove` and then `ww sandbox setup` as this user.";
+
+/// The launch-time check names the user mismatch in its error text.
+pub fn is_user_mismatch(detail: &str) -> bool {
+    detail.contains("different Windows user")
+}
+
+pub fn process_available(report: &Value) -> bool {
+    report["capabilities"]["process"]["available"] == true
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    let (value, unit) = if bytes >= GIB {
+        (bytes as f64 / GIB as f64, "GiB")
+    } else if bytes >= MIB {
+        (bytes as f64 / MIB as f64, "MiB")
+    } else if bytes >= KIB {
+        (bytes as f64 / KIB as f64, "KiB")
+    } else {
+        return format!("{bytes} B");
+    };
+    if (value - value.round()).abs() < 0.05 {
+        format!("{} {unit}", value.round() as u64)
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
+pub fn human_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else if ms < 60_000 {
+        let seconds = ms as f64 / 1000.0;
+        if ms.is_multiple_of(1000) {
+            format!("{} s", ms / 1000)
+        } else {
+            format!("{seconds:.1} s")
+        }
+    } else {
+        let total = (ms + 500) / 1000;
+        let (minutes, seconds) = (total / 60, total % 60);
+        if seconds == 0 {
+            format!("{minutes} min")
+        } else {
+            format!("{minutes} min {seconds} s")
+        }
+    }
+}
+
+fn profile_label(backend: &str, platform: &str) -> String {
+    match backend {
+        "windows-account-job-tree" => {
+            "Windows process tree (dedicated sandbox account; a whole program tree per run)".into()
+        }
+        "windows-lpac-job" | "windows-lpac" => {
+            "Windows restricted app container (one program per run)".into()
+        }
+        "bubblewrap" => "Linux bubblewrap (isolated namespaces)".into(),
+        "seatbelt-single-process" | "macos-seatbelt" => {
+            "macOS sandbox (one program per run)".into()
+        }
+        "" => match platform {
+            "windows" => "Windows sandbox (not running)".into(),
+            "linux" => "Linux bubblewrap (not running)".into(),
+            "macos" => "macOS sandbox (not running)".into(),
+            _ => "No sandbox backend on this system".into(),
+        },
+        other => other.into(),
+    }
+}
+
+/// Whether programs of a backend can reach the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkState {
+    Blocked,
+    Open,
+    Unknown,
+    /// Only approved hosts, through the local allowlist proxy; the number of approved hosts.
+    Proxy(u64),
+}
+
+/// Network state from a sandbox descriptor (doctor `capabilities.process.contract` or an
+/// approval's `arguments.sandbox`). An explicit `network` field wins: `false`, `"denied"`,
+/// `"no-capabilities"` and `"blocked"` mean blocked; `true`, `"allowed"` and `"open"` mean
+/// open. Descriptors without such a field are mapped by backend only where the descriptor
+/// itself documents enforcement: the Windows process tree's raw descriptor (as returned by
+/// its doctor) has no `network` field but carries `network_enforcement` (zero-capability
+/// AppContainer plus account-scoped WFP filters). Everything else is `Unknown`, never
+/// "not blocked".
+pub fn network_state(descriptor: &Value) -> NetworkState {
+    match &descriptor["network"] {
+        Value::Bool(false) => return NetworkState::Blocked,
+        Value::Bool(true) => return NetworkState::Open,
+        Value::String(text) => match text.as_str() {
+            "denied" | "no-capabilities" | "blocked" => return NetworkState::Blocked,
+            "allowed" | "open" => return NetworkState::Open,
+            "proxy" => {
+                return NetworkState::Proxy(
+                    descriptor["network_proxy"]["hosts"].as_u64().unwrap_or(0),
+                );
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    if descriptor["backend"] == "windows-account-job-tree"
+        && descriptor["network_enforcement"].is_string()
+    {
+        return NetworkState::Blocked;
+    }
+    NetworkState::Unknown
+}
+
+fn plural(n: u64) -> &'static str {
+    if n == 1 { "process" } else { "processes" }
+}
+
+fn limit_u64(source: &Value, key: &str) -> Option<u64> {
+    source.get(key).and_then(Value::as_u64)
+}
+
+fn limits_line(limits: &Value, processes: Option<u64>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(n) = processes.or_else(|| limit_u64(limits, "processes")) {
+        parts.push(format!("up to {n} {}", plural(n)));
+    }
+    if let Some(n) = limit_u64(limits, "memory_bytes") {
+        parts.push(format!("{} memory", human_bytes(n)));
+    }
+    if let Some(n) = limit_u64(limits, "cpu_seconds") {
+        parts.push(format!("{} CPU time", human_ms(n.saturating_mul(1000))));
+    }
+    if let Some(n) = limit_u64(limits, "timeout_ms") {
+        parts.push(format!("{} wall time", human_ms(n)));
+    }
+    if let Some(n) = limit_u64(limits, "output_bytes") {
+        parts.push(format!("{} output per stream", human_bytes(n)));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+struct Problem {
+    area: &'static str,
+    code: String,
+    detail: String,
+}
+
+fn error_of(capability: &Value) -> Option<(String, String)> {
+    let error = capability.get("error")?;
+    Some((
+        error["code"]
+            .as_str()
+            .unwrap_or("sandbox_unavailable")
+            .into(),
+        error["message"].as_str().unwrap_or_default().into(),
+    ))
+}
+
+/// Calm, short summary of a `Sandbox::doctor()` report. Identifiers such as account and
+/// container SIDs appear only with `verbose`.
+pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> String {
+    let process = &report["capabilities"]["process"];
+    let files = &report["capabilities"]["files"];
+    let contract = &process["contract"];
+    let ready = process_available(report);
+    let backend = contract["backend"].as_str().unwrap_or("");
+    let tree = backend == "windows-account-job-tree" || ctx.manifest.is_some();
+    let mut problems = Vec::new();
+    if let Some((code, detail)) = error_of(process) {
+        problems.push(Problem {
+            area: "Processes",
+            code,
+            detail,
+        });
+    } else if !ready {
+        problems.push(Problem {
+            area: "Processes",
+            code: "sandbox_unavailable".into(),
+            detail: String::new(),
+        });
+    }
+    if let Some((code, detail)) = error_of(files) {
+        problems.push(Problem {
+            area: "Files",
+            code,
+            detail,
+        });
+    }
+    if tree && ctx.manifest.is_some() && !ctx.manifest_exists {
+        problems.push(Problem {
+            area: "Setup",
+            code: "sandbox_unavailable".into(),
+            detail: "The provisioning manifest does not exist.".into(),
+        });
+    }
+    if ctx.receipt_exists {
+        problems.push(Problem {
+            area: "Cleanup",
+            code: "cleanup_required".into(),
+            detail: "A crash receipt from an unfinished run is present.".into(),
+        });
+    }
+
+    let mut out = String::new();
+    out.push_str(if ready && problems.is_empty() {
+        "Sandbox: ready\n"
+    } else if ready {
+        "Sandbox: ready, with open issues\n"
+    } else {
+        "Sandbox: process tools are NOT available\n"
+    });
+    out.push_str(&format!(
+        "\nProfile\n  {}\n",
+        profile_label(backend, &ctx.platform)
+    ));
+
+    out.push_str("\nFiles\n");
+    if ready || files["available"] == true {
+        out.push_str(
+            "  Programs can write only in the workspace and their private temp folder.\n  Everything else is blocked.\n",
+        );
+    } else {
+        out.push_str("  Not checked: workspace files could not be verified.\n");
+    }
+
+    out.push_str("\nNetwork\n");
+    if ready {
+        let text = match network_state(contract) {
+            NetworkState::Blocked => "  Blocked for programs started by the agent.\n".to_owned(),
+            NetworkState::Open => "  NOT blocked by this profile.\n".to_owned(),
+            NetworkState::Unknown => {
+                "  Unknown: the report does not say whether network access is blocked.\n".to_owned()
+            }
+            NetworkState::Proxy(hosts) => format!(
+                "  Network: only approved hosts through the local proxy ({hosts} {} approved).\n  Everything else stays blocked.\n",
+                if hosts == 1 { "host" } else { "hosts" }
+            ),
+        };
+        out.push_str(&text);
+        if contract["network_proxy"].is_object() && contract["network"] == false {
+            out.push_str(
+                "  A local proxy is set up for approved hosts (git, pip), but none is approved yet.\n  Approve one with: ww sandbox net allow <host>\n",
+            );
+        }
+    } else {
+        out.push_str("  Not checked until the sandbox works. Process tools stay off.\n");
+    }
+
+    out.push_str("\nProcesses and limits\n");
+    let processes = contract["effective_process_limit"].as_u64();
+    match limits_line(&report["resource_limits"], processes) {
+        Some(line) => out.push_str(&format!("  {line}\n")),
+        None => out.push_str("  No limits reported.\n"),
+    }
+
+    out.push_str("\nSetup\n");
+    if let Some(manifest) = &ctx.manifest {
+        out.push_str(&format!(
+            "  Provisioned: {}\n  Manifest: {}\n  Unfinished-run receipt: {}\n",
+            if ctx.manifest_exists { "yes" } else { "no" },
+            manifest.display(),
+            if ctx.receipt_exists {
+                "PRESENT (blocks new runs)"
+            } else {
+                "none"
+            }
+        ));
+        for (folder, state, detail) in &ctx.attachments {
+            out.push_str(&format!(
+                "  Attached folder: {} - {state}{}\n",
+                folder.display(),
+                if state == "attached" {
+                    String::new()
+                } else {
+                    format!(" ({detail})")
+                }
+            ));
+        }
+        for (folder, paths) in &ctx.sandbox_owned_metadata {
+            out.push_str(&format!(
+                "  Attached folder {}: repository metadata made by the sandbox (left as it is; review it before trusting it):\n",
+                folder.display()
+            ));
+            for path in paths {
+                out.push_str(&format!("    {path}\n"));
+            }
+        }
+        if ctx.git_trust.every && !ctx.attachments.is_empty() {
+            out.push_str("  Warning: your git config trusts every folder (`safe.directory = *`), so repositories the sandbox made in attached folders are NOT inert for your git. Remove that entry (`git config --global --edit`, or the system config as administrator).\n");
+        }
+        if !ctx.git_trust.folders.is_empty() && !ctx.attachments.is_empty() {
+            let named: Vec<String> = ctx
+                .git_trust
+                .folders
+                .iter()
+                .map(|f| f.display().to_string())
+                .collect();
+            out.push_str(&format!(
+                "  Warning: your git config trusts attached folders by name (`safe.directory`): {}. Repositories the sandbox made there are NOT inert for your git. Remove those entries (`git config --global --edit`, or the system config as administrator).\n",
+                named.join(", ")
+            ));
+        }
+    } else if let Some(workspace) = &ctx.outside_tree_workspace {
+        out.push_str(&format!(
+            "  Active here: single-process profile.\n  The process tree profile is set up only for {}.\n  To use it, run ww with --workspace \"{}\" (or pass --native-sandbox-config).\n",
+            workspace.display(),
+            workspace.display()
+        ));
+    } else if ctx.platform == "windows" {
+        out.push_str(
+            "  Single-process profile; no provisioning needed.\n  Process tree not configured (run `ww sandbox setup`, or see --native-sandbox-config).\n",
+        );
+    } else {
+        out.push_str("  No provisioning needed on this system.\n");
+    }
+
+    if !problems.is_empty() {
+        out.push_str("\nProblems\n");
+        for problem in &problems {
+            let guide = error_guide::guide(&problem.code);
+            out.push_str(&format!(
+                "  {}: {} [{}]\n",
+                problem.area, guide.title, problem.code
+            ));
+            out.push_str(&format!("    Next step: {}\n", guide.next_step));
+            if is_user_mismatch(&problem.detail) {
+                out.push_str(&format!("    {USER_MISMATCH_HELP}\n"));
+            }
+            if verbose && !problem.detail.is_empty() {
+                out.push_str(&format!("    Details: {}\n", problem.detail));
+            }
+        }
+    }
+
+    if verbose && contract.is_object() {
+        out.push_str("\nDetails\n");
+        for (label, key) in [
+            ("Sandbox account", "account_sid"),
+            ("App container", "appcontainer_sid"),
+            ("Workspace", "workspace"),
+            ("Private temp", "temporary"),
+            ("Runner", "runner"),
+            ("Network enforcement", "network_enforcement"),
+        ] {
+            if let Some(text) = contract[key].as_str() {
+                out.push_str(&format!("  {label}: {text}\n"));
+            }
+        }
+        if let Some(roots) = contract["toolchains"].as_array() {
+            for root in roots.iter().filter_map(Value::as_str) {
+                out.push_str(&format!("  Toolchain root: {root}\n"));
+            }
+        }
+    }
+    if !verbose {
+        out.push_str("\nUse --verbose for identifiers or --json for the full report.\n");
+    }
+    out.truncate(out.trim_end().len());
+    out.push('\n');
+    out
+}
+
+/// One line for the approval prompt of process tools, from the prepared sandbox description
+/// (`arguments.sandbox` of the approval request).
+pub fn boundary_line(sandbox: &Value) -> Option<String> {
+    let backend = sandbox["backend"].as_str()?;
+    let who = match backend {
+        "windows-account-job-tree" => "Runs as sandbox account",
+        "windows-lpac-job" | "windows-lpac" => "Runs in a restricted app container",
+        "bubblewrap" => "Runs in an isolated sandbox",
+        "seatbelt-single-process" | "macos-seatbelt" => "Runs in a macOS sandbox",
+        _ => "Runs in the sandbox",
+    };
+    let mut parts = vec![who.to_string()];
+    parts.push(match network_state(sandbox) {
+        NetworkState::Blocked => "no network".to_owned(),
+        NetworkState::Open => "network NOT blocked".to_owned(),
+        NetworkState::Unknown => "network unknown".to_owned(),
+        NetworkState::Proxy(hosts) => format!(
+            "Network: only approved hosts through the local proxy ({hosts} {} approved)",
+            if hosts == 1 { "host" } else { "hosts" }
+        ),
+    });
+    let limits = &sandbox["limits"];
+    if let Some(n) = sandbox["effective_process_limit"]
+        .as_u64()
+        .or_else(|| limit_u64(limits, "processes"))
+    {
+        parts.push(format!("max {n} {}", plural(n)));
+    }
+    if let Some(n) = limit_u64(limits, "memory_bytes") {
+        parts.push(human_bytes(n));
+    }
+    if let Some(n) = limit_u64(limits, "timeout_ms") {
+        parts.push(human_ms(n));
+    }
+    if sandbox["workspace_attached"] == true {
+        // An attached project folder is the user's real checkout: say so plainly.
+        let mut denied: Vec<String> = sandbox["workspace_denied_dirs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        denied.extend([".env*", "*.pem", "*.key"].map(String::from));
+        parts.push(format!(
+            "Can modify and delete files in this folder; denied: {} ...",
+            denied.join(", ")
+        ));
+    }
+    if backend != "windows-account-job-tree"
+        && let Some(workspace) = outside_tree_workspace()
+    {
+        parts.push(format!(
+            "single-process profile; the process tree is set up only for {}",
+            workspace.display()
+        ));
+    }
+    Some(parts.join(crate::cli_console::sep()))
+}
+
+/// One line for `data.sandbox_receipt` (schema 1). Unknown schemas and missing receipts
+/// render nothing; absent optional fields are omitted.
+pub fn receipt_line(data: &Value) -> Option<String> {
+    let mut line = receipt_line_with(data, &werk_worker::runtime::network_notes::lookup)?;
+    // Host-side notes of the launch scan of an attached folder (looked up locally by id).
+    for note in data["attach_note"]
+        .as_str()
+        .and_then(werk_worker::runtime::attach_notes::lookup)
+        .unwrap_or_default()
+    {
+        line.push_str("\n  ");
+        line.push_str(&note);
+    }
+    Some(line)
+}
+
+/// [`receipt_line`] with the local lookup of denied hosts injected (tests).
+fn receipt_line_with(
+    data: &Value,
+    denied_hosts: &dyn Fn(&str) -> Option<Vec<werk_worker::runtime::network_notes::NoteHost>>,
+) -> Option<String> {
+    let receipt = data.get("sandbox_receipt")?;
+    if receipt["schema"] != 1 {
+        return None;
+    }
+    let backend = match receipt["backend"].as_str()? {
+        "windows-account-job-tree" => "process tree".to_string(),
+        "windows-lpac-job" | "windows-lpac" => "app container".into(),
+        "bubblewrap" => "bubblewrap".into(),
+        "seatbelt-single-process" | "macos-seatbelt" => "macOS sandbox".into(),
+        other => other.into(),
+    };
+    let mut parts = vec![backend];
+    if let Some(ms) = receipt["duration_ms"].as_u64() {
+        parts.push(human_ms(ms));
+    }
+    let limit = match receipt["limit"].as_str() {
+        Some("process") => Some("process limit"),
+        Some("memory") => Some("memory limit"),
+        Some("cpu") => Some("CPU time limit"),
+        Some("output") => Some("output limit"),
+        _ => None,
+    };
+    match (receipt["exit_class"].as_str(), limit) {
+        (_, Some(limit)) => parts.push(format!("stopped at {limit}")),
+        (Some("zero"), _) => parts.push("exit 0".into()),
+        (Some("nonzero"), _) => parts.push("non-zero exit".into()),
+        (Some("timeout"), _) => parts.push("timed out".into()),
+        (Some("cancelled"), _) => parts.push("cancelled".into()),
+        (Some("start_failed"), _) => parts.push("could not start".into()),
+        _ => {}
+    }
+    if let Some(n) = receipt["total_processes"].as_u64() {
+        parts.push(format!(
+            "{n} {}",
+            if n == 1 { "process" } else { "processes" }
+        ));
+    }
+    match receipt["cleanup_confirmed"].as_bool() {
+        Some(true) => parts.push("cleaned up".into()),
+        Some(false) => parts.push("cleanup not confirmed".into()),
+        None => {}
+    }
+    let hosts = data["net_note"]
+        .as_str()
+        .and_then(denied_hosts)
+        .unwrap_or_default();
+    if let Some(part) = network_part(data, &hosts) {
+        parts.push(part);
+    }
+    let mut line = format!("sandbox: {}", parts.join(crate::cli_console::sep()));
+    for note in network_notes(data, &hosts) {
+        line.push_str("\n  ");
+        line.push_str(&note);
+    }
+    Some(line)
+}
+
+/// Denied host names listed in a receipt.
+const MAX_DENIED_SHOWN: usize = 16;
+
+/// `network: N allowed · M denied hosts`, only for a run that was offered the proxy. M counts
+/// the distinct denied hosts when the local list is present, otherwise denied connections.
+fn network_part(
+    data: &Value,
+    hosts: &[werk_worker::runtime::network_notes::NoteHost],
+) -> Option<String> {
+    let network = data["sandbox_receipt"].get("network")?;
+    let allowed = network["allowed_connections"].as_u64()?;
+    let denied = if hosts.is_empty() {
+        network["denied_connections"].as_u64()?
+    } else {
+        hosts.len() as u64
+    };
+    Some(format!(
+        "network: {allowed} allowed{}{denied} denied {}",
+        crate::cli_console::sep(),
+        if denied == 1 { "host" } else { "hosts" }
+    ))
+}
+
+/// Local-only lines below the receipt: which hosts were denied (names stay on this machine,
+/// never in metrics) with the way to approve them, or why a provisioned network was not offered.
+fn network_notes(
+    data: &Value,
+    hosts: &[werk_worker::runtime::network_notes::NoteHost],
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(reason) = data["net_unavailable"].as_str() {
+        notes.push(format!("network not available: {reason}"));
+    }
+    if !hosts.is_empty() {
+        // The names come from the sandbox: at most 16 are shown, each already sanitised.
+        let shown = &hosts[..hosts.len().min(MAX_DENIED_SHOWN)];
+        let mut list = shown
+            .iter()
+            .map(|h| h.text.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if hosts.len() > shown.len() {
+            list.push_str(&format!(" and {} more", hosts.len() - shown.len()));
+        }
+        notes.push(format!(
+            "denied hosts (requested by the sandbox, not verified): {list}"
+        ));
+        // Only a host that survived sanitising unchanged is offered as a command.
+        let mut exact = shown.iter().filter(|h| h.exact).peekable();
+        if exact.peek().is_some() {
+            notes.push(
+                "approve with these commands (add --project to keep one), then run the command again:"
+                    .to_owned(),
+            );
+            notes.extend(exact.map(|h| format!("  `ww sandbox net allow {}`", h.text)));
+        }
+    }
+    notes
+}
+
+/// Create `path`, which must not exist, with `bytes`. The target itself is opened with
+/// create-new (an existing file, whatever it is, is refused and left untouched); if writing it
+/// fails, only the file this call just created is removed again, so no partial report is left.
+#[cfg(windows)]
+fn write_new_file(path: &Path, bytes: &[u8]) -> werk_worker::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                werk_worker::WorkerError::new(
+                    "audit_out_exists",
+                    format!("{} already exists", path.display()),
+                )
+            } else {
+                werk_worker::WorkerError::from(error)
+            }
+        })?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    written.map_err(|error| {
+        let _ = std::fs::remove_file(path);
+        werk_worker::WorkerError::from(error)
+    })
+}
+/// `ww sandbox doctor --audit`: what the sandbox payload could write on this host, measured with
+/// its real token. Read-only; the only file ever written is the JSON report given by `--out`,
+/// and an existing file is never replaced.
+pub fn audit(
+    provisioning: Option<PathBuf>,
+    json: bool,
+    out: Option<&Path>,
+) -> werk_worker::Result<()> {
+    #[cfg(not(windows))]
+    {
+        let _ = (provisioning, json, out);
+        Err(werk_worker::WorkerError::new(
+            "audit_unsupported",
+            "The audit measures the Windows process-tree sandbox",
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let provisioning = provisioning.ok_or_else(|| {
+            werk_worker::WorkerError::new(
+                "sandbox_unavailable",
+                "No Windows process-tree sandbox is set up for this user",
+            )
+        })?;
+        let report = werk_worker::runtime::windows_audit::audit(
+            &provisioning,
+            werk_worker::sandbox_audit::Limits::default(),
+        )?;
+        let value = report.to_json();
+        if let Some(path) = out {
+            write_new_file(path, serde_json::to_string_pretty(&value)?.as_bytes())?;
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            print!("{}", report.render());
+            if let Some(path) = out {
+                println!("Report written to {}.", path.display());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run the doctor and render the summary; used by the CLI and the TUI.
+pub async fn summary(sandbox: &Sandbox, verbose: bool) -> (String, bool) {
+    let ctx = context_for_blocking(sandbox).await;
+    match sandbox.doctor().await {
+        Ok(report) => (
+            render_doctor(&report, &ctx, verbose),
+            process_available(&report),
+        ),
+        Err(error) => (
+            format!(
+                "Sandbox check could not run.\n{}\n",
+                error_guide::render_error(&error)
+            ),
+            false,
+        ),
+    }
+}
+
+#[derive(Default)]
+struct PanelState {
+    generation: u64,
+    attention: bool,
+    started: bool,
+    text: String,
+    finished: Option<Instant>,
+}
+
+/// Sandbox summary for the settings panel: computed once per open (and on request) on a
+/// background task, never per frame.
+#[derive(Clone)]
+pub struct SandboxPanel {
+    state: Arc<Mutex<PanelState>>,
+}
+impl Default for SandboxPanel {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PanelState::default())),
+        }
+    }
+}
+impl SandboxPanel {
+    /// Forget the last result; the next `view()` call checks again.
+    pub fn refresh(&self) {
+        // A task still running carries the old generation and its result is dropped.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state = PanelState {
+            generation: state.generation + 1,
+            ..Default::default()
+        };
+    }
+
+    /// Current state; starts the background check on first use.
+    pub fn view(&self) -> PanelView {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.started {
+            state.started = true;
+            let generation = state.generation;
+            let shared = self.state.clone();
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(async move {
+                        let (text, available) = summary(&host_sandbox(), false).await;
+                        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.generation == generation && state.finished.is_none() {
+                            state.attention = !available || text.contains("\nProblems\n");
+                            state.text = text;
+                            state.finished = Some(Instant::now());
+                        }
+                    });
+                }
+                Err(_) => {
+                    state.text = "Sandbox check unavailable here.".into();
+                    state.attention = true;
+                    state.finished = Some(Instant::now());
+                }
+            }
+        }
+        match state.finished {
+            Some(at) => PanelView {
+                word: if state.attention {
+                    "needs attention"
+                } else {
+                    "ready"
+                },
+                attention: state.attention,
+                age: Some(human_ms(at.elapsed().as_millis() as u64 / 1000 * 1000)),
+                body: state.text.trim_end().to_string(),
+            },
+            None => PanelView {
+                word: if crate::cli_console::ellipsis() == "..." {
+                    "checking..."
+                } else {
+                    "checking…"
+                },
+                attention: false,
+                age: None,
+                body: "Checking the sandbox. This may start a small test program.".into(),
+            },
+        }
+    }
+}
+
+/// What the Sandbox tab shows.
+pub struct PanelView {
+    pub word: &'static str,
+    pub attention: bool,
+    pub age: Option<String>,
+    pub body: String,
+}
+impl PanelView {
+    /// Header line: title, status word and check age.
+    pub fn header(&self) -> String {
+        match &self.age {
+            Some(age) => format!(
+                "Sandbox{sep}{}{sep}checked {age} ago",
+                self.word,
+                sep = crate::cli_console::sep()
+            ),
+            None => format!("Sandbox{}{}", crate::cli_console::sep(), self.word),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_audit_report_file_is_created_whole_and_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.json");
+        write_new_file(&path, b"{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":1}");
+        // A pre-existing target is refused and left untouched.
+        let error = write_new_file(&path, b"other").unwrap_err();
+        assert_eq!(error.code, "audit_out_exists");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":1}");
+        // A look-alike temporary name is never touched either (no temp files are used).
+        let foreign = dir
+            .path()
+            .join(format!("fresh.json.{}.partial", std::process::id()));
+        std::fs::write(&foreign, b"foreign").unwrap();
+        write_new_file(&dir.path().join("fresh.json"), b"x").unwrap();
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        // A path that cannot be created (missing folder, or a folder in the way) leaves nothing.
+        assert!(write_new_file(&dir.path().join("nope").join("audit.json"), b"x").is_err());
+        std::fs::create_dir(dir.path().join("a-folder")).unwrap();
+        assert!(write_new_file(&dir.path().join("a-folder"), b"x").is_err());
+        assert!(dir.path().join("a-folder").is_dir());
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "a-folder".to_string(),
+                "audit.json".to_string(),
+                format!("fresh.json.{}.partial", std::process::id()),
+                "fresh.json".to_string()
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+    }
+    fn ctx(platform: &str) -> DoctorContext {
+        DoctorContext {
+            platform: platform.into(),
+            ..Default::default()
+        }
+    }
+    fn limits() -> Value {
+        json!({"timeout_ms":600000,"memory_bytes":8589934592u64,"cpu_seconds":300,
+            "processes":64,"output_bytes":1048576})
+    }
+    fn tree_report() -> Value {
+        json!({"schema_version":2,"capabilities":{
+            "files":{"implemented":true,"available":true,"probe_verified":true},
+            "process":{"implemented":true,"available":true,"probe_verified":true,
+                "contract":{"backend":"windows-account-job-tree","network":false,
+                    "effective_process_limit":64,"account_sid":"S-1-5-21-1",
+                    "appcontainer_sid":"S-1-15-2-1","workspace":"C:\\w"}}},
+            "resource_limits":limits()})
+    }
+
+    #[test]
+    fn doctor_summary_for_ready_process_tree() {
+        let ctx = DoctorContext {
+            platform: "windows".into(),
+            manifest: Some(PathBuf::from("C:\\prov\\manifest.json")),
+            manifest_exists: true,
+            receipt_exists: false,
+            ..Default::default()
+        };
+        let text = render_doctor(&tree_report(), &ctx, false);
+        let expected = "Sandbox: ready
+
+Profile
+  Windows process tree (dedicated sandbox account; a whole program tree per run)
+
+Files
+  Programs can write only in the workspace and their private temp folder.
+  Everything else is blocked.
+
+Network
+  Blocked for programs started by the agent.
+
+Processes and limits
+  up to 64 processes, 8 GiB memory, 5 min CPU time, 10 min wall time, 1 MiB output per stream
+
+Setup
+  Provisioned: yes
+  Manifest: C:\\prov\\manifest.json
+  Unfinished-run receipt: none
+
+Use --verbose for identifiers or --json for the full report.
+";
+        assert_eq!(text, expected);
+        assert!(!text.contains("S-1-5"));
+        assert!(render_doctor(&tree_report(), &ctx, true).contains("S-1-5-21-1"));
+    }
+
+    #[test]
+    fn doctor_names_the_active_profile_outside_the_provisioned_workspace() {
+        let report = json!({"schema_version":2,"capabilities":{
+            "files":{"available":true},
+            "process":{"implemented":true,"available":true,"probe_verified":true,
+                "contract":{"backend":"windows-lpac-job","network":false}}},
+            "resource_limits":limits()});
+        let ctx = DoctorContext {
+            platform: "windows".into(),
+            outside_tree_workspace: Some(PathBuf::from(r"C:\ws\provisioned")),
+            ..Default::default()
+        };
+        let text = render_doctor(&report, &ctx, false);
+        assert!(
+            text.contains("Active here: single-process profile."),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"--workspace "C:\ws\provisioned""#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn doctor_explains_a_user_mismatch_with_the_next_step() {
+        let report = json!({"schema_version":2,"capabilities":{
+            "files":{"available":true},
+            "process":{"implemented":true,"available":false,"probe_verified":false,
+                "error":{"code":"sandbox_unavailable",
+                    "message":"Provisioning belongs to a different Windows user"}}},
+            "resource_limits":limits()});
+        let text = render_doctor(&report, &ctx("windows"), false);
+        assert!(text.contains("sign-in session of that user"), "{text}");
+        assert!(
+            text.contains("`ww sandbox remove` and then `ww sandbox setup`"),
+            "{text}"
+        );
+        assert!(is_user_mismatch("x: different Windows user"));
+        assert!(!is_user_mismatch("other"));
+    }
+
+    #[test]
+    fn doctor_summary_lists_problems_with_next_steps() {
+        let report = json!({"schema_version":2,"capabilities":{
+            "files":{"available":true},
+            "process":{"implemented":true,"available":false,"probe_verified":false,
+                "error":{"code":"sandbox_unavailable","message":"no bwrap"}}},
+            "resource_limits":limits()});
+        let text = render_doctor(&report, &ctx("linux"), false);
+        assert!(text.starts_with("Sandbox: process tools are NOT available\n"));
+        assert!(text.contains("Linux bubblewrap (not running)"));
+        assert!(text.contains("Problems\n  Processes: Sandbox not available [sandbox_unavailable]\n    Next step: Run `ww sandbox status`"));
+        assert!(!text.contains("no bwrap"));
+        assert!(render_doctor(&report, &ctx("linux"), true).contains("Details: no bwrap"));
+    }
+
+    #[test]
+    fn doctor_summary_reports_crash_receipt() {
+        let ctx = DoctorContext {
+            platform: "windows".into(),
+            manifest: Some(PathBuf::from("C:\\prov\\manifest.json")),
+            manifest_exists: true,
+            receipt_exists: true,
+            ..Default::default()
+        };
+        let text = render_doctor(&tree_report(), &ctx, false);
+        assert!(text.starts_with("Sandbox: ready, with open issues\n"));
+        assert!(text.contains("Unfinished-run receipt: PRESENT (blocks new runs)"));
+        assert!(text.contains("Cleanup: Cleanup required first [cleanup_required]"));
+        assert!(text.contains("`ww sandbox remove`"));
+    }
+
+    #[test]
+    fn doctor_summary_for_unconfigured_windows_and_missing_manifest() {
+        let text = render_doctor(&tree_report(), &ctx("windows"), false);
+        assert!(text.contains("Process tree not configured"));
+        let ctx = DoctorContext {
+            platform: "windows".into(),
+            manifest: Some(PathBuf::from("C:\\gone.json")),
+            ..Default::default()
+        };
+        let text = render_doctor(&tree_report(), &ctx, false);
+        assert!(text.contains("Provisioned: no"));
+        assert!(text.contains("Setup: Sandbox not available"));
+    }
+
+    #[test]
+    fn context_checks_receipt_next_to_manifest() {
+        let dir = std::env::temp_dir().join(format!("ww_ctx_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.json");
+        let mut sandbox = Sandbox::default();
+        sandbox.native.windows_process_tree =
+            Some(werk_worker::runtime::WindowsProcessTreeConfig {
+                provisioning: manifest.clone(),
+            });
+        let none = context_for(&sandbox);
+        assert!(!none.manifest_exists && !none.receipt_exists);
+        std::fs::write(&manifest, "{}").unwrap();
+        std::fs::write(dir.join(RECEIPT_FILE), "{}").unwrap();
+        let some = context_for(&sandbox);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(some.manifest_exists && some.receipt_exists);
+    }
+
+    #[test]
+    fn boundary_line_snapshot() {
+        let desc = json!({"backend":"windows-account-job-tree","network":false,
+            "effective_process_limit":64,"limits":limits()});
+        assert_eq!(
+            boundary_line(&desc).unwrap(),
+            "Runs as sandbox account \u{b7} no network \u{b7} max 64 processes \u{b7} 8 GiB \u{b7} 10 min"
+        );
+        let lpac = json!({"backend":"windows-lpac-job","network":false,
+            "limits":{"processes":1,"memory_bytes":1073741824u64,"timeout_ms":30000}});
+        assert_eq!(
+            boundary_line(&lpac).unwrap(),
+            "Runs in a restricted app container \u{b7} no network \u{b7} max 1 process \u{b7} 1 GiB \u{b7} 30 s"
+        );
+        assert_eq!(boundary_line(&json!({})), None);
+    }
+
+    #[test]
+    fn boundary_line_for_an_attached_folder_names_the_real_checkout() {
+        let attached = json!({"backend":"windows-account-job-tree","network":false,
+            "effective_process_limit":64,"limits":limits(),
+            "workspace_attached":true,"workspace_denied_dirs":[".git",".github\\workflows"]});
+        let line = boundary_line(&attached).unwrap();
+        assert!(
+            line.contains(
+                "Can modify and delete files in this folder; denied: .git, .github\\workflows, .env*, *.pem, *.key ..."
+            ),
+            "{line}"
+        );
+        // The primary workspace line is unchanged.
+        let primary = json!({"backend":"windows-account-job-tree","network":false,
+            "effective_process_limit":64,"limits":limits()});
+        assert!(!boundary_line(&primary).unwrap().contains("Can modify"));
+    }
+
+    #[test]
+    fn doctor_lists_attached_folders_with_their_state() {
+        let ctx = DoctorContext {
+            platform: "windows".into(),
+            manifest: Some(PathBuf::from("C:\\prov\\manifest.json")),
+            manifest_exists: true,
+            attachments: vec![
+                (PathBuf::from("C:\\a"), "attached".into(), "verified".into()),
+                (PathBuf::from("C:\\b"), "drift".into(), "lost access".into()),
+                (
+                    PathBuf::from("C:\\c"),
+                    "journal pending".into(),
+                    "unfinished".into(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let text = render_doctor(&tree_report(), &ctx, false);
+        assert!(
+            text.contains("Attached folder: C:\\a - attached\n"),
+            "{text}"
+        );
+        assert!(text.contains("C:\\b - drift (lost access)"), "{text}");
+        assert!(
+            text.contains("C:\\c - journal pending (unfinished)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn receipt_line_snapshots() {
+        let ok = json!({"sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
+            "duration_ms":3100,"exit_class":"zero","total_processes":7,"cleanup_confirmed":true}});
+        assert_eq!(
+            receipt_line(&ok).unwrap(),
+            "sandbox: process tree \u{b7} 3.1 s \u{b7} exit 0 \u{b7} 7 processes \u{b7} cleaned up"
+        );
+        let limited = json!({"sandbox_receipt":{"schema":1,"backend":"bubblewrap",
+            "duration_ms":420,"exit_class":"nonzero","limit":"process","cleanup_confirmed":false}});
+        assert_eq!(
+            receipt_line(&limited).unwrap(),
+            "sandbox: bubblewrap \u{b7} 420 ms \u{b7} stopped at process limit \u{b7} cleanup not confirmed"
+        );
+        let minimal = json!({"sandbox_receipt":{"schema":1,"backend":"macos-seatbelt",
+            "exit_class":"timeout"}});
+        assert_eq!(
+            receipt_line(&minimal).unwrap(),
+            "sandbox: macOS sandbox \u{b7} timed out"
+        );
+        assert_eq!(
+            receipt_line(&json!({"sandbox_receipt":{"schema":2,"backend":"x"}})),
+            None
+        );
+        assert_eq!(receipt_line(&json!({"exit_code":0})), None);
+    }
+
+    #[test]
+    fn receipt_notes_of_an_attached_folder_come_from_the_local_store() {
+        let id = werk_worker::runtime::attach_notes::stash(&[
+            "protected new repository metadata: C:/p/sub/.git".to_owned(),
+        ])
+        .unwrap();
+        let data = json!({"attach_note": id, "sandbox_receipt":{"schema":1,
+            "backend":"windows-account-job-tree","exit_class":"zero"}});
+        assert_eq!(
+            receipt_line(&data).unwrap(),
+            "sandbox: process tree \u{b7} exit 0\n  protected new repository metadata: C:/p/sub/.git"
+        );
+        // An unknown id (another process) shows nothing extra.
+        let gone = json!({"attach_note": "unknown", "sandbox_receipt":{"schema":1,
+            "backend":"windows-account-job-tree","exit_class":"zero"}});
+        assert_eq!(
+            receipt_line(&gone).unwrap(),
+            "sandbox: process tree \u{b7} exit 0"
+        );
+    }
+
+    #[test]
+    fn doctor_lists_metadata_the_sandbox_created_in_attached_folders() {
+        let ctx = DoctorContext {
+            platform: "windows".into(),
+            manifest: Some(PathBuf::from(r"C:/prov/manifest.json")),
+            manifest_exists: true,
+            attachments: vec![(PathBuf::from(r"C:/a"), "attached".into(), "verified".into())],
+            sandbox_owned_metadata: vec![(PathBuf::from(r"C:/a"), vec![r"C:\a\sub\.git".into()])],
+            ..Default::default()
+        };
+        let text = render_doctor(&tree_report(), &ctx, false);
+        assert!(
+            text.contains("made by the sandbox") && text.contains(r"C:\a\sub\.git"),
+            "{text}"
+        );
+        let quiet = DoctorContext {
+            sandbox_owned_metadata: Vec::new(),
+            ..ctx
+        };
+        assert!(!render_doctor(&tree_report(), &quiet, false).contains("made by the sandbox"));
+    }
+
+    #[test]
+    fn doctor_warns_when_git_trusts_every_folder() {
+        let folders = [PathBuf::from(r"C:\Work\proj"), PathBuf::from(r"D:\other")];
+        let trust = |values: &str| safe_directory_trust(values, &folders);
+        assert!(trust("C:/x\n*\n").every);
+        assert!(trust("*\r\n").every);
+        let reset = trust("*\n\nC:/x\n");
+        assert!(
+            !reset.every && reset.folders.is_empty(),
+            "an empty value resets"
+        );
+        assert_eq!(trust(""), GitTrust::default());
+        // Git 2.46+: a trailing `/*` trusts everything below; an exact entry trusts that folder.
+        assert_eq!(
+            trust("c:/work/*\n").folders,
+            [PathBuf::from(r"C:\Work\proj")]
+        );
+        assert_eq!(trust("D:/other/\n").folders, [PathBuf::from(r"D:\other")]);
+        assert!(trust("C:/Work/pro\nC:/Workshop/*\n").folders.is_empty());
+        // A repository inside an attached folder trusted by name counts for that folder, and so
+        // does a `/*` entry inside it.
+        assert_eq!(
+            trust("C:/Work/proj/sub/*\n").folders,
+            [PathBuf::from(r"C:\Work\proj")]
+        );
+        assert_eq!(
+            trust("C:/Work/proj/sub\n").folders,
+            [PathBuf::from(r"C:\Work\proj")]
+        );
+        let ctx = DoctorContext {
+            platform: "windows".into(),
+            manifest: Some(PathBuf::from(r"C:/prov/manifest.json")),
+            manifest_exists: true,
+            attachments: vec![(PathBuf::from(r"C:/a"), "attached".into(), "verified".into())],
+            git_trust: GitTrust {
+                every: true,
+                folders: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let text = render_doctor(&tree_report(), &ctx, false);
+        assert!(
+            text.contains("safe.directory") && text.contains("NOT inert"),
+            "{text}"
+        );
+        let listed = DoctorContext {
+            git_trust: GitTrust {
+                every: false,
+                folders: vec![PathBuf::from(r"C:\a")],
+            },
+            ..ctx.clone()
+        };
+        let text = render_doctor(&tree_report(), &listed, false);
+        assert!(
+            text.contains("safe.directory") && text.contains(r"C:\a"),
+            "{text}"
+        );
+        let quiet = DoctorContext {
+            git_trust: GitTrust::default(),
+            ..ctx
+        };
+        assert!(!render_doctor(&tree_report(), &quiet, false).contains("safe.directory"));
+    }
+
+    #[test]
+    fn doctor_still_sees_a_star_next_to_a_value_git_cannot_expand() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("global.cfg");
+        // `--type=path` makes git fail on `~nosuchuser/x` and print nothing at all.
+        std::fs::write(
+            &config,
+            "[safe]\n\tdirectory = ~nosuchuser/x\n\tdirectory = *\n",
+        )
+        .unwrap();
+        let values = safe_directory_values_with(&[
+            ("GIT_CONFIG_GLOBAL", config.as_os_str()),
+            ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+        ])
+        .unwrap();
+        assert!(safe_directory_trust(&values, &[]).every, "{values:?}");
+    }
+
+    #[test]
+    fn human_units() {
+        assert_eq!(human_bytes(1_073_741_824), "1 GiB");
+        assert_eq!(human_bytes(1_572_864), "1.5 MiB");
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_ms(30_000), "30 s");
+        assert_eq!(human_ms(125_000), "2 min 5 s");
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panel_checks_once_in_background_and_can_refresh() {
+        let panel = SandboxPanel::default();
+        assert_eq!(panel.view().header(), "Sandbox · checking…");
+        let mut view = panel.view();
+        for _ in 0..600 {
+            if view.age.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            view = panel.view();
+        }
+        assert!(view.age.is_some(), "check did not finish");
+        assert!(view.header().starts_with("Sandbox · "));
+        assert!(view.body.starts_with("Sandbox"));
+        panel.refresh();
+        assert_eq!(panel.view().word, "checking…");
+    }
+    #[test]
+    fn receipt_line_shows_proxy_counts_and_local_denied_hosts() {
+        let base = json!({"sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
+            "duration_ms":2100,"exit_class":"zero","cleanup_confirmed":true,
+            "network":{"allowed_connections":3,"denied_connections":2}}});
+        let line = receipt_line(&base).unwrap();
+        assert!(line.starts_with("sandbox: process tree"), "{line}");
+        assert!(line.contains("network: 3 allowed"), "{line}");
+        assert!(line.contains("2 denied hosts"), "{line}");
+        assert!(
+            !line.contains('\n'),
+            "no local notes without host names: {line}"
+        );
+        // The local list wins for the number of hosts and adds the way to approve one.
+        let mut with_hosts = base.clone();
+        with_hosts["net_note"] = json!("note-1");
+        let host = |text: &str, exact| werk_worker::runtime::network_notes::NoteHost {
+            text: text.to_owned(),
+            exact,
+        };
+        let lookup = |id: &str| (id == "note-1").then(|| vec![host("github.com:443", true)]);
+        let line = receipt_line_with(&with_hosts, &lookup).unwrap();
+        assert!(line.contains("1 denied host"), "{line}");
+        assert!(!line.contains("1 denied hosts"), "{line}");
+        assert!(
+            line.contains(
+                "\n  denied hosts (requested by the sandbox, not verified): github.com:443"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("ww sandbox net allow github.com:443"),
+            "{line}"
+        );
+        // A name that was changed by sanitising is shown, but never offered as a command.
+        let lossy = |id: &str| {
+            (id == "note-1")
+                .then(|| vec![host("evil?host.example", false), host("pypi.org:443", true)])
+        };
+        let line = receipt_line_with(&with_hosts, &lossy).unwrap();
+        assert!(line.contains("evil?host.example, pypi.org:443"), "{line}");
+        assert!(line.contains("net allow pypi.org:443"), "{line}");
+        assert!(!line.contains("net allow evil"), "{line}");
+        let only_lossy =
+            |id: &str| (id == "note-1").then(|| vec![host("evil?host.example", false)]);
+        let line = receipt_line_with(&with_hosts, &only_lossy).unwrap();
+        assert!(!line.contains("approve with"), "{line}");
+        // Every exact host gets its own command; the list is bounded and says what is left.
+        let many = |id: &str| {
+            (id == "note-1").then(|| {
+                let mut list: Vec<_> = (0..20)
+                    .map(|n| host(&format!("h{n}.example:443"), true))
+                    .collect();
+                list.insert(1, host("evil?host.example", false));
+                list
+            })
+        };
+        let line = receipt_line_with(&with_hosts, &many).unwrap();
+        assert!(line.contains("21 denied hosts"), "{line}");
+        assert!(line.contains("and 5 more"), "{line}");
+        assert!(
+            line.contains("`ww sandbox net allow h0.example:443`"),
+            "{line}"
+        );
+        assert!(
+            line.contains("`ww sandbox net allow h14.example:443`"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("h15.example") && !line.contains("h19.example"),
+            "{line}"
+        );
+        assert!(!line.contains("net allow evil"), "{line}");
+        assert!(line.lines().count() <= 2 + 2 * 16, "{line}");
+        // A provisioned but unavailable network says so in plain text.
+        let down = json!({"sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
+            "exit_class":"zero","cleanup_confirmed":true},
+            "net_unavailable":"A loopback port outside the proxy range was reachable inside the sandbox. This run has no network."});
+        let line = receipt_line(&down).unwrap();
+        assert!(
+            line.contains("network not available: A loopback port"),
+            "{line}"
+        );
+        assert!(!line.contains("network: "), "{line}");
+        // Runs without the proxy are unchanged.
+        let plain =
+            json!({"sandbox_receipt":{"schema":1,"backend":"bubblewrap","exit_class":"zero"}});
+        assert_eq!(
+            receipt_line(&plain).unwrap(),
+            "sandbox: bubblewrap \u{b7} exit 0"
+        );
+    }
+
+    #[test]
+    fn proxy_network_is_described_as_approved_hosts_only() {
+        let tree = json!({"backend":"windows-account-job-tree","network":"proxy",
+            "network_proxy":{"ports":"60080-60089","hosts":3},
+            "effective_process_limit":8,"limits":{"processes":8}});
+        assert_eq!(network_state(&tree), NetworkState::Proxy(3));
+        let line = boundary_line(&tree).unwrap();
+        assert!(
+            line.contains(
+                "Network: only approved hosts through the local proxy (3 hosts approved)"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("no network"), "{line}");
+        let one = json!({"backend":"windows-account-job-tree","network":"proxy",
+            "network_proxy":{"hosts":1}});
+        assert!(boundary_line(&one).unwrap().contains("(1 host approved)"));
+        // Provisioned but nothing approved: still "no network", and doctor says how to change that.
+        let idle = json!({"backend":"windows-account-job-tree","network":false,
+            "network_proxy":{"ports":"60080-60089","hosts":0}});
+        assert_eq!(network_state(&idle), NetworkState::Blocked);
+        assert!(boundary_line(&idle).unwrap().contains("no network"));
+        let report = json!({"capabilities":{"files":{"available":true},"process":{"available":true,"contract":tree}},"resource_limits":limits()});
+        let text = render_doctor(&report, &DoctorContext::default(), false);
+        assert!(
+            text.contains(
+                "Network: only approved hosts through the local proxy (3 hosts approved)"
+            ),
+            "{text}"
+        );
+        let report = json!({"capabilities":{"files":{"available":true},"process":{"available":true,"contract":idle}},"resource_limits":limits()});
+        let text = render_doctor(&report, &DoctorContext::default(), false);
+        assert!(text.contains("Blocked for programs"), "{text}");
+        assert!(text.contains("ww sandbox net allow <host>"), "{text}");
+    }
+
+    #[test]
+    fn network_state_for_real_descriptor_shapes() {
+        // Raw process-tree descriptor as returned by its doctor: no `network` field.
+        let tree = json!({"backend":"windows-account-job-tree","version":4,
+            "network_enforcement":"zero-capability AppContainer with account-scoped WFP filters for IPv4, IPv6 and RPC",
+            "effective_process_limit":64});
+        assert_eq!(network_state(&tree), NetworkState::Blocked);
+        let report = json!({"capabilities":{"files":{"available":true},
+            "process":{"available":true,"contract":tree}},"resource_limits":limits()});
+        let text = render_doctor(&report, &ctx("windows"), false);
+        assert!(text.contains("Network\n  Blocked for programs"), "{text}");
+        // execution_description adds `network:false` to every backend.
+        for backend in ["windows-lpac-job", "bubblewrap", "seatbelt-single-process"] {
+            assert_eq!(
+                network_state(&json!({"backend":backend,"network":false})),
+                NetworkState::Blocked
+            );
+        }
+        // Raw backend values.
+        assert_eq!(
+            network_state(&json!({"network":"no-capabilities"})),
+            NetworkState::Blocked
+        );
+        assert_eq!(
+            network_state(&json!({"network":"denied"})),
+            NetworkState::Blocked
+        );
+        assert_eq!(network_state(&json!({"network":true})), NetworkState::Open);
+        // Missing or unrecognized: unknown, never "not blocked".
+        assert_eq!(
+            network_state(&json!({"backend":"bubblewrap"})),
+            NetworkState::Unknown
+        );
+        assert_eq!(
+            network_state(&json!({"network":"weird"})),
+            NetworkState::Unknown
+        );
+        assert_eq!(
+            network_state(&json!({"backend":"windows-account-job-tree"})),
+            NetworkState::Unknown
+        );
+        let unknown = json!({"capabilities":{"process":{"available":true,
+            "contract":{"backend":"bubblewrap"}}},"resource_limits":limits()});
+        let text = render_doctor(&unknown, &ctx("linux"), false);
+        assert!(text.contains("Network\n  Unknown"));
+        assert!(!text.contains("Not blocked"));
+        assert!(
+            boundary_line(&json!({"backend":"bubblewrap"}))
+                .unwrap()
+                .contains("network unknown")
+        );
+    }
+}

@@ -48,7 +48,7 @@ pub(super) fn package_sid(user: &str) -> Result<String> {
     }
     result
 }
-fn writer_name(username: &str) -> Result<String> {
+pub(super) fn writer_name(username: &str) -> Result<String> {
     let suffix = username
         .strip_prefix("wwbox_")
         .filter(|s| s.len() == 12 && s.bytes().all(|c| c.is_ascii_hexdigit()))

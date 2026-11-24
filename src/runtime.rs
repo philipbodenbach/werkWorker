@@ -21,6 +21,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[doc(hidden)]
+pub mod attach_notes;
+pub mod network_notes;
 #[cfg(target_os = "macos")]
 mod workspace_macos;
 #[cfg(windows)]
@@ -801,6 +804,17 @@ pub struct NativeSandboxConfig {
     /// Opt in to the separately provisioned Windows account/process-tree backend.
     /// Never inferred from workspace files; absent preserves single-process LPAC.
     pub windows_process_tree: Option<WindowsProcessTreeConfig>,
+    /// Hosts approved for the allowlist proxy (`net.proxy` grants of the current policy),
+    /// computed by the host per tool call; never configuration, so it is neither read from
+    /// nor written to JSON. Empty means no network. Only a provisioning with the proxy option
+    /// can use it.
+    #[serde(skip)]
+    pub net_allowlist: crate::net_proxy::Allowlist,
+    /// The saved grants file of the workspace (`ww sandbox net allow`) and the workspace
+    /// identity it must belong to. The engine re-reads it for every tool call and adds the
+    /// grants to the session policy's own when it computes `net_allowlist`.
+    #[serde(skip)]
+    pub net_grants_file: Option<(std::path::PathBuf, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -813,8 +827,17 @@ pub struct WindowsProcessTreeConfig {
 #[cfg(target_os = "macos")]
 mod macos;
 mod sandbox_contract;
+pub use sandbox_contract::AclRestore;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub mod windows_audit;
+#[cfg(windows)]
+mod windows_net_env;
+#[cfg(windows)]
+mod windows_net_probe;
+#[cfg(windows)]
+mod windows_net_run;
 #[cfg(windows)]
 mod windows_process_tree;
 #[cfg(windows)]
@@ -834,11 +857,12 @@ mod windows_tree_runner;
 #[cfg(windows)]
 #[doc(hidden)]
 pub fn windows_process_tree_runner() -> i32 {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--host-launcher")
-    {
+    let first = std::env::args_os().nth(1);
+    if first.as_ref().is_some_and(|arg| arg == "--host-launcher") {
         windows_tree_launcher::main()
+    } else if first.as_ref().is_some_and(|arg| arg == "--net-probe") {
+        // Payload mode of the provisioned network probe: plain TCP checks, one JSON line.
+        windows_net_probe::main()
     } else {
         windows_tree_runner::main()
     }
@@ -876,6 +900,41 @@ pub struct ProcessOutput {
     pub truncated: bool,
     pub cancelled: bool,
     pub timed_out: bool,
+    /// Backend-observed, content-free facts for the sandbox receipt. Never
+    /// serialized into the process result itself.
+    #[serde(skip)]
+    pub observations: ProcessObservations,
+    /// Proxy facts of a run that was offered the network (counts plus local-only host names).
+    #[serde(skip)]
+    pub network: Option<NetworkObservation>,
+    /// Lines of the launch scan of an attached folder ("protected new repository metadata:
+    /// <path>"). Folder names can come from the sandbox, so the tool result carries an opaque
+    /// note id only (see `attach_notes`).
+    #[serde(skip)]
+    pub attachment_notes: Vec<String>,
+}
+/// What the allowlist proxy saw during one run. Counts feed the content-free receipt. The
+/// refused host names are untrusted text from the sandbox: they stay in this process (see
+/// `network_notes`; the tool result carries an opaque id only), never in metrics, results or
+/// stored sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkObservation {
+    pub allowed_connections: u64,
+    pub denied_connections: u64,
+    /// Distinct denied `host:port` targets (bounded).
+    pub denied_hosts: Vec<String>,
+    /// Number of approved hosts the run started with.
+    pub hosts_approved: u64,
+    /// Plain-text reason when approved hosts existed but the network was not offered.
+    pub unavailable: Option<String>,
+}
+/// Facts a backend could measure; `None` means unknown, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessObservations {
+    /// Peak/lifetime process count of the owned job, where measurable.
+    pub total_processes: Option<u64>,
+    /// `process`, `memory` or `cpu` when the backend observed the limit being hit.
+    pub limit: Option<&'static str>,
 }
 impl Sandbox {
     #[cfg(target_os = "linux")]
@@ -1102,6 +1161,10 @@ impl Sandbox {
             "--setenv",
             "LANG",
             "C.UTF-8",
+            // No network namespace access: make cargo fail at once and clearly.
+            "--setenv",
+            "CARGO_NET_OFFLINE",
+            "true",
         ]);
         if browser {
             let runtime = crate::browser::runtime_path().ok_or_else(|| {
@@ -1393,6 +1456,9 @@ impl Sandbox {
                 truncated: ot || et,
                 cancelled,
                 timed_out,
+                observations: ProcessObservations::default(),
+                network: None,
+                attachment_notes: Vec::new(),
             })
         }
     }
@@ -1450,6 +1516,8 @@ struct Job {
     live: Arc<LiveOutput>,
     finished: Arc<tokio::sync::Notify>,
     notified: bool,
+    /// Content-free sandbox receipt, set when the job finished.
+    receipt: Arc<std::sync::Mutex<Option<Value>>>,
 }
 #[derive(Default)]
 struct LogBuffer {
@@ -1547,6 +1615,8 @@ pub struct ProcessJob {
     pub argv: Vec<String>,
     pub cwd: String,
     pub lease: Option<Arc<crate::parallel::WorkspaceLease>>,
+    /// Sandbox backend id from the execution description, for the receipt.
+    pub backend: Option<String>,
 }
 type CleanupReceiver = tokio::sync::watch::Receiver<Option<Result<()>>>;
 
@@ -1577,6 +1647,7 @@ impl JobManager {
                 argv,
                 cwd,
                 lease: None,
+                backend: None,
             },
         )
         .await
@@ -1589,6 +1660,7 @@ impl JobManager {
             argv,
             cwd,
             lease,
+            backend,
         } = job;
         let cleanup = self.cleanup_tasks.lock().await;
         if cleanup.contains_key(run_id) {
@@ -1612,8 +1684,11 @@ impl JobManager {
         let finished = Arc::new(tokio::sync::Notify::new());
         let wake = finished.clone();
         let cleanup_failure = self.cleanup_failure.clone();
+        let receipt = Arc::new(std::sync::Mutex::new(None));
+        let receipt_sink = receipt.clone();
         let task = tokio::spawn(async move {
             let _lease = lease;
+            let started = std::time::Instant::now();
             let result = sandbox
                 .run_observed(
                     &workspace,
@@ -1627,13 +1702,14 @@ impl JobManager {
                     _lease.clone(),
                 )
                 .await;
-            if let Err(error) = &result
-                && error.code == "cleanup_failed"
-            {
-                cleanup_failure
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(|| error.clone());
+            let backend = backend.as_deref().unwrap_or("unknown");
+            let elapsed = started.elapsed().as_millis() as u64;
+            *receipt_sink.lock().unwrap() = Some(match &result {
+                Ok(output) => crate::observability::receipt_for_output(backend, elapsed, output),
+                Err(error) => crate::observability::receipt_for_error(backend, elapsed, error),
+            });
+            if let Err(error) = &result {
+                note_cleanup_failure(&cleanup_failure, error);
             }
             // Successful completion releases this owner before notification. A
             // native reaper retains its own lease if cleanup was uncertain.
@@ -1651,6 +1727,7 @@ impl JobManager {
                 live,
                 finished,
                 notified: false,
+                receipt,
             },
         );
         drop(cleanup);
@@ -1666,11 +1743,18 @@ impl JobManager {
             job.cancel.cancel();
         }
         let output = job.output.lock().await;
-        Ok(match output.as_ref() {
+        let receipt = job.receipt.lock().unwrap().clone();
+        let mut status = match output.as_ref() {
             None => json!({"job_id":job_id,"status":"running"}),
             Some(Ok(out)) => json!({"job_id":job_id,"status":"finished","output":out}),
             Some(Err(e)) => json!({"job_id":job_id,"status":"failed","error":e.code}),
-        })
+        };
+        if output.is_some()
+            && let Some(receipt) = receipt
+        {
+            status["sandbox_receipt"] = receipt;
+        }
+        Ok(status)
     }
     pub async fn wait(
         &self,
@@ -1862,12 +1946,20 @@ impl JobManager {
     }
 
     pub(crate) fn record_cleanup_failure(&self, error: &WorkerError) {
-        if error.code == "cleanup_failed" {
-            self.cleanup_failure
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| error.clone());
-        }
+        note_cleanup_failure(&self.cleanup_failure, error);
+    }
+}
+
+/// Keep the first cleanup failure; the first one also raises the telemetry
+/// gauge of unresolved native cleanups (the failure state is sticky).
+fn note_cleanup_failure(slot: &std::sync::Mutex<Option<WorkerError>>, error: &WorkerError) {
+    if error.code != "cleanup_failed" {
+        return;
+    }
+    let mut slot = slot.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(error.clone());
+        crate::observability::global().add_cleanup_pending();
     }
 }
 
@@ -1897,6 +1989,7 @@ mod job_cleanup_tests {
                     live: Arc::new(LiveOutput::default()),
                     finished: Arc::new(tokio::sync::Notify::new()),
                     notified: false,
+                    receipt: Default::default(),
                 },
             );
         }
@@ -1948,6 +2041,7 @@ mod job_cleanup_tests {
                 live: Arc::new(LiveOutput::default()),
                 finished: Arc::new(tokio::sync::Notify::new()),
                 notified: false,
+                receipt: Default::default(),
             },
         );
         let caller = manager.clone();

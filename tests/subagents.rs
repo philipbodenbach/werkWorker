@@ -13,6 +13,9 @@ use werk_worker::{
     *,
 };
 
+#[path = "support/platform.rs"]
+mod platform;
+
 fn tool_turn(id: &str, name: &str, mut arguments: Value) -> ScriptedTurn {
     if name == "task.plan" {
         for step in arguments["steps"].as_array_mut().unwrap() {
@@ -135,7 +138,7 @@ async fn setup(
     provider: Arc<Probe>,
     config: ExecutionConfig,
     write: bool,
-) -> (WorkerEngine, SessionHandle, tempfile::TempDir) {
+) -> (tempfile::TempDir, WorkerEngine, SessionHandle) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("result.txt"), "original").unwrap();
     let engine = WorkerEngine::builder(provider)
@@ -169,12 +172,12 @@ async fn setup(
         .create_session(profile(write), dir.path(), policy, Value::Null)
         .await
         .unwrap();
-    (engine, session, dir)
+    (dir, engine, session)
 }
 #[tokio::test]
 async fn children_overlap_context_isolated_and_results_are_joined() {
     let provider = Probe::new(Some(4), 100, false);
-    let (engine, session, _dir) = setup(provider.clone(), ExecutionConfig::default(), false).await;
+    let (_dir, engine, session) = setup(provider.clone(), ExecutionConfig::default(), false).await;
     let run = session
         .submit("private parent history", "submit", Limits::default(), None)
         .await
@@ -218,7 +221,7 @@ async fn children_overlap_context_isolated_and_results_are_joined() {
 #[tokio::test]
 async fn unknown_capacity_serializes_inference_without_blocking_delegation() {
     let provider = Probe::new(None, 35, false);
-    let (engine, session, _dir) = setup(provider.clone(), ExecutionConfig::default(), false).await;
+    let (_dir, engine, session) = setup(provider.clone(), ExecutionConfig::default(), false).await;
     let run = session
         .submit("go", "submit", Limits::default(), None)
         .await
@@ -232,7 +235,7 @@ async fn unknown_capacity_serializes_inference_without_blocking_delegation() {
 #[tokio::test]
 async fn cancellation_cleans_children_and_releases_capacity() {
     let provider = Probe::new(Some(2), 3000, false);
-    let (engine, session, _dir) = setup(provider.clone(), ExecutionConfig::default(), false).await;
+    let (_dir, engine, session) = setup(provider.clone(), ExecutionConfig::default(), false).await;
     let run = session
         .submit("go", "submit", Limits::default(), None)
         .await
@@ -263,7 +266,7 @@ async fn cancellation_cleans_children_and_releases_capacity() {
 #[tokio::test]
 async fn total_tree_request_budget_is_enforced() {
     let provider = Probe::new(Some(4), 20, false);
-    let (engine, session, _dir) = setup(provider.clone(), ExecutionConfig::default(), false).await;
+    let (_dir, engine, session) = setup(provider.clone(), ExecutionConfig::default(), false).await;
     let run = session
         .submit(
             "go",
@@ -285,7 +288,7 @@ async fn total_tree_request_budget_is_enforced() {
 #[tokio::test]
 async fn child_scope_and_identity_are_not_model_controlled() {
     let provider = Probe::new(Some(4), 200, false);
-    let (engine, session, _dir) = setup(provider, ExecutionConfig::default(), false).await;
+    let (_dir, engine, session) = setup(provider, ExecutionConfig::default(), false).await;
     let run = session
         .submit("go", "submit", Limits::default(), None)
         .await
@@ -312,7 +315,7 @@ async fn child_scope_and_identity_are_not_model_controlled() {
 #[tokio::test]
 async fn concurrent_writers_detect_stale_hash_instead_of_overwriting() {
     let provider = Probe::new(Some(4), 20, true);
-    let (engine, session, dir) = setup(provider, ExecutionConfig::default(), true).await;
+    let (dir, engine, session) = setup(provider, ExecutionConfig::default(), true).await;
     let run = session
         .submit("go", "submit", Limits::default(), None)
         .await
@@ -373,7 +376,7 @@ fn task(goal: &str) -> DelegateTask {
 #[tokio::test]
 async fn turning_delegation_off_blocks_new_children_but_existing_children_finish() {
     let provider = Probe::new(Some(4), 300, false);
-    let (engine, session, _dir) = setup(provider, ExecutionConfig::default(), false).await;
+    let (_dir, engine, session) = setup(provider, ExecutionConfig::default(), false).await;
     session
         .set_delegation_level(DelegationLevel::Conservative, "initial")
         .await
@@ -560,8 +563,8 @@ async fn delegation_levels_start_helpers_at_distinct_stages_and_respect_capacity
             )]),
             seen: Mutex::new(vec![]),
         });
-        let engine = WorkerEngine::builder(provider).build().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let engine = WorkerEngine::builder(provider).build().await.unwrap();
         let session = engine
             .create_session(
                 AgentProfile {
@@ -726,8 +729,8 @@ async fn failed_automatic_helper_can_be_replaced_once_after_new_parent_work() {
         ]),
         seen: Mutex::new(vec![]),
     });
-    let engine = WorkerEngine::builder(provider).build().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let engine = WorkerEngine::builder(provider).build().await.unwrap();
     let session = engine
         .create_session(
             AgentProfile {
@@ -793,7 +796,7 @@ async fn failed_automatic_helper_can_be_replaced_once_after_new_parent_work() {
 }
 #[tokio::test]
 async fn delegation_is_idempotent_and_global_capacity_is_bounded() {
-    let (engine, session, _dir) = setup(
+    let (_dir, engine, session) = setup(
         Probe::new(Some(4), 1000, false),
         ExecutionConfig::default(),
         false,
@@ -839,7 +842,7 @@ async fn delegation_is_idempotent_and_global_capacity_is_bounded() {
 }
 #[tokio::test]
 async fn nested_children_obey_depth_and_cancel_with_root() {
-    let (engine, session, _dir) = setup(
+    let (_dir, engine, session) = setup(
         Probe::new(Some(4), 1000, false),
         ExecutionConfig {
             max_depth: 2,
@@ -906,7 +909,7 @@ async fn nested_children_obey_depth_and_cancel_with_root() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn revoking_parent_grants_denies_child_writes() {
-    let (engine, session, dir) = setup(
+    let (dir, engine, session) = setup(
         Probe::new(Some(4), 200, true),
         ExecutionConfig::default(),
         true,
@@ -1193,11 +1196,11 @@ async fn completed_child_arrives_during_work_once_without_waiting_for_running_si
         review_received: tokio::sync::Notify::new(),
         release_slow: Arc::new(tokio::sync::Notify::new()),
     });
+    let dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(provider.clone())
         .build()
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let mut agent = profile(false);
     agent.tools.push("files.list".into());
     let session = engine
@@ -1374,13 +1377,13 @@ async fn coding_review_uses_verified_spare_capacity_but_cannot_replace_tests() {
         ];
         if checked {
             turns.push(tool_turn("check-version", "process.run", json!({
-                "argv":["/bin/sh","-c","test \"$(cat game.txt)\" = incomplete"],
+                "argv":platform::file_equals("game.txt","incomplete"),
                 "verification":{"kind":"behavior","criteria":["The initial fixture state is persisted"],"paths":["game.txt"]}
             })));
             // Review of a passing first candidate cannot replace a later failed
             // acceptance check or turn the remaining task into a success.
             turns.push(tool_turn("remaining-check", "process.run", json!({
-                "argv":["/bin/sh","-c","test \"$(cat game.txt)\" = complete"],
+                "argv":platform::file_equals("game.txt","complete"),
                 "verification":{"kind":"behavior","criteria":["The complete fixture state is persisted"],"paths":["game.txt"]}
             })));
         }
@@ -1407,11 +1410,11 @@ async fn coding_review_uses_verified_spare_capacity_but_cannot_replace_tests() {
             }),
             seen: Mutex::new(vec![]),
         });
+        let dir = platform::workspace().await;
         let engine = WorkerEngine::builder(provider.clone())
             .build()
             .await
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         if no_op {
             std::fs::write(dir.path().join("game.txt"), "incomplete").unwrap();
         }
@@ -1786,14 +1789,14 @@ async fn code_created_only_by_a_child_process_requires_parent_verification() {
             tool_turn(
                 "shell",
                 "process.run",
-                json!({"argv":["/bin/sh","-c","printf incomplete > game.txt"]}),
+                json!({"argv":platform::write_file("game.txt","incomplete")}),
             ),
             ScriptedTurn::text("Created code"),
         ]),
         seen: Mutex::new(vec![]),
     });
+    let dir = platform::workspace().await;
     let engine = WorkerEngine::builder(provider).build().await.unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             AgentProfile {

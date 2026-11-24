@@ -120,26 +120,7 @@ pub fn temporary(command: &TmpCommand) -> Result<()> {
         println!("{}", root.display());
         return Ok(());
     }
-    let candidates = fs::read_dir(&root)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|path| {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
-            ["ww-", "ww_", "werk-worker-", "werkworker-", "werk_doctor_"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-        })
-        .map(|path| Candidate {
-            root: root.clone(),
-            path,
-            kind: Kind::Temporary,
-        })
-        .collect();
+    let candidates = temp_candidates(&root)?;
     match command {
         TmpCommand::List {
             json,
@@ -155,6 +136,127 @@ pub fn temporary(command: &TmpCommand) -> Result<()> {
             selection.json,
         ),
         TmpCommand::Path => unreachable!(),
+    }
+}
+
+/// Name prefixes of WerkWorker entries in the system temporary directory.
+/// `werk_process_` is left behind by macOS process runs that crashed.
+const TEMP_PREFIXES: [&str; 6] = [
+    "ww-",
+    "ww_",
+    "werk-worker-",
+    "werkworker-",
+    "werk_doctor_",
+    "werk_process_",
+];
+
+fn temp_candidates(root: &Path) -> io::Result<Vec<Candidate>> {
+    Ok(fs::read_dir(root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            TEMP_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        })
+        .map(|path| Candidate {
+            root: root.to_path_buf(),
+            path,
+            kind: Kind::Temporary,
+        })
+        .collect())
+}
+
+/// Totals over a set of cleanup entries, for the `ww data list` overview.
+#[derive(Default)]
+pub struct Summary {
+    pub items: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub newest: Option<SystemTime>,
+    /// Entries `ww tmp` / `ww cache` would currently refuse to remove.
+    pub protected: u64,
+}
+
+fn summarize(candidates: Vec<Candidate>) -> Summary {
+    let mut summary = Summary::default();
+    for candidate in candidates {
+        let (entry, usage) = inspect(&candidate, 0, &[]);
+        summary.items += 1;
+        summary.files += entry.files;
+        summary.bytes = summary.bytes.saturating_add(entry.allocated_bytes);
+        summary.newest = summary.newest.max(usage.newest);
+        summary.protected += u64::from(entry.blocked.is_some());
+    }
+    summary
+}
+
+/// Read-only totals of the entries `ww tmp` manages in `root`.
+pub fn summarize_temporary(root: &Path) -> Result<Summary> {
+    let root = fs::canonicalize(root)?;
+    Ok(summarize(temp_candidates(&root)?))
+}
+
+/// Read-only totals of the saved program versions `ww cache --kind backup` manages.
+pub fn summarize_backups(state: &Path) -> Result<Summary> {
+    let mut candidates = Vec::new();
+    for suffix in ["werk-worker/backups", "werk-worker/binary-backups"] {
+        add_children(state, suffix, Kind::Backup, &mut candidates)?;
+    }
+    Ok(summarize(candidates))
+}
+
+/// Stable entry ID shared by every listing of this path (`ww tmp list`, `ww data list`).
+pub fn item_id(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(format!("{path:?}").as_bytes()))[..16].to_owned()
+}
+
+/// Size and age of one entry below `root`; never follows symbolic links. Entries that
+/// cannot be inspected completely (links, special files, unreadable trees) are blocked.
+pub struct Measured {
+    pub files: u64,
+    pub bytes: u64,
+    pub newest: Option<SystemTime>,
+    pub complete: bool,
+    pub blocked: Option<String>,
+}
+
+pub fn measure_tree(root: &Path, path: &Path) -> Measured {
+    let (entry, usage) = inspect(
+        &Candidate {
+            root: root.to_path_buf(),
+            path: path.to_path_buf(),
+            kind: Kind::Temporary,
+        },
+        0,
+        &[],
+    );
+    Measured {
+        files: entry.files,
+        bytes: entry.allocated_bytes,
+        newest: usage.newest,
+        complete: entry.size_complete,
+        blocked: entry.blocked,
+    }
+}
+
+/// Remove `path` (a file or a whole tree) after re-checking that no component below
+/// `root` is a symbolic link or junction-like redirect.
+pub fn remove_tree(root: &Path, path: &Path) -> io::Result<()> {
+    let candidate = Candidate {
+        root: root.to_path_buf(),
+        path: path.to_path_buf(),
+        kind: Kind::Temporary,
+    };
+    safe_path(&candidate)?;
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
     }
 }
 
@@ -212,7 +314,7 @@ fn user_home() -> Result<PathBuf> {
         .ok_or_else(|| WorkerError::new("cleanup_home", "User home directory is not configured"))
 }
 
-fn state_home() -> Result<PathBuf> {
+pub(crate) fn state_home() -> Result<PathBuf> {
     if cfg!(windows) {
         env_path("LOCALAPPDATA")
             .ok_or_else(|| WorkerError::new("cleanup_home", "LOCALAPPDATA is not configured"))

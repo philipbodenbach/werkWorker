@@ -5,7 +5,8 @@
 The host selects one inference connection before assembling or disclosing agent
 context. A model can propose tool calls. WerkWorker owns the tool registry,
 the workspace lease, the approval decision and the operating-system execution
-boundary. The existing Windows tree profile remains unqualified.
+boundary. The existing Windows tree profile remained unqualified at that time
+(see the update below).
 
 The audit used the local working trees at WerkWorker `0d61dcb` and werk1112
 `a9888e0`, the feature diffs against their respective base branches and the
@@ -87,7 +88,18 @@ outside the private directories. Check a small Rust workload before Cargo.
 Then measure all three DNS generations between positive controls and both
 two-member console cases on the same build. A cleaned-up process or an empty
 packet trace after a refused launch supplies no positive containment evidence.
-[Windows acceptance history](windows-process-tree-validation.md) and
+
+### Update, 22 November 2026
+
+The hybrid row is the selected design. The device failure in the "exclusive
+private writer SID" row came from the restricting SID list, not from the
+hybrid itself: `bcrypt.dll` opens `\Device\KsecDD` for write, and that device
+grants Everyone and the application-package groups. Adding Everyone as a second
+restricting SID lets Rust and Cargo initialize. Because the payload also runs in
+a zero-capability AppContainer, whose access check ignores Everyone ACEs,
+ordinary host objects writable by Everyone stay closed. The process-tree
+profile is enabled as an explicit host choice. The PSEC/MXC and HCS-container
+candidates were withdrawn. See the
 [provisioned runtime contract](windows-process-tree-provisioning.md).
 
 ## Compatibility and migration

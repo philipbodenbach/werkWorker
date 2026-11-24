@@ -46,12 +46,12 @@ async fn browser_recovery_schema_is_persisted_and_enforced_before_execution() {
             "The attempted coordinate action was rejected; no browser change occurred.",
         ),
     ]));
+    let dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(provider)
         .context(Arc::new(Recovery))
         .build()
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let mut policy = HostPolicy::default();
     policy
         .tool_permissions

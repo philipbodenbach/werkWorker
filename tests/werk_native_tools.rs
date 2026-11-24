@@ -103,6 +103,7 @@ async fn media_result_allows_a_followup_only_for_the_sessions_accepted_job() {
         tool("werk.get_job", json!({"id":"job_a"})),
         ScriptedTurn::text("done"),
     ]);
+    let dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(Arc::new(provider))
         .tools(registry)
         .harness(werk_worker::harness::HarnessConfig {
@@ -112,7 +113,6 @@ async fn media_result_allows_a_followup_only_for_the_sessions_accepted_job() {
         .build()
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let enabled: Vec<String> = names.iter().map(|n| format!("werk.{n}")).collect();
     let session = engine
         .create_session(

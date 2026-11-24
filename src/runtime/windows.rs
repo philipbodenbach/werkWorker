@@ -508,6 +508,48 @@ pub(super) async fn create_workspace(path: &Path) -> Result<Workspace> {
     Ok(workspace)
 }
 
+/// Undo the ACL and Low integrity label that `create_workspace` set, but only when the
+/// current security descriptor is exactly the one it set. Anything else (edited by the
+/// user, a different tool or a replaced directory) is reported and left untouched.
+/// The workspace falls back to the access it inherits from its parent directory;
+/// inheritable entries are propagated to children by the OS.
+pub(super) fn restore_workspace_acl(
+    workspace: &Workspace,
+) -> Result<super::sandbox_contract::AclRestore> {
+    use super::sandbox_contract::AclRestore;
+    if let Err(error) = workspace_acl(workspace) {
+        return Ok(AclRestore::Left(format!(
+            "ACL and integrity label do not match what create-workspace set ({}); left unchanged",
+            error.message
+        )));
+    }
+    let path = wide(&workspace.path)?;
+    // An 8-byte ACL header is an empty ACL; with an unprotected DACL the OS recomputes the
+    // inherited entries from the parent and clears the explicit ones.
+    let mut empty = [0u64; 1];
+    if unsafe { InitializeAcl(empty.as_mut_ptr().cast(), 8, ACL_REVISION) } == 0 {
+        return Err(error("Build empty ACL"));
+    }
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION
+                | UNPROTECTED_DACL_SECURITY_INFORMATION
+                | LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            empty.as_ptr().cast(),
+            empty.as_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return Ok(AclRestore::Left(format!(
+            "Restoring the workspace ACL failed: Windows error {status}; left as is"
+        )));
+    }
+    Ok(AclRestore::Restored)
+}
 pub(super) fn remove_workspace_profiles(workspace: &Workspace) -> Result<()> {
     for writable in [false, true] {
         let name = wide(profile_name(workspace, writable))?;
@@ -761,6 +803,20 @@ impl Child {
         }
         Ok(info.ActiveProcesses)
     }
+    /// Read-only lifetime count for telemetry; unknown when the query fails.
+    fn total_processes(&self) -> Option<u64> {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+        (unsafe {
+            QueryInformationJobObject(
+                raw(&self.job),
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                null_mut(),
+            )
+        } != 0)
+            .then_some(u64::from(info.TotalProcesses))
+    }
     fn exit_code(&self) -> Result<Option<i32>> {
         match unsafe { WaitForSingleObject(raw(&self.process), 0) } {
             WAIT_TIMEOUT => Ok(None),
@@ -1012,6 +1068,7 @@ pub(super) async fn run(
     while child.active()? != 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let total_processes = child.total_processes();
     let input_result = input_task
         .await
         .map_err(|_| WorkerError::new("process_io", "Input worker failed"))?;
@@ -1038,6 +1095,12 @@ pub(super) async fn run(
         truncated: ot || et,
         cancelled,
         timed_out,
+        observations: super::ProcessObservations {
+            total_processes,
+            limit: None,
+        },
+        network: None,
+        attachment_notes: Vec::new(),
     })
 }
 

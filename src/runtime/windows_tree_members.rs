@@ -18,7 +18,11 @@ use windows_sys::Win32::{
     System::{
         IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus},
         JobObjects::*,
-        SystemServices::{JOB_OBJECT_MSG_NEW_PROCESS, JOB_OBJECT_QUERY},
+        SystemServices::{
+            JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, JOB_OBJECT_MSG_END_OF_JOB_TIME,
+            JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_NEW_PROCESS,
+            JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT, JOB_OBJECT_QUERY,
+        },
         Threading::{
             GetCurrentProcess, GetProcessId, GetProcessTimes, OpenProcess,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -114,6 +118,9 @@ struct State {
     monitor_running: bool,
     last_total: u32,
     last_active: u32,
+    /// Telemetry only: limit-violation notifications seen (bit 0 process,
+    /// bit 1 memory, bit 2 cpu). Never consulted by admission or cleanup.
+    limit_hits: u8,
 }
 impl State {
     fn fail(&mut self, error: WorkerError) -> WorkerError {
@@ -215,6 +222,15 @@ fn monitor(shared: &Shared) {
             shared.fail(invalid("Unexpected Job completion-port key"));
             return;
         }
+        let hit = match message {
+            JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT => 1,
+            JOB_OBJECT_MSG_JOB_MEMORY_LIMIT | JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT => 2,
+            JOB_OBJECT_MSG_END_OF_JOB_TIME => 4,
+            _ => 0,
+        };
+        if hit != 0 {
+            shared.lock().limit_hits |= hit;
+        }
         if message == JOB_OBJECT_MSG_NEW_PROCESS {
             let pid = match u32::try_from(value as usize) {
                 Ok(pid) if pid != 0 => pid,
@@ -280,6 +296,7 @@ impl MemberTracker {
                 monitor_running: true,
                 last_total: 0,
                 last_active: 0,
+                limit_hits: 0,
             }),
             stopping: AtomicBool::new(false),
         });
@@ -313,6 +330,23 @@ impl MemberTracker {
         let result = duplicate(handle, PROCESS_ACCESS)
             .and_then(|handle| state.retain(handle, raw(&self.shared.job), None));
         result.map_err(|error| state.fail(error))
+    }
+    /// Read-only telemetry: lifetime process count (fresh accounting, else the
+    /// last sampled value) and the first limit kind the Job reported hitting.
+    pub(super) fn observations(&self) -> (Option<u64>, Option<&'static str>) {
+        let state = self.shared.lock();
+        let total = accounting(raw(&self.shared.job))
+            .map(|info| info.TotalProcesses)
+            .ok()
+            .or((state.last_total != 0).then_some(state.last_total))
+            .map(u64::from);
+        let limit = match state.limit_hits {
+            h if h & 1 != 0 => Some("process"),
+            h if h & 2 != 0 => Some("memory"),
+            h if h & 4 != 0 => Some("cpu"),
+            _ => None,
+        };
+        (total, limit)
     }
     pub(super) fn failure(&self) -> Option<WorkerError> {
         self.shared.lock().error.clone()

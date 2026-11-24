@@ -112,6 +112,12 @@ pub trait ModelProvider: Send + Sync {
     fn estimated_image_tokens(&self, _request: &ModelRequest) -> Option<usize> {
         None
     }
+    /// Content-free route facts for telemetry: `route` (`local` for a literal
+    /// loopback origin, else `remote`), `transport` and `route_name`. Absent
+    /// members are unknown.
+    fn route_info(&self) -> Option<Value> {
+        None
+    }
     /// Called only after a complete, validated response, never partial streams.
     fn observe_completed_usage(&self, _request: &ModelRequest, _usage: &Usage) {}
     /// Prefer the server admission plan, then exact native counts or native
@@ -227,7 +233,13 @@ impl ResponseAssembler {
                 t.2.push_str(arguments);
             }
             ModelDelta::Usage { usage } => self.usage = Some(usage.clone()),
-            ModelDelta::Metadata { value } => self.metadata = value.clone(),
+            ModelDelta::Metadata { value } => match (self.metadata.as_object_mut(), value) {
+                // Several producers each contribute a disjoint object member.
+                (Some(current), Value::Object(new)) => {
+                    current.extend(new.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                _ => self.metadata = value.clone(),
+            },
             ModelDelta::Finish { reason } => {
                 if self.finish.replace(reason.clone()).is_some() {
                     return Err(WorkerError::new(
@@ -572,6 +584,32 @@ pub enum ProviderTransport {
     OpenAiCompatible,
 }
 
+/// Content-free route classification: `local` only for a literal loopback origin.
+pub fn route_class(base_url: &str) -> Option<&'static str> {
+    let base = reqwest::Url::parse(base_url).ok()?;
+    Some(if is_literal_loopback(&base) {
+        "local"
+    } else {
+        "remote"
+    })
+}
+
+/// The werk1112 request id of a response, only when it is a safe identifier.
+fn response_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get("x-werk-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|id| id.len() <= 128 && validate_id(id).is_ok())
+        .map(str::to_owned)
+}
+
+/// Recover the request id that `rejection` appended to a protocol error message.
+pub fn request_id_from_error(message: &str) -> Option<String> {
+    let rest = message.rsplit_once("[request ")?.1;
+    let id = rest.strip_suffix(']')?;
+    (id.len() <= 128 && validate_id(id).is_ok()).then(|| id.to_owned())
+}
+
 fn is_literal_loopback(base: &reqwest::Url) -> bool {
     base.host_str().is_some_and(|host| {
         host.trim_start_matches('[')
@@ -706,6 +744,15 @@ impl WerkClient {
             request = request.header("x-werk-deployment", deployment);
         }
         Ok(request)
+    }
+    pub fn is_local(&self) -> bool {
+        is_literal_loopback(&self.base)
+    }
+    pub fn transport_name(&self) -> &'static str {
+        match self.transport {
+            ProviderTransport::Werk => "werk_protocol",
+            ProviderTransport::OpenAiCompatible => "openai_compatible",
+        }
     }
     pub fn origin(&self) -> String {
         self.base.origin().ascii_serialization()
@@ -1525,6 +1572,19 @@ impl ModelProvider for WerkProvider {
         }
         Ok(Arc::new(provider))
     }
+    fn route_info(&self) -> Option<Value> {
+        let mut info = json!({
+            "route": if self.client.is_local() { "local" } else { "remote" },
+            "transport": self.client.transport_name(),
+        });
+        if let Some(name) = self.discovery["routing"]["selected"]
+            .as_str()
+            .filter(|n| !n.is_empty() && n.len() <= 64)
+        {
+            info["route_name"] = json!(name);
+        }
+        Some(info)
+    }
     async fn reasoning_options(&self, output: usize) -> Result<Option<ReasoningOptions>> {
         Ok(Some(ReasoningOptions {
             model: self.config.model.clone(),
@@ -2093,6 +2153,16 @@ impl ModelProvider for WerkProvider {
         }
         let client = self.client.clone();
         let max = self.config.max_body_bytes;
+        let request_id = if werk {
+            response_request_id(response.headers())
+        } else {
+            None
+        };
+        let id_delta = request_id
+            .map(|id| ModelDelta::Metadata {
+                value: json!({"werk_request_id": id}),
+            })
+            .into_iter();
         if !self.config.stream {
             let v: Value = if werk {
                 client
@@ -2108,7 +2178,7 @@ impl ModelProvider for WerkProvider {
             receipt.settled = true;
             let deltas = decode_completion(&v)?;
             return Ok(Box::pin(futures_util::stream::iter(
-                deltas.into_iter().map(Ok),
+                id_delta.chain(deltas).map(Ok),
             )));
         }
         if werk {
@@ -2117,6 +2187,7 @@ impl ModelProvider for WerkProvider {
         Ok(Box::pin(async_stream::try_stream! {
             // Capture the guard even if the returned stream is never polled.
             let mut receipt = receipt;
+            for delta in id_delta { yield delta; }
             let mut bytes=response.bytes_stream();let mut parser=SseDecoder::new(max);
             let mut redactor=StreamRedactor::new(client.secret.as_ref().map(|s|s.as_str().to_owned()));
             while let Some(chunk)=bytes.next().await {

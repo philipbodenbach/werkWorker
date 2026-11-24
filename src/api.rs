@@ -690,7 +690,28 @@ impl WorkerEngine {
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let task = tokio::spawn(async move {
-            session.drive(run_id, token).await;
+            // A panic inside the actor (provider, tool or store code) would
+            // otherwise end the task silently and leave `RunHandle::wait`
+            // polling a run that can never become terminal. Publish it as the
+            // session's fatal error first, then keep propagating the panic so
+            // engine shutdown still reports the failed actor.
+            if let Err(panic) = std::panic::AssertUnwindSafe(session.drive(run_id, token))
+                .catch_unwind()
+                .await
+            {
+                let detail = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".into());
+                let id = session.id().await;
+                session.engine.inner.fatal.lock().await.insert(
+                    id,
+                    WorkerError::new("actor_failed", format!("Session actor panicked: {detail}")),
+                );
+                session.runtime.changed.send_replace(u64::MAX);
+                std::panic::resume_unwind(panic);
+            }
         });
         self.inner
             .active
@@ -1885,6 +1906,7 @@ impl SessionHandle {
                             started_at_ms: now_ms(),
                             completed: false,
                             error: None,
+                            route: None,
                             partial_text: String::new(),
                         });
                         let steering_applied = std::mem::take(&mut r.steering_context_pending);
@@ -1920,7 +1942,9 @@ impl SessionHandle {
                     Err(error) => {
                         self.update(|d| {
                             let run = d.run_mut(run_id)?;
-                            run.attempts.last_mut().unwrap().error = Some(error.clone());
+                            let attempt = run.attempts.last_mut().unwrap();
+                            attempt.error = Some(error.clone());
+                            attempt.route = self.failed_attempt_route(&error);
                             if error.code == "model_output_limit" {
                                 let limits = crate::context::effective_limits(
                                     &run.limits,
@@ -2599,6 +2623,7 @@ impl SessionHandle {
                 started_at_ms: now_ms(),
                 completed: false,
                 error: None,
+                route: None,
                 partial_text: String::new(),
             });
             d.emit(
@@ -2668,7 +2693,9 @@ impl SessionHandle {
                     )
                 });
                 self.update(|d| {
-                    d.run_mut(run_id)?.attempts.last_mut().unwrap().error = Some(error.clone());
+                    let attempt = d.run_mut(run_id)?.attempts.last_mut().unwrap();
+                    attempt.error = Some(error.clone());
+                    attempt.route = self.failed_attempt_route(&error);
                     d.emit(
                         Some(run_id),
                         EventKind::AttemptFailed {
@@ -2696,6 +2723,29 @@ impl SessionHandle {
             tokio::select! {_=shutdown.cancelled()=>{},_=tokio::time::sleep(Duration::from_millis(20))=>{}}
         }
         self.check_running(run_id, shutdown).await
+    }
+    /// Add content-free route facts (route, transport, route_name) to completion
+    /// metadata. Never overwrites a value the provider already reported.
+    fn merge_route_facts(&self, metadata: &mut Value) {
+        let Some(Value::Object(facts)) = self.provider().route_info() else {
+            return;
+        };
+        if metadata.is_null() {
+            *metadata = json!({});
+        }
+        if let Some(map) = metadata.as_object_mut() {
+            for (key, value) in facts {
+                map.entry(key).or_insert(value);
+            }
+        }
+    }
+    /// Route facts for a failed attempt, plus the request id a protocol error carries.
+    fn failed_attempt_route(&self, error: &WorkerError) -> Option<Value> {
+        let mut facts = self.provider().route_info()?;
+        if let Some(id) = crate::providers::request_id_from_error(&error.message) {
+            facts["werk_request_id"] = json!(id);
+        }
+        Some(facts)
     }
     async fn model_attempt(
         &self,
@@ -2862,6 +2912,8 @@ impl SessionHandle {
             if let Some(usage) = &result.1 {
                 self.provider().observe_completed_usage(&request, usage);
             }
+            let mut result = result;
+            self.merge_route_facts(&mut result.2);
             Ok(result)
         };
         tokio::pin!(operation);
@@ -2975,7 +3027,23 @@ impl SessionHandle {
             workspace: self.runtime.workspace.clone(),
             writable: data.policy.workspace_writable,
             cancel,
-            sandbox: self.engine.inner.sandbox.clone(),
+            sandbox: {
+                // Hosts approved through `net.proxy` grants of this session's policy; the proxy
+                // (if provisioned) serves exactly these and nothing else.
+                let mut sandbox = self.engine.inner.sandbox.clone();
+                let mut policy = data.policy.clone();
+                if let Some((file, identity)) = &sandbox.native.net_grants_file {
+                    // Read per call: a revoke from another terminal applies immediately.
+                    policy.grants.extend(crate::net_proxy::grants::active(
+                        file,
+                        identity,
+                        now_ms(),
+                    ));
+                }
+                sandbox.native.net_allowlist =
+                    crate::net_proxy::Allowlist::from_policy(&policy, now_ms());
+                sandbox
+            },
             jobs: self.engine.inner.jobs.clone(),
             artifacts: self.engine.inner.artifacts.clone(),
             artifact_refs: data
@@ -3976,6 +4044,13 @@ impl SessionHandle {
                 );
                 result.data =
                     json!({"message":crate::completion::diagnostic_excerpt(&e.message, 2000)});
+                if matches!(def.name.as_str(), "process.run" | "process.start") {
+                    result.data["sandbox_receipt"] = crate::observability::receipt_for_error(
+                        prepared["sandbox"]["backend"].as_str().unwrap_or("unknown"),
+                        start.elapsed().as_millis() as u64,
+                        &e,
+                    );
+                }
                 result
             }
         };

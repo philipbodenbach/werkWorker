@@ -2,6 +2,37 @@
 //! Loading is read-only and fails closed: a JSON receipt is not proof of WFP policy.
 #[path = "windows_appcontainer_storage.rs"]
 mod appcontainer;
+#[path = "windows_attach.rs"]
+mod attach;
+#[path = "windows_deprovision.rs"]
+mod deprovision;
+#[path = "windows_installed_toolchain.rs"]
+mod installed_toolchain;
+// Optional loopback-proxy network policy (N2); absent from a provisioning without the option.
+#[path = "windows_provision_network.rs"]
+pub mod network;
+/// Optional sink for short progress lines (`ww-windows-provision` forwards them to the
+/// terminal and to the report pipe). Output only; it never influences provisioning.
+static PROGRESS: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+pub fn set_progress_reporter(reporter: fn(&str)) {
+    let _ = PROGRESS.set(reporter);
+}
+fn progress(message: impl AsRef<str>) {
+    if let Some(report) = PROGRESS.get() {
+        report(message.as_ref());
+    }
+}
+pub use attach::{
+    AttachPlan, AttachReport, Attachment, AttachmentHealth, AttachmentInfo, AttachmentState,
+    CONFIRM_OBJECTS, DenyList, DenyTarget, DetachReport, FindingInfo, HARD_LIMIT_OBJECTS,
+    Preflight, accept_finding, attach, attachment_admits, detach, list_attachments, list_findings,
+    plan_attachment, project_metadata_trusted, sandbox_owned_metadata,
+};
+pub use deprovision::{
+    DeprovisionPlan, DeprovisionReport, ListedAccount, deprovision, deprovision_dry_run,
+    list_provisioned_accounts,
+};
+
 use crate::core::{Result, WorkerError};
 pub(super) use appcontainer::verified_runner_local_app_data;
 pub use appcontainer::{setup_account_package, verify_appcontainer_storage};
@@ -32,7 +63,16 @@ use windows_sys::{
     core::GUID,
 };
 
-const SCHEMA: u32 = 5;
+/// Schema 6 adds `attachments`; manifests of schema 5 (no attachments) stay loadable.
+const SCHEMA: u32 = 6;
+const MIN_SCHEMA: u32 = 5;
+/// Schema 7 adds `network_proxy` and is written only when the provisioning has that option;
+/// every other provisioning keeps writing schema 6 byte for byte.
+pub(crate) const NETWORK_SCHEMA: u32 = 7;
+pub use network::{NetworkAccess, NetworkProxyManifest, ProxyPorts};
+/// Lets Cargo find the provisioned MSVC linker without a project `.cargo/config.toml`.
+/// The value must be one `link.exe` inside the read-only toolchain roots.
+pub const LINKER_ENVIRONMENT_KEY: &str = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER";
 // ACCESS_ALLOWED_ACE_TYPE from winnt.h; no object/callback ACE is accepted.
 const ALLOW_ACE: u8 = 0;
 const ADMIN: &str = "S-1-5-32-544";
@@ -76,9 +116,24 @@ pub struct ProvisionRequest {
     pub host_sid: String,
     /// Explicit runtime trees copied into the new protected installation.
     pub toolchain_sources: Vec<PathBuf>,
-    /// PATH/LIB/INCLUDE/LIBPATH/CARGO_HOME/RUSTUP_HOME/RUSTC only; templates
-    /// {toolchain0}, {workspace}, {temp} resolve to the newly provisioned paths.
+    /// Indices of machine-installed source trees to verify and reuse in place.
+    /// All other source trees retain their private-copy behavior.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_toolchain_indices: Vec<usize>,
+    /// Toolchain lookup paths belong below `{toolchainN}`. An explicit
+    /// `CARGO_HOME` must select `{temp}\cargo`, inside the private profile.
     pub toolchain_environment: BTreeMap<String, String>,
+    /// Per source index: relative paths (or `*.ext` suffixes) that are NOT copied. This only
+    /// ever copies less; the host environment checks still require every input to exist.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub toolchain_excludes: BTreeMap<usize, Vec<String>>,
+    /// Opt-in: loopback ports (at most 16, inside 1024-65535) on which the sandbox account may
+    /// reach the host's allowlist proxy, plus a loopback exemption for the AppContainer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_proxy_ports: Option<ProxyPorts>,
+    /// Required with `network_proxy_ports`: PEM bundle copied into the read-only network tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_ca_bundle: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,6 +150,8 @@ pub struct ProvisionManifest {
     pub runner: PathBuf,
     pub runner_sha256: String,
     pub toolchain_roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub installed_toolchain_hashes: BTreeMap<usize, String>,
     pub toolchain_environment: BTreeMap<String, String>,
     pub network_sublayer_key: String,
     /// BFE may assign the closest available weight instead of the requested one.
@@ -103,10 +160,30 @@ pub struct ProvisionManifest {
     pub network_filter_keys: Vec<String>,
     pub session_id: u32,
     pub credential_file: String,
+    /// Attached existing project folders (informational: every one is re-verified against the
+    /// real folder and its journal at launch).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// Schema 7: the optional loopback-proxy network policy. Absent means no network at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_proxy: Option<NetworkProxyManifest>,
 }
 
 pub struct Provisioning {
     pub manifest: ProvisionManifest,
+    /// Result of the independent launch check of the proxy option (never fails the launch).
+    pub network: NetworkAccess,
+    /// The workspace this launch was admitted for: the primary one or a verified attachment.
+    pub workspace: PathBuf,
+    /// Deny targets of the verified attachment; `None` for the primary workspace.
+    pub attachment_denied: Option<Vec<DenyTarget>>,
+    /// Receipt lines of the launch scan of an attached folder (see `scan_attachment`).
+    attachment_notes: std::sync::Mutex<Vec<String>>,
+    /// The provisioning root (findings and the scan marker live there).
+    provisioning_root: PathBuf,
+    /// The attached folders the pre-run scan checked, with the identity of the candidates it
+    /// saw in each (the post-run scan compares).
+    attachment_scan: std::sync::Mutex<Vec<attach::ScannedFolder>>,
     pub manifest_digest: String,
     credential: File,
     invocation_lock: File,
@@ -253,14 +330,51 @@ fn parse_sid(value: &str) -> Result<Local> {
 unsafe extern "system" {
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
 }
-fn current_session() -> Result<u32> {
+pub(super) fn current_session() -> Result<u32> {
     let mut session = 0;
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 || session == 0 {
         return Err(fail("Dedicated package requires an interactive session"));
     }
     Ok(session)
 }
-fn current_sid() -> Result<String> {
+/// The sandbox belongs to the Windows user who set it up, not to one sign-in session: the
+/// manifest's host SID must equal the launching user's SID and the launch must come from an
+/// interactive (non-zero) session, because the payload's private window station and desktop are
+/// created in the caller's session. The manifest's recorded session id plays no part.
+pub(super) fn check_user_binding(
+    manifest_host_sid: &str,
+    current_host_sid: &str,
+    current_session: u32,
+) -> Result<()> {
+    if manifest_host_sid != current_host_sid {
+        return Err(user_mismatch());
+    }
+    if current_session == 0 {
+        return Err(fail("Dedicated package requires an interactive session"));
+    }
+    Ok(())
+}
+/// Text of every refusal caused by the provisioning belonging to another Windows account.
+/// `cli_sandbox::is_user_mismatch` recognises it to show the plain-language next step.
+const USER_MISMATCH: &str = "Provisioning belongs to a different Windows user";
+fn user_mismatch() -> WorkerError {
+    fail(USER_MISMATCH)
+}
+/// A local or domain account SID (`S-1-5-21-...`), as opposed to a well-known principal.
+fn is_account_user_sid(sid: &str) -> bool {
+    sid.starts_with("S-1-5-21-")
+}
+/// The first look at a provisioning directory or manifest is made as the launching user. When
+/// Windows itself denies access, the object belongs to another account: say so. Only the
+/// classification changes; the launch is refused either way.
+fn denied_means_other_user(error: WorkerError) -> WorkerError {
+    if error.code == "io_error" && error.message.contains("PermissionDenied") {
+        user_mismatch()
+    } else {
+        error
+    }
+}
+pub(super) fn current_sid() -> Result<String> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(last("Open host identity"));
@@ -271,7 +385,7 @@ fn current_sid() -> Result<String> {
     }
     result
 }
-fn token_user_sid(token: HANDLE) -> Result<String> {
+pub(super) fn token_user_sid(token: HANDLE) -> Result<String> {
     let mut bytes = 0;
     unsafe {
         GetTokenInformation(token, TokenUser, null_mut(), 0, &mut bytes);
@@ -346,6 +460,49 @@ fn account_sid(name: &str) -> Result<String> {
     }
     sid_text(sid.as_mut_ptr().cast())
 }
+/// The account name of a SID (`DOMAIN\name`) for messages; `None` when Windows cannot name it.
+pub(super) fn account_label(sid: &str) -> Option<String> {
+    let sid = parse_sid(sid).ok()?;
+    let (mut name_size, mut domain_size, mut usage) = (0u32, 0u32, 0);
+    unsafe {
+        LookupAccountSidW(
+            null(),
+            sid.0,
+            null_mut(),
+            &mut name_size,
+            null_mut(),
+            &mut domain_size,
+            &mut usage,
+        );
+    }
+    if name_size == 0 || name_size > 65536 || domain_size > 65536 {
+        return None;
+    }
+    let mut name = vec![0u16; name_size as usize];
+    let mut domain = vec![0u16; domain_size.max(1) as usize];
+    if unsafe {
+        LookupAccountSidW(
+            null(),
+            sid.0,
+            name.as_mut_ptr(),
+            &mut name_size,
+            domain.as_mut_ptr(),
+            &mut domain_size,
+            &mut usage,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&name[..name_size as usize]);
+    let domain = String::from_utf16_lossy(&domain[..domain_size as usize]);
+    Some(if domain.is_empty() {
+        name
+    } else {
+        format!("{domain}\\{name}")
+    })
+}
+
 fn add_standard_user_membership(user_sid: &str) -> Result<()> {
     // NetUserAdd does not establish local Users membership. Resolve the built-in
     // group by SID because its name is localized (for example, "Benutzer").
@@ -496,7 +653,12 @@ fn trusted_acl(handle: HANDLE, host_sid: &str, sandbox: &[(&str, u32)]) -> Resul
         )
     })?;
     let _sd = Local(sd);
-    if ![host_sid, ADMIN, SYSTEM].contains(&sid_text(owner)?.as_str()) || dacl.is_null() {
+    let owner = sid_text(owner)?;
+    if ![host_sid, ADMIN, SYSTEM].contains(&owner.as_str()) || dacl.is_null() {
+        // An asset owned by another account is that account's sandbox, not ours.
+        if is_account_user_sid(&owner) && owner != host_sid {
+            return Err(user_mismatch());
+        }
         return Err(fail("Provisioning owner/DACL is not trusted"));
     }
     if unsafe { (*dacl).AceCount } == 0 {
@@ -520,7 +682,13 @@ fn trusted_acl(handle: HANDLE, host_sid: &str, sandbox: &[(&str, u32)]) -> Resul
                 .iter()
                 .enumerate()
                 .find(|(_, (sid, _))| *sid == principal)
-                .ok_or_else(|| fail("Provisioning assets grant unexpected access"))?;
+                .ok_or_else(|| {
+                    if is_account_user_sid(&principal) {
+                        user_mismatch()
+                    } else {
+                        fail("Provisioning assets grant unexpected access")
+                    }
+                })?;
             if allow.Mask & !allowed != 0 {
                 return Err(fail("Provisioning assets grant unexpected access"));
             }
@@ -684,6 +852,80 @@ fn network_sublayer_weight(engine: &Engine, sublayer: GUID) -> Result<u16> {
         None => Err(fail("Required network sublayer is empty")),
     }
 }
+/// Display name shared by the sublayer and every filter of one account.
+fn network_object_name(username: &str) -> String {
+    format!("werkWorker {username} network deny")
+}
+/// Compares a NUL-terminated WFP display name without trusting its length.
+fn wide_ptr_equals(ptr: *const u16, expected: &str) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let mut len = 0;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+            if len > 4096 {
+                return false;
+            }
+        }
+        std::slice::from_raw_parts(ptr, len)
+            .iter()
+            .copied()
+            .eq(expected.encode_utf16())
+    }
+}
+/// The security descriptor bytes every deny condition must carry for `user_sid`.
+fn expected_condition_bytes(user_sid: &str) -> Result<Vec<u8>> {
+    let sd = user_condition(user_sid)?;
+    let size = unsafe { GetSecurityDescriptorLength(sd.0) } as usize;
+    Ok(unsafe { std::slice::from_raw_parts(sd.0.cast::<u8>(), size) }.to_vec())
+}
+/// Exact identity of one deny filter: key, layer, sublayer, flags, weight,
+/// action, display name and its single condition granting only the account.
+/// Shared by launch verification and by `--deprovision` before any deletion.
+fn check_deny_filter(
+    f: &FWPM_FILTER0,
+    key: GUID,
+    layer: GUID,
+    condition_key: GUID,
+    sublayer: GUID,
+    name: &str,
+    expected_bytes: &[u8],
+) -> Result<()> {
+    if !same_guid(f.filterKey, key)
+        || !same_guid(f.layerKey, layer)
+        || !same_guid(f.subLayerKey, sublayer)
+        || f.flags != FWPM_FILTER_FLAG_PERSISTENT
+        || f.weight.r#type != FWP_UINT8
+        || unsafe { f.weight.Anonymous.uint8 } != 15
+        || f.action.r#type != FWP_ACTION_BLOCK
+        || f.numFilterConditions != 1
+        || f.filterCondition.is_null()
+        || !wide_ptr_equals(f.displayData.name, name)
+    {
+        return Err(fail("Required WFP deny filter changed"));
+    }
+    let c = unsafe { &*f.filterCondition };
+    if !same_guid(c.fieldKey, condition_key)
+        || c.matchType != FWP_MATCH_EQUAL
+        || c.conditionValue.r#type != FWP_SECURITY_DESCRIPTOR_TYPE
+    {
+        return Err(fail("Network deny is not an unconditional account match"));
+    }
+    let blob = unsafe { c.conditionValue.Anonymous.sd };
+    if blob.is_null()
+        || unsafe { (*blob).size as usize } != expected_bytes.len()
+        || unsafe { (*blob).data }.is_null()
+    {
+        return Err(fail("Network account descriptor changed"));
+    }
+    if unsafe { std::slice::from_raw_parts((*blob).data, (*blob).size as usize) } != expected_bytes
+    {
+        return Err(fail("Network deny account identity changed"));
+    }
+    Ok(())
+}
 fn verify_network(manifest: &ProvisionManifest) -> Result<()> {
     if manifest.network_filter_keys.len() != DENY_FILTERS.len() {
         return Err(fail("Incomplete network filter receipt"));
@@ -697,54 +939,26 @@ fn verify_network(manifest: &ProvisionManifest) -> Result<()> {
             manifest.network_sublayer_weight
         )));
     }
-    let expected_sd = user_condition(&manifest.user_sid)?;
-    let expected_size = unsafe { GetSecurityDescriptorLength(expected_sd.0) } as usize;
-    let expected_bytes =
-        unsafe { std::slice::from_raw_parts(expected_sd.0.cast::<u8>(), expected_size) };
+    let expected_bytes = expected_condition_bytes(&manifest.user_sid)?;
+    let name = network_object_name(&manifest.username);
     for (text, (layer, condition_key)) in manifest.network_filter_keys.iter().zip(DENY_FILTERS) {
         let key = guid(text)?;
         let mut filter = null_mut();
         status("Read required account network deny", unsafe {
             FwpmFilterGetByKey0(engine.0, &key, &mut filter)
         })?;
-        let result = (|| {
-            if filter.is_null() {
-                return Err(fail("Empty WFP filter"));
-            }
-            let f = unsafe { &*filter };
-            if !same_guid(f.filterKey, key)
-                || !same_guid(f.layerKey, layer)
-                || !same_guid(f.subLayerKey, sublayer)
-                || f.flags != FWPM_FILTER_FLAG_PERSISTENT
-                || f.weight.r#type != FWP_UINT8
-                || unsafe { f.weight.Anonymous.uint8 } != 15
-                || f.action.r#type != FWP_ACTION_BLOCK
-                || f.numFilterConditions != 1
-                || f.filterCondition.is_null()
-            {
-                return Err(fail("Required WFP deny filter changed"));
-            }
-            let c = unsafe { &*f.filterCondition };
-            if !same_guid(c.fieldKey, condition_key)
-                || c.matchType != FWP_MATCH_EQUAL
-                || c.conditionValue.r#type != FWP_SECURITY_DESCRIPTOR_TYPE
-            {
-                return Err(fail("Network deny is not an unconditional account match"));
-            }
-            let blob = unsafe { c.conditionValue.Anonymous.sd };
-            if blob.is_null()
-                || unsafe { (*blob).size as usize } != expected_size
-                || unsafe { (*blob).data }.is_null()
-            {
-                return Err(fail("Network account descriptor changed"));
-            }
-            if unsafe { std::slice::from_raw_parts((*blob).data, (*blob).size as usize) }
-                != expected_bytes
-            {
-                return Err(fail("Network deny account identity changed"));
-            }
-            Ok(())
-        })();
+        let result = match unsafe { filter.as_ref() } {
+            None => Err(fail("Empty WFP filter")),
+            Some(f) => check_deny_filter(
+                f,
+                key,
+                layer,
+                condition_key,
+                sublayer,
+                &name,
+                &expected_bytes,
+            ),
+        };
         unsafe {
             FwpmFreeMemory0((&mut filter as *mut *mut FWPM_FILTER0).cast());
         }
@@ -755,29 +969,73 @@ fn verify_network(manifest: &ProvisionManifest) -> Result<()> {
 pub(super) fn is_toolchain_environment_key(name: &str) -> bool {
     matches!(
         name,
-        "PATH" | "LIB" | "INCLUDE" | "LIBPATH" | "CARGO_HOME" | "RUSTUP_HOME" | "RUSTC"
+        "PATH"
+            | "LIB"
+            | "INCLUDE"
+            | "LIBPATH"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "RUSTC"
+            | LINKER_ENVIRONMENT_KEY
     )
 }
-fn validate_environment(manifest: &ProvisionManifest) -> Result<()> {
-    for (name, value) in &manifest.toolchain_environment {
+/// Host-set, never user-controlled: makes cargo fail at once instead of trying the network.
+pub(super) const OFFLINE_ENVIRONMENT_KEY: &str = "CARGO_NET_OFFLINE";
+/// The only accepted value of [`OFFLINE_ENVIRONMENT_KEY`].
+pub(super) const OFFLINE_ENVIRONMENT_VALUE: &str = "true";
+/// Keys the runner accepts in the payload environment: toolchain keys plus the offline flag.
+/// The offline flag is deliberately not a toolchain key, so a provisioning manifest cannot carry it.
+pub(super) fn is_approved_payload_environment_key(name: &str) -> bool {
+    is_toolchain_environment_key(name)
+        || name == OFFLINE_ENVIRONMENT_KEY
+        || super::windows_net_env::is_network_environment_key(name)
+}
+/// Environment keys whose value is exactly one file (not a directory list).
+fn is_toolchain_file_key(name: &str) -> bool {
+    matches!(name, "RUSTC" | LINKER_ENVIRONMENT_KEY)
+}
+fn validate_environment(
+    environment: &BTreeMap<String, String>,
+    toolchains: &[PathBuf],
+    private_temp: &Path,
+) -> Result<()> {
+    for (name, value) in environment {
         if !is_toolchain_environment_key(name) || value.is_empty() || value.contains('\0') {
             return Err(fail("Unexpected toolchain environment entry"));
         }
+        if name == "CARGO_HOME" {
+            if Path::new(value) != private_temp.join("cargo") || value.contains(';') {
+                return Err(fail("CARGO_HOME must use the private temp cargo directory"));
+            }
+            continue;
+        }
+        if (is_toolchain_file_key(name) || name == "RUSTUP_HOME") && value.contains(';') {
+            return Err(fail(format!("Expected one path for {name}")));
+        }
+        if name == LINKER_ENVIRONMENT_KEY
+            && !Path::new(value)
+                .file_name()
+                .is_some_and(|file| file.eq_ignore_ascii_case("link.exe"))
+        {
+            return Err(fail(format!("{name} must name link.exe")));
+        }
         for part in value.split(';') {
             let path = Path::new(part);
+            let suffix = toolchains
+                .iter()
+                .find_map(|root| path.strip_prefix(root).ok())
+                .ok_or_else(|| fail(format!("Unapproved root for {name}")))?;
             if !path.is_absolute()
-                || !manifest
-                    .toolchain_roots
-                    .iter()
-                    .chain([&manifest.workspace, &manifest.private_temp])
-                    .any(|root| path.starts_with(root))
+                || part.contains('"')
+                || suffix.components().any(|component| {
+                    let std::path::Component::Normal(name) = component else {
+                        return true;
+                    };
+                    let name = name.to_string_lossy();
+                    name.ends_with(['.', ' ']) || name.contains(':')
+                })
             {
-                return Err(fail(format!(
-                    "Toolchain environment {name} escapes provisioned roots"
-                )));
-            }
-            if part.contains("..") {
-                return Err(fail("Relative components in toolchain environment"));
+                return Err(fail(format!("Ambiguous path for {name}")));
             }
         }
     }
@@ -785,13 +1043,33 @@ fn validate_environment(manifest: &ProvisionManifest) -> Result<()> {
 }
 /// Pin and inspect the exact configured provisioning state before every launch.
 pub fn load(path: &Path, workspace: &Path) -> Result<Provisioning> {
+    load_checked(path, Some(workspace))
+}
+
+/// [`load`] for the read-only audit: every check of a launch (provisioning folder, manifest,
+/// credential, account, user binding, toolchains, network) except pinning a workspace, which
+/// the audit does not use, so it still works when the primary workspace folder is gone. The
+/// result can audit the sandbox; it never launches anything (no workspace was verified).
+pub fn load_for_audit(path: &Path) -> Result<Provisioning> {
+    load_checked(path, None)
+}
+
+fn load_checked(path: &Path, workspace: Option<&Path>) -> Result<Provisioning> {
+    // `provisioning.pending` is a recovery record for --deprovision, never a launch receipt.
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pending"))
+    {
+        return Err(fail("An incomplete provisioning record cannot be loaded"));
+    }
     let host = current_sid()?;
     let mut guards = Vec::new();
     let provisioning_root = path
         .parent()
         .ok_or_else(|| fail("Missing provisioning directory"))?;
-    pin_directory(provisioning_root, &host, &[], &mut guards)?;
-    let mut manifest_file = trusted_file(path, &host, &[], &mut guards)?;
+    pin_directory(provisioning_root, &host, &[], &mut guards).map_err(denied_means_other_user)?;
+    let mut manifest_file =
+        trusted_file(path, &host, &[], &mut guards).map_err(denied_means_other_user)?;
     if manifest_file.metadata()?.len() > 1024 * 1024 {
         return Err(fail("Oversized provisioning manifest"));
     }
@@ -799,13 +1077,13 @@ pub fn load(path: &Path, workspace: &Path) -> Result<Provisioning> {
     manifest_file.read_to_end(&mut bytes)?;
     let manifest: ProvisionManifest = serde_json::from_slice(&bytes)
         .map_err(|e| fail(format!("Invalid provisioning manifest: {e}")))?;
-    if manifest.schema_version != SCHEMA
-        || manifest.host_sid != host
+    if manifest.host_sid != host {
+        return Err(user_mismatch());
+    }
+    if !(MIN_SCHEMA..=NETWORK_SCHEMA).contains(&manifest.schema_version)
         || manifest.credential_file != SECRET_FILE
     {
-        return Err(fail(
-            "Provisioning version/host/credential identity mismatch",
-        ));
+        return Err(fail("Provisioning version/credential identity mismatch"));
     }
     if appcontainer::package_sid(&manifest.user_sid)? != manifest.appcontainer_sid {
         return Err(fail(
@@ -813,19 +1091,45 @@ pub fn load(path: &Path, workspace: &Path) -> Result<Provisioning> {
         ));
     }
     appcontainer::verify_writer(&manifest.username, &manifest.writer_sid)?;
-    let pinned_workspace = pin_chain(workspace, &mut guards)?;
-    if pin_directory(
-        &manifest.workspace,
-        &host,
-        &[
-            (&manifest.user_sid, SANDBOX_MODIFY),
-            (&manifest.appcontainer_sid, SANDBOX_MODIFY),
-            (&manifest.writer_sid, SANDBOX_MODIFY),
-        ],
-        &mut guards,
-    )? != pinned_workspace
-    {
-        return Err(fail("Provisioning belongs to a different workspace"));
+    let mut attachment_denied = None;
+    let pinned_workspace = match workspace {
+        Some(workspace) => pin_chain(workspace, &mut guards)?,
+        // The audit: nothing is launched, no workspace is admitted.
+        None => PathBuf::new(),
+    };
+    // The primary workspace always takes the strict path (protected DACL, Low label). Only a
+    // different folder can be an attachment, and then the real folder and the journal decide.
+    let is_primary = workspace.is_some()
+        && std::fs::canonicalize(&manifest.workspace)
+            .is_ok_and(|primary| primary == pinned_workspace);
+    if workspace.is_none() {
+        // The audit admits no workspace: neither the primary one nor an attachment is pinned.
+    } else if is_primary {
+        if pin_directory(
+            &manifest.workspace,
+            &host,
+            &[
+                (&manifest.user_sid, SANDBOX_MODIFY),
+                (&manifest.appcontainer_sid, SANDBOX_MODIFY),
+                (&manifest.writer_sid, SANDBOX_MODIFY),
+            ],
+            &mut guards,
+        )? != pinned_workspace
+        {
+            return Err(fail("Provisioning belongs to a different workspace"));
+        }
+    } else {
+        let entry = manifest
+            .attachments
+            .iter()
+            .find(|a| std::fs::canonicalize(&a.path).is_ok_and(|p| p == pinned_workspace))
+            .ok_or_else(|| fail("Provisioning belongs to a different workspace"))?;
+        let (verified, denied) =
+            attach::verify_attachment(provisioning_root, &manifest, entry, &host, &mut guards)?;
+        if verified != pinned_workspace {
+            return Err(fail("Provisioning belongs to a different workspace"));
+        }
+        attachment_denied = Some(denied);
     }
     pin_directory(
         &manifest.private_temp,
@@ -837,7 +1141,22 @@ pub fn load(path: &Path, workspace: &Path) -> Result<Provisioning> {
         ],
         &mut guards,
     )?;
-    for toolchain in &manifest.toolchain_roots {
+    if manifest
+        .installed_toolchain_hashes
+        .keys()
+        .any(|i| *i >= manifest.toolchain_roots.len())
+    {
+        return Err(fail("Invalid installed toolchain index"));
+    }
+    for (index, toolchain) in manifest.toolchain_roots.iter().enumerate() {
+        if let Some(expected) = manifest.installed_toolchain_hashes.get(&index) {
+            if installed_toolchain::pin(toolchain, &mut guards)? != *expected {
+                return Err(fail(
+                    "Installed toolchain content changed since provisioning",
+                ));
+            }
+            continue;
+        }
         pin_directory(
             toolchain,
             &host,
@@ -848,7 +1167,47 @@ pub fn load(path: &Path, workspace: &Path) -> Result<Provisioning> {
             &mut guards,
         )?;
     }
-    validate_environment(&manifest)?;
+    validate_environment(
+        &manifest.toolchain_environment,
+        &manifest.toolchain_roots,
+        &manifest.private_temp,
+    )?;
+    // Pin each named compiler and search directory for the lifetime of the
+    // launch. A lexical prefix alone cannot identify a substituted executable
+    // or a junction below a provisioned root.
+    let read_only = [
+        (manifest.user_sid.as_str(), SANDBOX_RX),
+        (manifest.appcontainer_sid.as_str(), SANDBOX_RX),
+    ];
+    for (name, value) in &manifest.toolchain_environment {
+        if name == "CARGO_HOME" {
+            continue; // Cargo may create its private home on first use.
+        }
+        for part in value.split(';') {
+            let path = Path::new(part);
+            if manifest.installed_toolchain_hashes.keys().any(|&index| {
+                manifest
+                    .toolchain_roots
+                    .get(index)
+                    .is_some_and(|root| path.starts_with(root))
+            }) {
+                // The complete installed tree is already verified and pinned.
+                let metadata = std::fs::metadata(path)?;
+                if (is_toolchain_file_key(name) && !metadata.is_file())
+                    || (!is_toolchain_file_key(name) && !metadata.is_dir())
+                {
+                    return Err(fail(format!("Wrong toolchain input type for {name}")));
+                }
+                continue;
+            }
+            if is_toolchain_file_key(name) {
+                let compiler = trusted_file(path, &host, &read_only, &mut guards)?;
+                guards.push(compiler);
+            } else {
+                pin_directory(path, &host, &read_only, &mut guards)?;
+            }
+        }
+    }
     let mut runner = trusted_file(
         &manifest.runner,
         &host,
@@ -894,13 +1253,21 @@ pub fn load(path: &Path, workspace: &Path) -> Result<Provisioning> {
     trusted_acl(invocation_lock.as_raw_handle(), &host, &[])?;
     validate_account(&manifest)?;
     verify_network(&manifest)?;
-    if current_session()? != manifest.session_id {
-        return Err(fail(
-            "Provisioning belongs to a different interactive session",
-        ));
-    }
+    // User binding: any interactive session of the provisioning user may launch; the recorded
+    // `session_id` is informational only.
+    check_user_binding(&manifest.host_sid, &host, current_session()?)?;
+    // After every mandatory check above (the user binding included): the optional proxy
+    // policy is verified on its own; a problem downgrades this launch to "no network", a
+    // permit filter changed since setup refuses it.
+    let network = network::verify_launch(&manifest, &mut guards)?;
     Ok(Provisioning {
+        network,
         manifest,
+        workspace: pinned_workspace,
+        attachment_denied,
+        attachment_notes: std::sync::Mutex::new(Vec::new()),
+        provisioning_root: provisioning_root.to_path_buf(),
+        attachment_scan: std::sync::Mutex::new(Vec::new()),
         manifest_digest: format!("{:x}", Sha256::digest(&bytes)),
         credential,
         invocation_lock,
@@ -920,6 +1287,63 @@ impl Provisioning {
                 format!("Provisioned workspace is already active or cannot be locked: {error}"),
             )
         })
+    }
+    /// Every admission (each tool call): no walk. A marker a crash left open is compared
+    /// first, then the admission waits while any attached folder has unreviewed findings.
+    pub fn check_attachments(&self) -> Result<()> {
+        attach::admission_check(
+            &self.provisioning_root,
+            &self.manifest,
+            &self.manifest.host_sid,
+        )
+    }
+    /// ONCE per payload, right before it can exist: for EVERY attached folder of the
+    /// provisioning, whatever folder this launch is for (all launches share the three sandbox
+    /// SIDs, so a run anywhere can write into any attached folder), refuses while findings are
+    /// unreviewed, then protects repository metadata the user created since the last run (see
+    /// `windows_attach_scan.rs`) and opens the check the post-run scan closes. Call while
+    /// holding the invocation lock with no tree of this provisioning alive.
+    pub fn scan_attachment(&self) -> Result<()> {
+        let pre = attach::pre_run_scan(
+            &self.provisioning_root,
+            &self.manifest,
+            &self.manifest.host_sid,
+            false,
+        )?;
+        *self.attachment_notes.lock().unwrap() = pre.notes;
+        *self.attachment_scan.lock().unwrap() = pre.folders;
+        Ok(())
+    }
+    /// The payload of the last `scan_attachment` never started: the check it opened is closed.
+    pub fn abandon_attachment_scan(&self) {
+        self.attachment_scan.lock().unwrap().clear();
+        if let Err(error) = attach::abandon_pre_run(&self.provisioning_root, &self.manifest) {
+            self.attachment_notes.lock().unwrap().push(format!(
+                "the check for repository metadata could not be closed: {}",
+                error.message
+            ));
+        }
+    }
+    /// After the payload's job drained, still under the invocation lock: records what the run
+    /// created that the user's own git or editor could run (blocks further launches until
+    /// reviewed) and adds it to the receipt lines. Never fails the run: an error is itself
+    /// reported as a note.
+    pub fn scan_attachment_after_run(&self) {
+        // Also with nothing scanned: folders that were away at the pre-run scan and are back
+        // are checked, and the marker is closed.
+        let folders = self.attachment_scan.lock().unwrap().clone();
+        let notes = attach::post_run_scan(&self.provisioning_root, &self.manifest, &folders)
+        .unwrap_or_else(|error| {
+            vec![format!(
+                "the check for repository metadata created by the sandbox could not be recorded: {}",
+                error.message
+            )]
+        });
+        self.attachment_notes.lock().unwrap().extend(notes);
+    }
+    /// The receipt lines of the last `scan_attachment` (taken once).
+    pub fn take_attachment_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.attachment_notes.lock().unwrap())
     }
     /// Requires the owned invocation lock. Even a stopped tree remains blocked
     /// after host death until explicit trusted recovery confirms all cleanup.
@@ -1043,7 +1467,85 @@ fn set_acl(path: &Path, sddl: &str) -> Result<()> {
         )
     })
 }
+/// Size for the progress line only; errors and links count as zero.
+fn dir_megabytes(root: &Path) -> u64 {
+    let (mut bytes, mut pending) = (0u64, vec![root.to_path_buf()]);
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match entry.metadata() {
+                Ok(m) if m.is_dir() => pending.push(entry.path()),
+                Ok(m) => bytes += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    bytes >> 20
+}
+
+/// Normalized exclusion pattern: `/` separators, lower case, no leading or trailing slash.
+fn normalize_exclude(pattern: &str) -> String {
+    pattern
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// Whether `relative` (below the source root) is excluded: an exact relative path (which
+/// also excludes everything below it) or a `*.ext` file-name suffix at any depth.
+pub fn is_excluded_path(relative: &Path, patterns: &[String]) -> bool {
+    let text = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("/");
+    let name = text.rsplit('/').next().unwrap_or_default();
+    patterns.iter().any(|pattern| {
+        let pattern = normalize_exclude(pattern);
+        match pattern.strip_prefix('*') {
+            Some(suffix) => !suffix.is_empty() && name.ends_with(suffix),
+            None => pattern == text,
+        }
+    })
+}
+
+fn validate_excludes(request: &ProvisionRequest) -> Result<()> {
+    for (index, patterns) in &request.toolchain_excludes {
+        if *index >= request.toolchain_sources.len()
+            || request.installed_toolchain_indices.contains(index)
+        {
+            return Err(fail(
+                "Exclusions name an unknown or in-place toolchain source",
+            ));
+        }
+        for pattern in patterns {
+            let normalized = normalize_exclude(pattern);
+            let wildcard = normalized.strip_prefix('*');
+            let bad = normalized.is_empty()
+                || normalized.len() > 260
+                || normalized.contains([':', '\0', '"', '?'])
+                || normalized
+                    .split('/')
+                    .any(|part| part == ".." || part == ".")
+                || wildcard.is_some_and(|rest| rest.is_empty() || rest.contains(['*', '/']))
+                || (wildcard.is_none() && normalized.contains('*'));
+            if bad {
+                return Err(fail(format!("Invalid toolchain exclusion: {pattern}")));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+    copy_tree_filtered(source, target, Path::new(""), &[])
+}
+
+fn copy_tree_filtered(
+    source: &Path,
+    target: &Path,
+    relative: &Path,
+    excludes: &[String],
+) -> Result<()> {
     // Open first without following reparse points, and prohibit source writes or
     // replacement while copying. Directory handles stay live throughout recursion.
     let mut input = OpenOptions::new()
@@ -1059,7 +1561,16 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
         std::fs::create_dir(target)?;
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+            let below = relative.join(entry.file_name());
+            if is_excluded_path(&below, excludes) {
+                continue;
+            }
+            copy_tree_filtered(
+                &entry.path(),
+                &target.join(entry.file_name()),
+                &below,
+                excludes,
+            )?;
         }
     } else if metadata.is_file() {
         let mut output = OpenOptions::new()
@@ -1079,7 +1590,7 @@ fn install_network(manifest: &mut ProvisionManifest) -> Result<()> {
         FwpmTransactionBegin0(engine.0, 0)
     })?;
     let result = (|| {
-        let name = wide(format!("werkWorker {} network deny", manifest.username))?;
+        let name = wide(network_object_name(&manifest.username))?;
         let key = guid(&manifest.network_sublayer_key)?;
         let sd = descriptor(&format!(
             "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{})",
@@ -1134,6 +1645,15 @@ fn install_network(manifest: &mut ProvisionManifest) -> Result<()> {
                 FwpmFilterAdd0(engine.0, &filter, sd.0, null_mut())
             })?;
         }
+        // Optional proxy permits: same sublayer and transaction, so a failure leaves neither.
+        if let Some(proxy) = &manifest.network_proxy {
+            network::add_permits(
+                &mut network::WfpStore(&engine),
+                manifest,
+                proxy,
+                &expected_condition_bytes(&manifest.user_sid)?,
+            )?;
+        }
         status("Commit account network deny", unsafe {
             FwpmTransactionCommit0(engine.0)
         })
@@ -1150,7 +1670,22 @@ fn install_network(manifest: &mut ProvisionManifest) -> Result<()> {
     // https://learn.microsoft.com/en-us/windows/win32/fwp/installing-a-provider
     manifest.network_sublayer_weight =
         network_sublayer_weight(&engine, guid(&manifest.network_sublayer_key)?)?;
-    verify_network(manifest)
+    verify_network(manifest)?;
+    if let Some(proxy) = &manifest.network_proxy {
+        // The exemption is a separate system list, so it follows the committed filters. A
+        // failure here is recoverable: the recovery record already names the filters and
+        // `--deprovision` removes the exemption only if it is present.
+        progress("Adding the loopback exemption for the sandbox package...");
+        network::add_exemption(&mut network::SystemExemptions, &manifest.appcontainer_sid)?;
+        network::verify_policy(
+            &mut network::WfpStore(&engine),
+            &mut network::SystemExemptions,
+            manifest,
+            proxy,
+            &expected_condition_bytes(&manifest.user_sid)?,
+        )?;
+    }
+    Ok(())
 }
 fn enable_account(username: &str, enabled: bool) -> Result<()> {
     let flags = USER_INFO_1008 {
@@ -1169,6 +1704,31 @@ fn enable_account(username: &str, enabled: bool) -> Result<()> {
         )
     })
 }
+/// Read-only preflight for a proposed machine-installed toolchain. Provisioning
+/// and each runtime admission repeat this inspection while holding the handles.
+pub fn inspect_installed_toolchain(path: &Path) -> Result<String> {
+    installed_toolchain::pin(path, &mut Vec::new())
+}
+
+/// Writes or replaces the recovery record `provisioning.pending`. It is written
+/// as soon as the account and writer group exist (placeholders for what is not
+/// yet known) so `--deprovision` can always find every object; `load` never
+/// reads it. The final rename to `provisioning.json` stays the only receipt.
+fn write_pending(root: &Path, manifest: &ProvisionManifest, trusted: &str) -> Result<PathBuf> {
+    let pending = root.join("provisioning.pending");
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| fail(e.to_string()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&pending)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    set_acl(&pending, trusted)?;
+    Ok(pending)
+}
+
 /// Explicit administrator operation. The account stays disabled until all assets
 /// and persistent network denies are ready. A failed setup retains a disabled
 /// account and protected diagnostics; no failed receipt can pass `load`.
@@ -1199,6 +1759,31 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
     }
     for source in &request.toolchain_sources {
         pin_chain(source, &mut guards)?;
+    }
+    validate_excludes(&request)?;
+    // Optional proxy network: validated before anything is created.
+    let network_ca = match (&request.network_proxy_ports, &request.network_ca_bundle) {
+        (None, None) => None,
+        (Some(ports), Some(bundle)) => {
+            ports.validate()?;
+            Some(network::read_ca_bundle(bundle)?)
+        }
+        _ => {
+            return Err(fail(
+                "Network option needs both a port range and a CA bundle, or neither",
+            ));
+        }
+    };
+    let mut installed_toolchain_hashes = BTreeMap::new();
+    for &index in &request.installed_toolchain_indices {
+        let root = request
+            .toolchain_sources
+            .get(index)
+            .ok_or_else(|| fail("Invalid installed toolchain index"))?;
+        if installed_toolchain_hashes.contains_key(&index) {
+            return Err(fail("Duplicate installed toolchain index"));
+        }
+        installed_toolchain_hashes.insert(index, installed_toolchain::pin(root, &mut guards)?);
     }
     let trusted = format!(
         "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
@@ -1238,6 +1823,7 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
         usri1_comment: comment.as_ptr().cast_mut(),
         ..unsafe { zeroed() }
     };
+    progress("Creating the sandbox account...");
     status("Create disabled sandbox account", unsafe {
         NetUserAdd(null(), 1, (&info as *const USER_INFO_1).cast(), null_mut())
     })?;
@@ -1250,6 +1836,49 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
         let writer_sid = writer.sid.clone();
         writer_created = Some(writer);
         add_standard_user_membership(&user_sid)?;
+        // Recovery record first: everything created so far (and the network
+        // policy keys installed later) is findable by `--deprovision` even if the
+        // profile, toolchain copy or WFP install below fails or the process dies.
+        let mut manifest = ProvisionManifest {
+            schema_version: if request.network_proxy_ports.is_some() {
+                NETWORK_SCHEMA
+            } else {
+                SCHEMA
+            },
+            host_sid: request.host_sid.clone(),
+            username: username.clone(),
+            user_sid: user_sid.clone(),
+            appcontainer_sid: appcontainer_sid.clone(),
+            writer_sid: writer_sid.clone(),
+            workspace: request.workspace.clone(),
+            private_temp: PathBuf::new(),
+            runner: PathBuf::new(),
+            runner_sha256: String::new(),
+            toolchain_roots: Vec::new(),
+            installed_toolchain_hashes: BTreeMap::new(),
+            toolchain_environment: BTreeMap::new(),
+            network_sublayer_key: uuid::Uuid::new_v4().to_string(),
+            network_sublayer_weight: u16::MAX,
+            network_filter_keys: (0..DENY_FILTERS.len())
+                .map(|_| uuid::Uuid::new_v4().to_string())
+                .collect(),
+            session_id,
+            credential_file: SECRET_FILE.into(),
+            attachments: Vec::new(),
+            network_proxy: request
+                .network_proxy_ports
+                .map(|ports| NetworkProxyManifest {
+                    ports,
+                    permit_filter_keys: network::PermitLayer::ALL
+                        .iter()
+                        .map(|_| uuid::Uuid::new_v4().to_string())
+                        .collect(),
+                    loopback_exempt: true,
+                    tree: PathBuf::new(),
+                    ca_bundle_sha256: String::new(),
+                }),
+        };
+        let pending = write_pending(&request.provisioning_root, &manifest, &trusted)?;
         let profile = appcontainer::FreshProfile::create(&username, &user_sid)?;
         let private_temp = profile.private_temp(&user_sid)?;
         profile_created = Some(profile);
@@ -1273,8 +1902,27 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
         directory(&toolchain_dir, &trusted)?;
         let mut toolchain_roots = Vec::new();
         for (index, source) in request.toolchain_sources.iter().enumerate() {
+            if installed_toolchain_hashes.contains_key(&index) {
+                toolchain_roots.push(source.clone());
+                continue;
+            }
             let target = toolchain_dir.join(index.to_string());
-            copy_tree(source, &target)?;
+            progress(format!(
+                "Copying toolchain {}/{} ({}, {} MB)...",
+                index + 1,
+                request.toolchain_sources.len(),
+                source.file_name().unwrap_or_default().to_string_lossy(),
+                dir_megabytes(source)
+            ));
+            copy_tree_filtered(
+                source,
+                &target,
+                Path::new(""),
+                request
+                    .toolchain_excludes
+                    .get(&index)
+                    .map_or(&[][..], Vec::as_slice),
+            )?;
             let package_rx = format!("{executable}(A;OICI;FRFX;;;{appcontainer_sid})");
             set_acl(&target, &package_rx)?;
             toolchain_roots.push(target);
@@ -1288,28 +1936,35 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
                 *value = value.replace(&format!("{{toolchain{index}}}"), &root.to_string_lossy());
             }
         }
-        let mut manifest = ProvisionManifest {
-            schema_version: SCHEMA,
-            host_sid: request.host_sid.clone(),
-            username: username.clone(),
-            user_sid,
-            appcontainer_sid,
-            writer_sid,
-            workspace: request.workspace.clone(),
-            private_temp,
-            runner,
-            runner_sha256,
-            toolchain_roots,
-            toolchain_environment: environment,
-            network_sublayer_key: uuid::Uuid::new_v4().to_string(),
-            network_sublayer_weight: u16::MAX,
-            network_filter_keys: (0..DENY_FILTERS.len())
-                .map(|_| uuid::Uuid::new_v4().to_string())
-                .collect(),
-            session_id,
-            credential_file: SECRET_FILE.into(),
-        };
-        validate_environment(&manifest)?;
+        // Optional network tree: the CA bundle and a copy of the runner that serves as the
+        // network probe. Read-only for the account and the package like any toolchain, and
+        // listed as the last toolchain root so launch pins and verifies it the same way.
+        if let (Some((ca_bytes, ca_sha)), Some(proxy)) =
+            (&network_ca, manifest.network_proxy.as_mut())
+        {
+            let tree = toolchain_dir.join(network::NET_TREE);
+            directory(&tree, &trusted)?;
+            std::fs::write(tree.join(network::CA_BUNDLE_FILE), ca_bytes)?;
+            copy_tree(&source_runner, &tree.join(network::PROBE_FILE))?;
+            set_acl(
+                &tree,
+                &format!("{executable}(A;OICI;FRFX;;;{appcontainer_sid})"),
+            )?;
+            toolchain_roots.push(tree.clone());
+            proxy.tree = tree;
+            proxy.ca_bundle_sha256 = ca_sha.clone();
+        }
+        manifest.private_temp = private_temp;
+        manifest.runner = runner;
+        manifest.runner_sha256 = runner_sha256;
+        manifest.toolchain_roots = toolchain_roots;
+        manifest.installed_toolchain_hashes = installed_toolchain_hashes.clone();
+        manifest.toolchain_environment = environment;
+        validate_environment(
+            &manifest.toolchain_environment,
+            &manifest.toolchain_roots,
+            &manifest.private_temp,
+        )?;
         let mut plaintext: Vec<u8> = password.0[..password.0.len() - 1]
             .iter()
             .flat_map(|v| v.to_le_bytes())
@@ -1347,6 +2002,7 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
                 std::slice::from_raw_parts(output.pbData, output.cbData as usize)
             })?;
         drop(memory);
+        progress("Installing network filters...");
         install_network(&mut manifest)?;
         let lock_path = request.provisioning_root.join("invocation.lock");
         OpenOptions::new()
@@ -1356,15 +2012,8 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
             .sync_all()?;
         set_acl(&lock_path, &trusted)?;
         let path = request.provisioning_root.join("provisioning.json");
-        let pending = request.provisioning_root.join("provisioning.pending");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&pending)?;
-        file.write_all(&serde_json::to_vec_pretty(&manifest).map_err(|e| fail(e.to_string()))?)?;
-        file.sync_all()?;
-        drop(file);
-        set_acl(&pending, &trusted)?;
+        // Complete the early recovery record (weight and paths are known now).
+        write_pending(&request.provisioning_root, &manifest, &trusted)?;
         set_acl(&request.provisioning_root.join(SECRET_FILE), &trusted)?;
         enable_account(&username, true)?;
         validate_account(&manifest)?;
@@ -1374,6 +2023,7 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
             .as_ref()
             .ok_or_else(|| fail("Missing newly created profile"))?;
         profile.bind_private_temp(&manifest, &writable)?;
+        progress("Verifying and finishing...");
         std::fs::rename(&pending, &path)?;
         Ok(path)
     })();
@@ -1394,7 +2044,8 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
             .map(|writer| writer.rollback())
             .transpose();
         return Err(fail(format!(
-            "Provisioning incomplete for {username}; retained root {}. Account disable result: {}. New profile cleanup: {profile_cleanup:?}. Writer group cleanup: {writer_cleanup:?}. {error}",
+            "Provisioning incomplete for {username}; retained root {} with its recovery record provisioning.pending. Run `ww-windows-provision --deprovision {}` (elevated) to remove whatever remains: account, write group, profile, network policy and the root. Account disable result: {}. New profile cleanup: {profile_cleanup:?}. Writer group cleanup: {writer_cleanup:?}. {error}",
+            request.provisioning_root.display(),
             request.provisioning_root.display(),
             if disabled.is_ok() {
                 "confirmed"
@@ -1409,6 +2060,208 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_binding_accepts_the_same_user_from_any_interactive_session() {
+        let me = "S-1-5-21-1-2-3-1001";
+        for session in [1, 2, 7, 65] {
+            check_user_binding(me, me, session).unwrap();
+        }
+    }
+
+    #[test]
+    fn user_binding_refuses_another_user_and_session_zero() {
+        let me = "S-1-5-21-1-2-3-1001";
+        for other in ["S-1-5-21-1-2-3-1002", "S-1-5-18", "S-1-5-32-544", ""] {
+            let error = check_user_binding(other, me, 1).unwrap_err().to_string();
+            assert!(error.contains("different Windows user"), "{error}");
+        }
+        let error = check_user_binding(me, me, 0).unwrap_err().to_string();
+        assert!(error.contains("interactive session"), "{error}");
+    }
+
+    #[test]
+    fn toolchain_inputs_and_cargo_home_use_separate_roots() {
+        let toolchains = [
+            PathBuf::from(r"C:\runtime\rust"),
+            PathBuf::from(r"C:\runtime\vc"),
+        ];
+        let temp = Path::new(r"C:\profiles\run\temp");
+        let check = |name: &str, value: &str| {
+            validate_environment(
+                &BTreeMap::from([(name.to_owned(), value.to_owned())]),
+                &toolchains,
+                temp,
+            )
+        };
+        assert!(check("PATH", r"C:\runtime\rust\bin;C:\runtime\vc\bin").is_ok());
+        assert!(check("RUSTC", r"C:\runtime\rust\bin\rustc.exe").is_ok());
+        // The offline flag is set by the host at launch, never provisioned or user supplied.
+        assert!(check("CARGO_NET_OFFLINE", "true").is_err());
+        assert!(is_approved_payload_environment_key("CARGO_NET_OFFLINE"));
+        assert!(!is_toolchain_environment_key("CARGO_NET_OFFLINE"));
+        let linker = |value: &str| check(LINKER_ENVIRONMENT_KEY, value);
+        assert!(linker(r"C:\runtime\vc\link.exe").is_ok());
+        assert!(linker(r"C:\runtime\vc\LINK.EXE").is_ok());
+        for value in [
+            r"C:\workspace\link.exe",
+            r"C:\runtime\vc\cl.exe",
+            r"C:\runtime\vc\link.exe.bak",
+            r"link.exe",
+            r"runtime\vc\link.exe",
+            r"C:\runtime\vc\..\link.exe",
+            r"C:\runtime\vc\link.exe;C:\runtime\rust\link.exe",
+            r"C:\runtime\vc2\link.exe",
+        ] {
+            assert!(linker(value).is_err(), "{value}");
+        }
+        assert!(check("CARGO_HOME", r"C:\profiles\run\temp\cargo").is_ok());
+        for (name, value) in [
+            ("PATH", r"C:\workspace\bin"),
+            ("PATH", r"C:\runtime\vc\bin;C:\profiles\run\temp"),
+            ("PATH", r"C:\runtime\vc\bin;"),
+            ("LIB", r"C:\runtime\vc2\lib"),
+            ("LIBPATH", r"C:\runtime\vc\..\lib"),
+            ("INCLUDE", r"C:\runtime\vc\.. \include"),
+            ("RUSTUP_HOME", r"C:\profiles\run\temp\rustup"),
+            ("RUSTC", r"C:\runtime\vc\rustc.exe:other"),
+            (
+                "RUSTC",
+                r"C:\runtime\rust\rustc.exe;C:\runtime\vc\other.exe",
+            ),
+            ("CARGO_HOME", r"C:\runtime\rust\cargo"),
+            ("CARGO_HOME", r"C:\workspace\cargo"),
+            ("CARGO_HOME", r"C:\profiles\run\temp\other"),
+            (
+                "CARGO_HOME",
+                r"C:\profiles\run\temp\cargo;C:\profiles\run\temp\other",
+            ),
+        ] {
+            assert!(check(name, value).is_err(), "{name}={value}");
+        }
+    }
+
+    #[test]
+    fn pending_record_is_written_early_and_never_loadable() {
+        let directory = tempfile::tempdir().unwrap();
+        let host = current_sid().unwrap();
+        let manifest = ProvisionManifest {
+            schema_version: SCHEMA,
+            host_sid: host.clone(),
+            username: "wwbox_0123456789ab".into(),
+            user_sid: "S-1-5-21-1-2-3-1001".into(),
+            writer_sid: "S-1-5-21-1-2-3-1002".into(),
+            appcontainer_sid: "S-1-15-2-1".into(),
+            workspace: directory.path().join("ws"),
+            private_temp: PathBuf::new(),
+            runner: PathBuf::new(),
+            runner_sha256: String::new(),
+            toolchain_roots: Vec::new(),
+            installed_toolchain_hashes: BTreeMap::new(),
+            toolchain_environment: BTreeMap::new(),
+            network_sublayer_key: uuid::Uuid::new_v4().to_string(),
+            network_sublayer_weight: u16::MAX,
+            network_filter_keys: DENY_FILTERS
+                .iter()
+                .map(|_| uuid::Uuid::new_v4().to_string())
+                .collect(),
+            session_id: 1,
+            credential_file: SECRET_FILE.into(),
+            attachments: Vec::new(),
+            network_proxy: None,
+        };
+        let sddl = format!("O:{host}D:P(A;OICI;FA;;;{host})");
+        // Written before any toolchain copy or network install; rewritten later.
+        let pending = write_pending(directory.path(), &manifest, &sddl).unwrap();
+        assert_eq!(pending.file_name().unwrap(), "provisioning.pending");
+        let mut later = manifest.clone();
+        later.network_sublayer_weight = 7;
+        later.runner_sha256 = "abc".into();
+        write_pending(directory.path(), &later, &sddl).unwrap();
+        let read: ProvisionManifest =
+            serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+        assert_eq!(read.network_sublayer_weight, 7);
+        assert_eq!(read.network_filter_keys, manifest.network_filter_keys);
+        assert!(!directory.path().join("provisioning.json").exists());
+        let error = load(&pending, &manifest.workspace).err().unwrap();
+        assert!(error.to_string().contains("incomplete"), "{error}");
+    }
+
+    #[test]
+    fn exclusions_match_exact_paths_and_suffixes_and_reject_escapes() {
+        let patterns = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let rules = patterns(&["share", "Lib\\rustlib\\src", "*.PDB"]);
+        for (path, expected) in [
+            ("share", true),
+            ("SHARE", true),
+            ("lib/rustlib/src", true),
+            ("bin/rustc.pdb", true),
+            ("share/doc", false), // children are skipped with their parent, never visited
+            ("lib/rustlib/x86_64-pc-windows-msvc", false),
+            ("bin/rustc.exe", false),
+            ("lib/rustlib/srcx", false),
+        ] {
+            assert_eq!(
+                is_excluded_path(Path::new(path), &rules),
+                expected,
+                "{path}"
+            );
+        }
+        let request = |excludes: BTreeMap<usize, Vec<String>>| ProvisionRequest {
+            provisioning_root: PathBuf::new(),
+            workspace: PathBuf::new(),
+            runner_source: PathBuf::new(),
+            host_sid: String::new(),
+            toolchain_sources: vec![PathBuf::from("a")],
+            installed_toolchain_indices: Vec::new(),
+            toolchain_environment: BTreeMap::new(),
+            toolchain_excludes: excludes,
+            network_proxy_ports: None,
+            network_ca_bundle: None,
+        };
+        assert!(validate_excludes(&request(BTreeMap::from([(0, rules)]))).is_ok());
+        for bad in [
+            "", "..\\x", "a/../b", "C:\\x", "*", "*.a*", "a*b", "x:y", ".",
+        ] {
+            let excludes = BTreeMap::from([(0, vec![bad.to_owned()])]);
+            assert!(validate_excludes(&request(excludes)).is_err(), "{bad}");
+        }
+        // An index without a source is refused.
+        assert!(validate_excludes(&request(BTreeMap::from([(1, vec!["x".into()])]))).is_err());
+    }
+
+    #[test]
+    fn filtered_copy_leaves_out_exactly_the_excluded_entries() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        for file in [
+            "bin/rustc.exe",
+            "bin/rustc.pdb",
+            "share/doc/readme",
+            "lib/rustlib/keep/f",
+            "lib/rustlib/drop/f",
+        ] {
+            let path = source.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let excludes = vec![
+            "share".to_owned(),
+            "lib/rustlib/drop".to_owned(),
+            "*.pdb".to_owned(),
+        ];
+        let out = target.path().join("0");
+        copy_tree_filtered(source.path(), &out, Path::new(""), &excludes).unwrap();
+        assert!(out.join("bin/rustc.exe").is_file());
+        assert!(out.join("lib/rustlib/keep/f").is_file());
+        assert!(!out.join("bin/rustc.pdb").exists());
+        assert!(!out.join("share").exists());
+        assert!(!out.join("lib/rustlib/drop").exists());
+        // Without exclusions everything is copied (the previous behaviour).
+        let all = target.path().join("all");
+        copy_tree(source.path(), &all).unwrap();
+        assert!(all.join("share/doc/readme").is_file() && all.join("bin/rustc.pdb").is_file());
+    }
 
     #[test]
     fn native_missing_wfp_policy_fails_closed() {
@@ -1433,6 +2286,7 @@ mod tests {
             runner: PathBuf::new(),
             runner_sha256: String::new(),
             toolchain_roots: Vec::new(),
+            installed_toolchain_hashes: BTreeMap::new(),
             toolchain_environment: BTreeMap::new(),
             network_sublayer_key: uuid::Uuid::new_v4().to_string(),
             network_sublayer_weight: u16::MAX,
@@ -1442,6 +2296,8 @@ mod tests {
                 .collect(),
             session_id: 1,
             credential_file: String::new(),
+            attachments: Vec::new(),
+            network_proxy: None,
         };
         let error = verify_network(&manifest).unwrap_err();
         assert!(
@@ -1504,5 +2360,136 @@ mod tests {
             );
             assert!(trusted_acl(file.as_raw_handle(), &host, &[]).is_err());
         }
+    }
+
+    fn open_for_acl(path: &Path) -> File {
+        OpenOptions::new()
+            .access_mode(READ_CONTROL | GENERIC_READ)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn assets_owned_or_writable_by_another_user_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let host = current_sid().unwrap();
+        let other = "S-1-5-21-111-222-333-1002";
+        // Owned by the real user: trusted only when the launching user is that user. Seen from
+        // another account the real trusted_acl failure is the user-mismatch refusal.
+        let own = directory.path().join("own");
+        std::fs::write(&own, b"x").unwrap();
+        set_acl(&own, &format!("O:{host}D:P(A;;FA;;;{host})")).unwrap();
+        assert!(trusted_acl(open_for_acl(&own).as_raw_handle(), &host, &[]).is_ok());
+        let error = trusted_acl(open_for_acl(&own).as_raw_handle(), other, &[]).unwrap_err();
+        assert_eq!(error.message, USER_MISMATCH, "{error}");
+        // `cli_sandbox::is_user_mismatch` keys on this phrase to show the next step.
+        assert!(error.to_string().contains("different Windows user"));
+        // Another user's write access is refused even when the owner is the launching user.
+        let shared = directory.path().join("shared");
+        std::fs::write(&shared, b"x").unwrap();
+        set_acl(
+            &shared,
+            &format!("O:{host}D:P(A;;FA;;;{host})(A;;FW;;;{other})"),
+        )
+        .unwrap();
+        let error = trusted_acl(open_for_acl(&shared).as_raw_handle(), &host, &[]).unwrap_err();
+        assert_eq!(error.message, USER_MISMATCH, "{error}");
+        // A well-known principal that is not trusted stays an ordinary "unexpected access".
+        let everyone = directory.path().join("everyone");
+        std::fs::write(&everyone, b"x").unwrap();
+        set_acl(
+            &everyone,
+            &format!("O:{host}D:P(A;;FA;;;{host})(A;;FR;;;WD)"),
+        )
+        .unwrap();
+        let error = trusted_acl(open_for_acl(&everyone).as_raw_handle(), &host, &[]).unwrap_err();
+        assert!(error.message.contains("unexpected access"), "{error}");
+        // A directory pinned for another user is refused through the full pin path as well.
+        let mut guards = Vec::new();
+        let error = pin_directory(directory.path(), other, &[], &mut guards).unwrap_err();
+        assert_eq!(error.message, USER_MISMATCH, "{error}");
+        let error = trusted_file(&own, other, &[], &mut guards).unwrap_err();
+        assert_eq!(error.message, USER_MISMATCH, "{error}");
+    }
+
+    #[test]
+    fn production_descriptor_is_trusted_for_its_user_and_refused_for_any_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let host = current_sid().unwrap();
+        let other = "S-1-5-21-111-222-333-1002";
+        let path = directory.path().join("production");
+        std::fs::write(&path, b"x").unwrap();
+        // The shape setup writes: owner Administrators, SYSTEM, Administrators and the user.
+        let sddl = format!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{host})");
+        if set_acl(&path, &sddl).is_err() {
+            // Setting Administrators as owner needs an elevated token; fall back to the
+            // same DACL owned by the user, which differs only in the owner.
+            set_acl(
+                &path,
+                &format!("O:{host}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{host})"),
+            )
+            .unwrap();
+        }
+        let file = open_for_acl(&path);
+        trusted_acl(file.as_raw_handle(), &host, &[]).unwrap();
+        let error = trusted_acl(file.as_raw_handle(), other, &[]).unwrap_err();
+        // The host's own ACE is an account SID that is not the launching user for `other`.
+        assert_eq!(error.message, USER_MISMATCH, "{error}");
+        assert_eq!(error.code, "sandbox_unavailable");
+    }
+
+    #[test]
+    fn load_reports_a_manifest_of_another_user_as_a_user_mismatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let host = current_sid().unwrap();
+        let other = "S-1-5-21-111-222-333-1002";
+        let manifest = ProvisionManifest {
+            schema_version: SCHEMA,
+            host_sid: other.into(),
+            username: "wwbox_0123456789ab".into(),
+            user_sid: "S-1-5-21-1-2-3-1001".into(),
+            writer_sid: "S-1-5-21-1-2-3-1003".into(),
+            appcontainer_sid: "S-1-15-2-1".into(),
+            workspace: directory.path().join("ws"),
+            private_temp: PathBuf::new(),
+            runner: PathBuf::new(),
+            runner_sha256: String::new(),
+            toolchain_roots: Vec::new(),
+            installed_toolchain_hashes: BTreeMap::new(),
+            toolchain_environment: BTreeMap::new(),
+            network_sublayer_key: uuid::Uuid::new_v4().to_string(),
+            network_sublayer_weight: u16::MAX,
+            network_filter_keys: Vec::new(),
+            session_id: 1,
+            credential_file: SECRET_FILE.into(),
+            attachments: Vec::new(),
+            network_proxy: None,
+        };
+        let path = directory.path().join("provisioning.json");
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let sddl = format!("O:{host}D:P(A;OICI;FA;;;{host})");
+        set_acl(&path, &sddl).unwrap();
+        set_acl(directory.path(), &sddl).unwrap();
+        let error = load(&path, &manifest.workspace).err().unwrap();
+        assert_eq!(error.message, USER_MISMATCH, "{error}");
+        // `cli_sandbox::is_user_mismatch` keys on this phrase to show the next step.
+        assert!(error.to_string().contains("different Windows user"));
+        // A manifest of this user with a bad credential name is a different failure.
+        let mut own = manifest.clone();
+        own.host_sid = host;
+        own.credential_file = "other.bin".into();
+        std::fs::write(&path, serde_json::to_vec(&own).unwrap()).unwrap();
+        let error = load(&path, &own.workspace).err().unwrap();
+        assert!(error.message.contains("credential identity"), "{error}");
+        assert!(!error.to_string().contains("different Windows user"));
+    }
+
+    #[test]
+    fn a_windows_access_denied_on_the_provisioning_root_means_another_user() {
+        let denied = WorkerError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(denied_means_other_user(denied).message, USER_MISMATCH);
+        let missing = WorkerError::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(denied_means_other_user(missing).code, "io_error");
     }
 }

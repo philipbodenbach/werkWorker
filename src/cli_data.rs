@@ -1,0 +1,2190 @@
+//! `ww data list | purge`: inventory and removal of everything werkWorker stores for a user.
+//! Host CLI maintenance, never exposed as an agent tool. Follows the `ww tmp` / `ww cache`
+//! pattern: an exact listed ID or an explicit selector, `--dry-run`, `--json`, symbolic
+//! links and junctions are never followed, and active data is protected.
+use crate::cli_cleanup::{self, item_id, measure_tree, remove_tree};
+use clap::{Args, Subcommand, ValueEnum};
+use fs2::FileExt;
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use werk_worker::{
+    Result, WorkerError,
+    core::{fingerprint, now_ms},
+    data_lifecycle::{ARTIFACT_RETENTION_MS, artifact_refs},
+    native_host_config::{HostConfig, provisioned_workspace},
+    sessions::{count_sessions_readonly, visit_sessions_readonly},
+};
+
+/// A stray `*.tmp` younger than this may belong to a save that is still running.
+const STRAY_GRACE_MS: u64 = 10 * 60 * 1000;
+
+#[derive(Clone, Subcommand)]
+pub enum DataCommand {
+    /// Read-only inventory of everything werkWorker stores: location, size, count, age and state.
+    List {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+        /// Show the individual entries (with their IDs) of this kind.
+        #[arg(long, value_enum)]
+        kind: Option<DataKind>,
+    },
+    /// Remove one listed entry or a whole kind of stored data.
+    Purge(PurgeArgs),
+}
+
+#[derive(Clone, Args)]
+pub struct PurgeArgs {
+    /// Which data to remove (`all` covers every removable kind).
+    #[arg(long, value_enum)]
+    pub kind: DataKind,
+    /// Exact ID printed by `ww data list --kind <kind>`; paths and wildcards are not accepted.
+    #[arg(
+        required_unless_present_any = ["all", "expired", "orphaned"],
+        conflicts_with_all = ["all", "expired", "orphaned"]
+    )]
+    pub id: Option<String>,
+    /// Select every entry of the kind.
+    #[arg(long, conflicts_with_all = ["expired", "orphaned"])]
+    pub all: bool,
+    /// Artifacts only: select just the expired ones.
+    #[arg(long, conflicts_with = "orphaned")]
+    pub expired: bool,
+    /// Connections and workspace access only: select just entries whose workspace is gone.
+    #[arg(long)]
+    pub orphaned: bool,
+    /// Required to remove the settings (`config`, `access`, `host-config`, `observe-key`).
+    #[arg(long)]
+    pub include_config: bool,
+    /// Show what would be removed without deleting anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum DataKind {
+    /// Session database with its -wal/-shm files and owner lock.
+    Store,
+    /// Stored tool outputs beside the session store.
+    Artifacts,
+    /// The saved connection settings (config.json).
+    Config,
+    /// Remembered connection per workspace.
+    Connections,
+    /// Saved workspace permissions.
+    Access,
+    /// Hosts approved for the sandbox's local proxy (`ww sandbox net allow`).
+    NetworkGrants,
+    /// Leftover *.tmp files of failed settings saves.
+    Stray,
+    /// Per-user browser runtime and bubblewrap.
+    Tools,
+    /// Saved sandbox host configuration (native-sandbox.json).
+    HostConfig,
+    /// Metrics exporter key.
+    ObserveKey,
+    /// Windows LPAC AppContainer profiles.
+    LpacProfiles,
+    /// Windows process-tree provisioning.
+    WindowsTree,
+    /// Existing project folders attached to the Windows process-tree provisioning.
+    Attachments,
+    /// Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet.
+    ReviewFindings,
+    /// The offline cargo cache of the Windows process-tree sandbox (filled by `ww sandbox fetch`).
+    SandboxCargoCache,
+    /// Leftover work folders of `ww sandbox fetch` (`%LOCALAPPDATA%\werkWorker\fetch`).
+    FetchWork,
+    /// Saved program versions (`ww cache`).
+    Backups,
+    /// Temporary files (`ww tmp`).
+    Temp,
+    /// Every kind `ww data purge` can remove.
+    All,
+}
+
+impl DataKind {
+    const LISTED: [DataKind; 18] = [
+        DataKind::Store,
+        DataKind::Artifacts,
+        DataKind::Config,
+        DataKind::Connections,
+        DataKind::Access,
+        DataKind::NetworkGrants,
+        DataKind::Stray,
+        DataKind::Tools,
+        DataKind::HostConfig,
+        DataKind::ObserveKey,
+        DataKind::LpacProfiles,
+        DataKind::WindowsTree,
+        DataKind::Attachments,
+        DataKind::ReviewFindings,
+        DataKind::SandboxCargoCache,
+        DataKind::FetchWork,
+        DataKind::Backups,
+        DataKind::Temp,
+    ];
+    /// Order matters: the store goes before the artifacts, settings last.
+    const PURGEABLE: [DataKind; 12] = [
+        DataKind::Store,
+        DataKind::Artifacts,
+        DataKind::Stray,
+        DataKind::Connections,
+        DataKind::Tools,
+        DataKind::SandboxCargoCache,
+        DataKind::FetchWork,
+        DataKind::NetworkGrants,
+        DataKind::Access,
+        DataKind::Config,
+        DataKind::HostConfig,
+        DataKind::ObserveKey,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            DataKind::Store => "store",
+            DataKind::Artifacts => "artifacts",
+            DataKind::Config => "config",
+            DataKind::Connections => "connections",
+            DataKind::Access => "access",
+            DataKind::NetworkGrants => "network-grants",
+            DataKind::Stray => "stray",
+            DataKind::Tools => "tools",
+            DataKind::HostConfig => "host-config",
+            DataKind::ObserveKey => "observe-key",
+            DataKind::LpacProfiles => "lpac-profiles",
+            DataKind::WindowsTree => "windows-tree",
+            DataKind::Attachments => "attachments",
+            DataKind::ReviewFindings => "review-findings",
+            DataKind::SandboxCargoCache => "sandbox-cargo-cache",
+            DataKind::FetchWork => "fetch-work",
+            DataKind::Backups => "backups",
+            DataKind::Temp => "temp",
+            DataKind::All => "all",
+        }
+    }
+    /// Settings that are only removed on explicit request.
+    fn needs_include_config(self) -> bool {
+        matches!(
+            self,
+            DataKind::Config | DataKind::Access | DataKind::HostConfig | DataKind::ObserveKey
+        )
+    }
+    fn remove_with(self) -> &'static str {
+        match self {
+            DataKind::Store => "ww data purge --kind store --all",
+            DataKind::Artifacts => "ww data purge --kind artifacts --all (or --expired)",
+            DataKind::Config => "ww data purge --kind config --all --include-config",
+            DataKind::Connections => "ww data purge --kind connections --all (or --orphaned)",
+            DataKind::Access => "ww data purge --kind access --all --include-config",
+            DataKind::NetworkGrants => {
+                "ww sandbox net revoke <host>, or ww data purge --kind network-grants --all (or --orphaned)"
+            }
+            DataKind::Stray => "ww data purge --kind stray --all",
+            DataKind::Tools => "ww data purge --kind tools --all",
+            DataKind::HostConfig => {
+                "ww sandbox remove, or ww data purge --kind host-config --all --include-config"
+            }
+            DataKind::ObserveKey => "ww observe key remove",
+            DataKind::LpacProfiles => "ww sandbox remove-workspace-profiles <workspace>",
+            DataKind::WindowsTree => "ww sandbox remove",
+            DataKind::Attachments => {
+                "ww sandbox detach <folder> (detaches; never deletes the folder)"
+            }
+            DataKind::ReviewFindings => {
+                "ww sandbox review --accept <path> (purge never clears a finding)"
+            }
+            DataKind::FetchWork => {
+                "ww data purge --kind fetch-work --all (leftovers are also removed after 24 hours)"
+            }
+            DataKind::SandboxCargoCache => {
+                "ww data purge --kind sandbox-cargo-cache --all (the sandbox stays set up; refill with `ww sandbox fetch`)"
+            }
+            DataKind::Backups => "ww cache purge --all --kind backup",
+            DataKind::Temp => "ww tmp purge --all",
+            DataKind::All => "",
+        }
+    }
+}
+
+/// Where each kind of data lives. Built from the environment for real use; tests inject
+/// fixture directories instead.
+#[derive(Clone, Default)]
+pub struct Locations {
+    /// `sessions.sqlite`; the artifacts live in `artifacts` beside it.
+    pub store: Option<PathBuf>,
+    /// The `werkworker` configuration directory (config.json, connections, ...).
+    pub config_dir: Option<PathBuf>,
+    /// `<data home>/werk-worker/tools`.
+    pub tools: Option<PathBuf>,
+    /// Windows: the AppContainer package folders (`%LOCALAPPDATA%\Packages`).
+    pub packages: Option<PathBuf>,
+    /// Base of `werk-worker/backups` and `werk-worker/binary-backups`.
+    pub state_home: Option<PathBuf>,
+    /// The system temporary directory.
+    pub temp_dir: Option<PathBuf>,
+    /// Windows: `%LOCALAPPDATA%\werkWorker\fetch`, the work root of `ww sandbox fetch`.
+    pub fetch_dir: Option<PathBuf>,
+}
+
+impl Locations {
+    pub fn from_env(store: Option<PathBuf>) -> Self {
+        let store = store
+            .map(|path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir().unwrap_or_default().join(path)
+                }
+            })
+            .or_else(|| crate::default_store_path().ok());
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| PathBuf::from(home).join(".local/share"))
+            });
+        Self {
+            store,
+            config_dir: crate::cli_setup::settings_path()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf)),
+            tools: data_home.map(|home| home.join("werk-worker/tools")),
+            packages: if cfg!(windows) {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(|base| PathBuf::from(base).join("Packages"))
+            } else {
+                None
+            },
+            state_home: cli_cleanup::state_home().ok(),
+            temp_dir: Some(std::env::temp_dir()),
+            fetch_dir: cfg!(windows).then(crate::cli_sandbox_fetch::default_fetch_root),
+        }
+    }
+    fn store_dir(&self) -> Option<&Path> {
+        self.store.as_deref()?.parent()
+    }
+    fn artifacts_dir(&self) -> Option<PathBuf> {
+        self.store_dir().map(|dir| dir.join("artifacts"))
+    }
+    fn lock_path(&self) -> Option<PathBuf> {
+        self.store
+            .as_ref()
+            .map(|db| db.with_extension("owner.lock"))
+    }
+    fn host_config(&self) -> Option<PathBuf> {
+        self.config_dir
+            .as_ref()
+            .map(|dir| dir.join("native-sandbox.json"))
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct Item {
+    pub id: String,
+    pub kind: DataKind,
+    pub path: PathBuf,
+    pub files: u64,
+    pub bytes: u64,
+    pub size_complete: bool,
+    pub last_change_ms: Option<u64>,
+    pub last_change: Option<String>,
+    pub state: String,
+    pub detail: Option<String>,
+    /// Why removal is refused for this entry, if it is.
+    pub protected: Option<String>,
+    #[serde(skip)]
+    root: PathBuf,
+    #[serde(skip)]
+    members: Vec<PathBuf>,
+}
+
+#[derive(Serialize)]
+pub struct KindReport {
+    pub kind: DataKind,
+    pub path: Option<PathBuf>,
+    pub items: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub last_change_ms: Option<u64>,
+    pub last_change: Option<String>,
+    pub state: String,
+    pub remove_with: &'static str,
+    pub note: Option<String>,
+    pub entries: Vec<Item>,
+}
+
+fn millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC.
+pub fn format_utc(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60
+    )
+}
+
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Drop the verbatim prefix (backslash, backslash, question mark, backslash) of a canonical
+/// Windows drive path for display and for APIs that do not accept it; any other path is
+/// returned unchanged.
+fn plain(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix("\\\\?\\") {
+        Some(rest) if rest.len() > 2 && rest.as_bytes()[1] == b':' => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// `(root, path)` where `root` is the canonical parent of `path` and `path` is spelled
+/// below it, so cleanup can verify that no component of `path` is a link.
+fn anchored(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let name = path.file_name()?;
+    let root = fs::canonicalize(path.parent()?).ok()?;
+    let path = root.join(name);
+    Some((root, path))
+}
+
+/// Refuse paths below a `target` directory (build output and experiments live there).
+pub fn guard_target(path: &Path) -> Result<()> {
+    if path.ancestors().any(|ancestor| {
+        ancestor
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("target"))
+    }) {
+        return Err(WorkerError::new(
+            "data_protected_path",
+            format!("{} is below a target directory", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse paths inside a git repository (a `.git` entry in any ancestor), except a
+/// repository rooted at the user's home (dotfile setups).
+pub fn guard_repository(path: &Path, home: Option<&Path>) -> Result<()> {
+    guard_target(path)?;
+    let home = home.and_then(|h| fs::canonicalize(h).ok());
+    for ancestor in path.ancestors().skip(1) {
+        let is_home = home
+            .as_deref()
+            .is_some_and(|h| fs::canonicalize(ancestor).is_ok_and(|a| a == h));
+        if !is_home && ancestor.join(".git").exists() {
+            return Err(WorkerError::new(
+                "data_protected_path",
+                format!("{} is inside a git repository", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn children(dir: &Path) -> (Vec<PathBuf>, Option<String>) {
+    match fs::symlink_metadata(dir) {
+        Err(_) => (vec![], None),
+        Ok(meta) if meta.file_type().is_symlink() => (
+            vec![],
+            Some(format!(
+                "{} is a symbolic link; not inspected",
+                dir.display()
+            )),
+        ),
+        Ok(meta) if !meta.is_dir() => (
+            vec![],
+            Some(format!(
+                "{} is not a directory; not inspected",
+                dir.display()
+            )),
+        ),
+        Ok(_) => {
+            let mut out: Vec<PathBuf> = fs::read_dir(dir)
+                .map(|entries| entries.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            out.sort();
+            (out, None)
+        }
+    }
+}
+
+fn file_name_lower(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+#[derive(Default)]
+struct SessionFacts {
+    workspaces: BTreeMap<String, PathBuf>,
+    by_identity: BTreeMap<String, PathBuf>,
+    refs: BTreeMap<String, u64>,
+    note: Option<String>,
+}
+
+fn load_session_facts(store: Option<&Path>) -> SessionFacts {
+    let mut facts = SessionFacts::default();
+    let Some(db) = store.filter(|db| db.is_file()) else {
+        return facts;
+    };
+    let result = visit_sessions_readonly(db, |data| {
+        let mut spellings = vec![data.workspace.clone()];
+        if let Ok(canonical) = fs::canonicalize(&data.workspace) {
+            spellings.push(canonical);
+        }
+        for path in spellings {
+            facts
+                .workspaces
+                .insert(fingerprint(&path), data.workspace.clone());
+        }
+        facts
+            .by_identity
+            .insert(data.workspace_identity.clone(), data.workspace.clone());
+        for (id, expires) in artifact_refs(&data) {
+            let entry = facts.refs.entry(id).or_insert(expires);
+            *entry = (*entry).max(expires);
+        }
+    });
+    if let Err(error) = result {
+        facts.note = Some(format!("Sessions could not be read: {}", error.message));
+    }
+    facts
+}
+
+struct Collector<'a> {
+    loc: &'a Locations,
+    facts: Option<SessionFacts>,
+}
+
+#[derive(PartialEq, Eq)]
+enum LockState {
+    Missing,
+    Free,
+    Held,
+}
+
+fn probe_lock(path: &Path) -> LockState {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => LockState::Missing,
+        Err(_) => LockState::Held,
+        Ok(file) => {
+            if file.try_lock_exclusive().is_ok() {
+                let _ = fs2::FileExt::unlock(&file);
+                LockState::Free
+            } else {
+                LockState::Held
+            }
+        }
+    }
+}
+
+/// Hold the store's owner lock (when it exists) for the duration of a removal. A running
+/// host owns it; removing its database underneath it would corrupt its sessions.
+fn acquire_store_lock(loc: &Locations) -> Result<Option<File>> {
+    let Some(path) = loc.lock_path() else {
+        return Ok(None);
+    };
+    let owned = || WorkerError::new("store_owned", "Another host owns this store");
+    match OpenOptions::new().read(true).write(true).open(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(owned()),
+        Ok(file) => file
+            .try_lock_exclusive()
+            .map(|()| Some(file))
+            .map_err(|_| owned()),
+    }
+}
+
+impl Collector<'_> {
+    fn facts(&mut self) -> &SessionFacts {
+        let store = self.loc.store.clone();
+        self.facts
+            .get_or_insert_with(|| load_session_facts(store.as_deref()))
+    }
+
+    fn item(
+        &self,
+        kind: DataKind,
+        root: &Path,
+        path: PathBuf,
+        state: &str,
+        detail: Option<String>,
+    ) -> Item {
+        let measured = measure_tree(root, &path);
+        let last = measured.newest.map(millis);
+        let mut protected = measured.blocked;
+        if protected.is_none() {
+            protected = guard_target(&path).err().map(|e| e.message);
+        }
+        Item {
+            id: item_id(&path),
+            kind,
+            files: measured.files,
+            bytes: measured.bytes,
+            size_complete: measured.complete,
+            last_change_ms: last,
+            last_change: last.map(format_utc),
+            state: state.into(),
+            detail,
+            protected,
+            members: vec![path.clone()],
+            path,
+            root: root.to_path_buf(),
+        }
+    }
+
+    fn report(&self, kind: DataKind, path: Option<PathBuf>, entries: Vec<Item>) -> KindReport {
+        let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+        for entry in &entries {
+            *counts.entry(entry.state.as_str()).or_default() += 1;
+        }
+        let state = if entries.is_empty() {
+            "absent".to_owned()
+        } else {
+            let flagged: Vec<String> = counts
+                .iter()
+                .filter(|(state, _)| {
+                    !matches!(
+                        **state,
+                        "present" | "active" | "idle" | "provisioned" | "attached"
+                    )
+                })
+                .map(|(state, count)| {
+                    if entries.len() == 1 {
+                        (*state).to_owned()
+                    } else {
+                        format!("{count} {state}")
+                    }
+                })
+                .collect();
+            if flagged.is_empty() {
+                entries[0].state.clone()
+            } else {
+                flagged.join(", ")
+            }
+        };
+        let last = entries.iter().filter_map(|e| e.last_change_ms).max();
+        KindReport {
+            kind,
+            path,
+            items: entries.len() as u64,
+            files: entries.iter().map(|e| e.files).sum(),
+            bytes: entries.iter().map(|e| e.bytes).sum(),
+            last_change_ms: last,
+            last_change: last.map(format_utc),
+            state,
+            remove_with: kind.remove_with(),
+            note: None,
+            entries,
+        }
+    }
+
+    async fn collect(&mut self, kind: DataKind) -> KindReport {
+        let mut report = self.collect_raw(kind).await;
+        // Entries keep their canonical root and members for removal; only the shown path is tidied.
+        report.path = report.path.map(plain);
+        for entry in &mut report.entries {
+            entry.path = plain(std::mem::take(&mut entry.path));
+        }
+        report
+    }
+
+    async fn collect_raw(&mut self, kind: DataKind) -> KindReport {
+        match kind {
+            DataKind::Store => self.store(),
+            DataKind::Artifacts => self.artifacts(),
+            DataKind::Config => self.config_file(kind, "config.json"),
+            DataKind::ObserveKey => self.config_file(kind, "observe-api-key"),
+            DataKind::HostConfig => self.host_config(),
+            DataKind::Connections => self.connections(),
+            DataKind::Access => self.access(DataKind::Access).await,
+            DataKind::NetworkGrants => self.access(DataKind::NetworkGrants).await,
+            DataKind::Stray => self.stray(),
+            DataKind::Tools => self.tools(),
+            DataKind::LpacProfiles => self.lpac_profiles(),
+            DataKind::WindowsTree => self.windows_tree(),
+            DataKind::Attachments => self.attachments(),
+            DataKind::ReviewFindings => self.review_findings(),
+            DataKind::SandboxCargoCache => self.sandbox_cargo_cache(),
+            DataKind::FetchWork => self.fetch_work(),
+            DataKind::Backups => self.summary(kind, true),
+            DataKind::Temp => self.summary(kind, false),
+            DataKind::All => unreachable!("expanded before collection"),
+        }
+    }
+
+    fn summary(&self, kind: DataKind, backups: bool) -> KindReport {
+        let (base, summary) = if backups {
+            let base = self.loc.state_home.clone();
+            let summary = base
+                .as_deref()
+                .filter(|p| p.is_dir())
+                .and_then(|p| cli_cleanup::summarize_backups(p).ok());
+            (base.map(|b| b.join("werk-worker")), summary)
+        } else {
+            let base = self.loc.temp_dir.clone();
+            let summary = base
+                .as_deref()
+                .and_then(|p| cli_cleanup::summarize_temporary(p).ok());
+            (base, summary)
+        };
+        let summary = summary.unwrap_or_default();
+        let last = summary.newest.map(millis);
+        KindReport {
+            kind,
+            path: base,
+            items: summary.items,
+            files: summary.files,
+            bytes: summary.bytes,
+            last_change_ms: last,
+            last_change: last.map(format_utc),
+            state: if summary.items == 0 {
+                "absent".into()
+            } else if summary.protected > 0 {
+                format!("{} protected", summary.protected)
+            } else {
+                "present".into()
+            },
+            remove_with: kind.remove_with(),
+            note: Some(
+                if backups {
+                    "Entries and IDs: ww cache list --kind backup"
+                } else {
+                    "Entries and IDs: ww tmp list (recent entries stay protected for 24 hours)"
+                }
+                .into(),
+            ),
+            entries: vec![],
+        }
+    }
+
+    fn store(&self) -> KindReport {
+        let Some(db) = self.loc.store.clone() else {
+            return self.report(DataKind::Store, None, vec![]);
+        };
+        let Some((root, db)) = db.parent().and_then(|_| anchored(&db)) else {
+            return self.report(DataKind::Store, Some(db), vec![]);
+        };
+        let name = db.file_name().unwrap().to_string_lossy().into_owned();
+        let dir = db.parent().unwrap().to_path_buf();
+        let lock = db.with_extension("owner.lock");
+        let candidates = [
+            db.clone(),
+            dir.join(format!("{name}-wal")),
+            dir.join(format!("{name}-shm")),
+            dir.join(format!("{name}-journal")),
+            lock.clone(),
+        ];
+        let members: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|p| fs::symlink_metadata(p).is_ok())
+            .collect();
+        if members.is_empty() {
+            return self.report(DataKind::Store, Some(db), vec![]);
+        }
+        let (mut files, mut bytes, mut newest, mut protected, mut complete) =
+            (0, 0, None, None, true);
+        for member in &members {
+            let m = measure_tree(&root, member);
+            files += m.files;
+            bytes += m.bytes;
+            newest = newest.max(m.newest);
+            complete &= m.complete;
+            protected = protected.or(m.blocked);
+        }
+        let state = match probe_lock(&lock) {
+            LockState::Held => "locked",
+            _ => "idle",
+        };
+        let sessions = if db.is_file() {
+            count_sessions_readonly(&plain(db.clone())).ok()
+        } else {
+            None
+        };
+        let last = newest.map(millis);
+        let mut detail = match sessions {
+            Some(count) => format!("{count} sessions"),
+            None => "sessions not countable".to_owned(),
+        };
+        if state == "locked" {
+            detail.push_str("; a host holds the owner lock");
+        }
+        detail.push_str(&format!(
+            "; files: {}",
+            members
+                .iter()
+                .map(|m| m.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        let item = Item {
+            id: item_id(&db),
+            kind: DataKind::Store,
+            path: db.clone(),
+            files,
+            bytes,
+            size_complete: complete,
+            last_change_ms: last,
+            last_change: last.map(format_utc),
+            state: state.into(),
+            detail: Some(detail),
+            protected: protected.or_else(|| guard_target(&db).err().map(|e| e.message)),
+            root,
+            members,
+        };
+        let mut report = self.report(DataKind::Store, Some(db), vec![item]);
+        report.items = sessions.unwrap_or(1);
+        report
+    }
+
+    fn artifacts(&mut self) -> KindReport {
+        let Some(dir) = self.loc.artifacts_dir() else {
+            return self.report(DataKind::Artifacts, None, vec![]);
+        };
+        let Some((root, dir)) = anchored(&dir) else {
+            return self.report(DataKind::Artifacts, Some(dir), vec![]);
+        };
+        let (paths, note) = children(&dir);
+        let refs = self.facts().refs.clone();
+        let now = now_ms();
+        let mut entries = Vec::new();
+        for path in paths {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let mut item = self.item(DataKind::Artifacts, &root, path, "active", None);
+            let (expires, source) = match refs.get(&name) {
+                Some(expires) => (*expires, "referenced by a session"),
+                None => (
+                    item.last_change_ms.unwrap_or(0) + ARTIFACT_RETENTION_MS,
+                    "no session references it",
+                ),
+            };
+            if expires <= now {
+                item.state = "expired".into();
+            }
+            item.detail = Some(format!("{source}; expires {}", format_utc(expires)));
+            entries.push(item);
+        }
+        let mut report = self.report(DataKind::Artifacts, Some(dir), entries);
+        report.note = note.or_else(|| self.facts().note.clone());
+        report
+    }
+
+    fn config_file(&self, kind: DataKind, name: &str) -> KindReport {
+        let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(anchored) else {
+            return self.report(kind, None, vec![]);
+        };
+        let path = dir.join(name);
+        let entries = if fs::symlink_metadata(&path).is_ok() {
+            vec![self.item(kind, &root, path.clone(), "present", None)]
+        } else {
+            vec![]
+        };
+        self.report(kind, Some(path), entries)
+    }
+
+    fn host_config(&self) -> KindReport {
+        let mut report = self.config_file(DataKind::HostConfig, "native-sandbox.json");
+        if let Some(item) = report.entries.first_mut() {
+            match read_host_config(&item.path) {
+                Ok(config) => {
+                    let mut parts = Vec::new();
+                    if let Some(tree) = &config.windows_process_tree {
+                        parts.push(format!(
+                            "process-tree manifest {}",
+                            tree.provisioning.display()
+                        ));
+                        if tree.provisioning.is_file() {
+                            item.protected = Some(
+                                "Windows tree provisioning exists; run `ww sandbox remove` first"
+                                    .into(),
+                            );
+                        }
+                    }
+                    if config.process_limits.is_some() {
+                        parts.push("process limits".into());
+                    }
+                    item.detail = Some(if parts.is_empty() {
+                        "empty configuration".into()
+                    } else {
+                        parts.join("; ")
+                    });
+                }
+                Err(message) => item.detail = Some(format!("unreadable: {message}")),
+            }
+        }
+        report
+    }
+
+    fn connections(&mut self) -> KindReport {
+        let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(anchored) else {
+            return self.report(DataKind::Connections, None, vec![]);
+        };
+        let dir = dir.join("connections");
+        let (paths, note) = children(&dir);
+        let workspaces = self.facts().workspaces.clone();
+        let mut entries = Vec::new();
+        for path in paths
+            .into_iter()
+            .filter(|p| file_name_lower(p).ends_with(".json"))
+        {
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let (state, detail) = match workspaces.get(&stem) {
+                Some(workspace) if !workspace.exists() => (
+                    "orphaned",
+                    format!("workspace {} no longer exists", workspace.display()),
+                ),
+                Some(workspace) => ("present", format!("workspace {}", workspace.display())),
+                None => (
+                    "present",
+                    "workspace not determinable (no saved session uses it)".to_owned(),
+                ),
+            };
+            entries.push(self.item(DataKind::Connections, &root, path, state, Some(detail)));
+        }
+        let mut report = self.report(DataKind::Connections, Some(dir), entries);
+        report.note = note;
+        report
+    }
+
+    /// `access` lists the saved permissions (`v2-*.json`), `network-grants` the hosts approved
+    /// for the sandbox proxy (`net-v2-*.json`); both live in `workspace-access`.
+    async fn access(&mut self, kind: DataKind) -> KindReport {
+        let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(anchored) else {
+            return self.report(kind, None, vec![]);
+        };
+        let dir = dir.join("workspace-access");
+        let (paths, note) = children(&dir);
+        let by_identity = self.facts().by_identity.clone();
+        let mut entries = Vec::new();
+        for path in paths
+            .into_iter()
+            .filter(|p| file_name_lower(p).ends_with(".json"))
+            .filter(|p| {
+                file_name_lower(p).starts_with("net-v2-") == (kind == DataKind::NetworkGrants)
+            })
+        {
+            let parsed = fs::read(&path)
+                .ok()
+                .filter(|bytes| bytes.len() <= 65_536)
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            let identity = parsed
+                .as_ref()
+                .and_then(|v| v["workspace_identity"].as_str().map(str::to_owned));
+            let hosts = parsed.as_ref().map_or(0, net_hosts);
+            let (state, mut detail) = match identity.as_ref().and_then(|id| by_identity.get(id)) {
+                Some(workspace) if !workspace.exists() => (
+                    "orphaned",
+                    format!("workspace {} no longer exists", workspace.display()),
+                ),
+                Some(workspace) => {
+                    let current = werk_worker::runtime::Workspace::open(workspace)
+                        .await
+                        .ok()
+                        .map(|w| w.identity.clone());
+                    if current.is_some() && current != identity {
+                        (
+                            "orphaned",
+                            format!("{} is a different directory now", workspace.display()),
+                        )
+                    } else {
+                        ("present", format!("workspace {}", workspace.display()))
+                    }
+                }
+                None if identity.is_none() => ("present", "unreadable permissions file".to_owned()),
+                None => (
+                    "present",
+                    "workspace not determinable (no saved session uses it)".to_owned(),
+                ),
+            };
+            if hosts > 0 {
+                // Approved network hosts are part of the access settings (`ww sandbox net`).
+                detail.push_str(&format!(
+                    " · {hosts} approved network host{}",
+                    if hosts == 1 { "" } else { "s" }
+                ));
+            }
+            entries.push(self.item(kind, &root, path, state, Some(detail)));
+        }
+        let mut report = self.report(kind, Some(dir), entries);
+        report.note = note;
+        report
+    }
+
+    fn stray(&self) -> KindReport {
+        let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(anchored) else {
+            return self.report(DataKind::Stray, None, vec![]);
+        };
+        let mut entries = Vec::new();
+        for folder in [
+            dir.clone(),
+            dir.join("connections"),
+            dir.join("workspace-access"),
+        ] {
+            for path in children(&folder).0 {
+                let is_tmp = file_name_lower(&path).ends_with(".tmp")
+                    && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+                if !is_tmp {
+                    continue;
+                }
+                let mut item = self.item(
+                    DataKind::Stray,
+                    &root,
+                    path,
+                    "stale",
+                    Some("left behind by a settings save that did not finish".into()),
+                );
+                if item.protected.is_none()
+                    && item
+                        .last_change_ms
+                        .is_some_and(|t| now_ms().saturating_sub(t) < STRAY_GRACE_MS)
+                {
+                    item.state = "recent".into();
+                    item.protected =
+                        Some("Modified within the last 10 minutes; a save may be running".into());
+                }
+                entries.push(item);
+            }
+        }
+        self.report(DataKind::Stray, Some(dir), entries)
+    }
+
+    fn tools(&self) -> KindReport {
+        let Some(tools) = self.loc.tools.clone() else {
+            return self.report(DataKind::Tools, None, vec![]);
+        };
+        // <data home>/werk-worker/tools: the data home must exist; the rest is checked per entry.
+        let data_home = tools.parent().and_then(Path::parent);
+        let Some(root) = data_home.and_then(|home| fs::canonicalize(home).ok()) else {
+            return self.report(DataKind::Tools, Some(tools), vec![]);
+        };
+        let dir = root.join("werk-worker").join("tools");
+        let (paths, note) = children(&dir);
+        let entries = paths
+            .into_iter()
+            .map(|path| {
+                let detail = match file_name_lower(&path).as_str() {
+                    "browser" => "browser runtime (Playwright and Chromium)",
+                    "bubblewrap" => "per-user bubblewrap",
+                    _ => "tool installation",
+                };
+                self.item(DataKind::Tools, &root, path, "present", Some(detail.into()))
+            })
+            .collect();
+        let mut report = self.report(DataKind::Tools, Some(dir), entries);
+        report.note = note;
+        report
+    }
+
+    fn lpac_profiles(&mut self) -> KindReport {
+        let Some(packages) = self.loc.packages.clone() else {
+            return self.report(DataKind::LpacProfiles, None, vec![]);
+        };
+        let Some((root, dir)) = anchored(&packages) else {
+            return self.report(DataKind::LpacProfiles, Some(packages), vec![]);
+        };
+        // Profile names are `werkWorker.v<policy>.<fingerprint of the workspace identity>.<ro|rw>`.
+        let known: BTreeMap<String, PathBuf> = self
+            .facts()
+            .by_identity
+            .iter()
+            .map(|(identity, workspace)| {
+                (fingerprint(identity)[..32].to_owned(), workspace.clone())
+            })
+            .collect();
+        let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for path in children(&dir).0 {
+            let name = file_name_lower(&path);
+            let parts: Vec<&str> = name.split('.').collect();
+            if parts.len() == 4 && parts[0] == "werkworker" && parts[1].starts_with('v') {
+                groups
+                    .entry(format!("{}.{}", parts[1], parts[2]))
+                    .or_default()
+                    .push(path);
+            }
+        }
+        let mut entries = Vec::new();
+        for (key, members) in groups {
+            let hash = key.split('.').nth(1).unwrap_or_default().to_owned();
+            let (state, detail) = match known.get(&hash) {
+                Some(workspace) if !workspace.exists() => (
+                    "orphaned",
+                    format!(
+                        "workspace {} no longer exists; the profile can only be removed with the workspace path",
+                        workspace.display()
+                    ),
+                ),
+                Some(workspace) => (
+                    "present",
+                    format!(
+                        "workspace {}; remove with `ww sandbox remove-workspace-profiles {}`",
+                        workspace.display(),
+                        workspace.display()
+                    ),
+                ),
+                None => (
+                    "present",
+                    "workspace not determinable (no saved session uses it); remove with `ww sandbox remove-workspace-profiles <workspace>`".to_owned(),
+                ),
+            };
+            let mut item = self.item(
+                DataKind::LpacProfiles,
+                &root,
+                members[0].clone(),
+                state,
+                Some(detail),
+            );
+            for extra in &members[1..] {
+                let m = measure_tree(&root, extra);
+                item.files += m.files;
+                item.bytes += m.bytes;
+                item.last_change_ms = item.last_change_ms.max(m.newest.map(millis));
+            }
+            item.last_change = item.last_change_ms.map(format_utc);
+            item.members = members;
+            item.protected = Some("Listed only; use `ww sandbox remove-workspace-profiles`".into());
+            entries.push(item);
+        }
+        self.report(DataKind::LpacProfiles, Some(dir), entries)
+    }
+
+    /// Attached project folders (read-only). "Removing" one means detaching it, never
+    /// deleting the folder, so entries are listed only.
+    fn attachments(&self) -> KindReport {
+        let manifest = self
+            .loc
+            .host_config()
+            .and_then(|path| read_host_config(&path).ok())
+            .and_then(|config| config.windows_process_tree)
+            .map(|tree| tree.provisioning);
+        let mut entries = Vec::new();
+        #[cfg(windows)]
+        if let Some(manifest) = &manifest {
+            for info in werk_worker::runtime::windows_provision::list_attachments(manifest) {
+                let path = info.path.clone();
+                let denied = if info.deny_paths.is_empty() {
+                    String::new()
+                } else {
+                    format!("; protected: {}", info.deny_paths.join(", "))
+                };
+                entries.push(Item {
+                    id: item_id(&path),
+                    kind: DataKind::Attachments,
+                    files: 0,
+                    bytes: 0,
+                    size_complete: false,
+                    last_change_ms: None,
+                    last_change: None,
+                    state: info.health.label().to_owned(),
+                    detail: Some(format!(
+                        "{}{denied}; detach with `ww sandbox detach \"{}\"` (the folder itself is never deleted)",
+                        if info.detail == "verified" {
+                            "the sandbox can modify and delete files here".to_owned()
+                        } else {
+                            info.detail.clone()
+                        },
+                        path.display()
+                    )),
+                    protected: Some(
+                        "Listed only; `ww sandbox detach` restores the folder's permissions"
+                            .into(),
+                    ),
+                    members: vec![path.clone()],
+                    root: path.clone(),
+                    path,
+                });
+            }
+        }
+        let _ = &manifest;
+        self.report(
+            DataKind::Attachments,
+            manifest.and_then(|m| m.parent().map(Path::to_path_buf)),
+            entries,
+        )
+    }
+
+    /// Unreviewed findings of sandboxed runs in attached folders (read-only). They block further
+    /// runs in that folder; only `ww sandbox review` clears one, so a purge never does.
+    fn review_findings(&self) -> KindReport {
+        let manifest = self
+            .loc
+            .host_config()
+            .and_then(|path| read_host_config(&path).ok())
+            .and_then(|config| config.windows_process_tree)
+            .map(|tree| tree.provisioning);
+        let mut entries = Vec::new();
+        #[cfg(windows)]
+        if let Some(manifest) = &manifest {
+            for info in werk_worker::runtime::windows_provision::list_findings(manifest) {
+                let path = info.path.clone();
+                entries.push(Item {
+                    id: item_id(&path),
+                    kind: DataKind::ReviewFindings,
+                    files: 0,
+                    bytes: 0,
+                    size_complete: false,
+                    last_change_ms: None,
+                    last_change: None,
+                    state: "unreviewed".to_owned(),
+                    detail: Some(werk_worker::runtime::attach_notes::sanitize_full(&format!(
+                        "{} (owned by {}); blocks further runs in {} until reviewed",
+                        info.kind,
+                        info.owner,
+                        info.folder.display()
+                    ))),
+                    protected: Some(
+                        "Listed only; `ww sandbox review --accept <path>` after you looked at it"
+                            .into(),
+                    ),
+                    members: vec![path.clone()],
+                    root: info.folder.clone(),
+                    path,
+                });
+            }
+        }
+        let _ = &manifest;
+        self.report(
+            DataKind::ReviewFindings,
+            manifest.and_then(|m| m.parent().map(Path::to_path_buf)),
+            entries,
+        )
+    }
+
+    /// Leftover `ww-fetch-*` work folders of `ww sandbox fetch`; they hold copies of
+    /// manifests and downloads only, and a crashed run leaves them behind.
+    fn fetch_work(&self) -> KindReport {
+        let kind = DataKind::FetchWork;
+        let Some(dir) = self.loc.fetch_dir.clone() else {
+            return self.report(kind, None, vec![]);
+        };
+        let (children, _) = children(&dir);
+        let mut entries = Vec::new();
+        for child in children {
+            if !child
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("ww-fetch-"))
+            {
+                continue;
+            }
+            let (root, path) = anchored(&child).unwrap_or((dir.clone(), child.clone()));
+            let mut item = self.item(kind, &root, path, "leftover", None);
+            item.detail = Some(
+                "temporary folder of `ww sandbox fetch` (removed automatically after 24 hours)"
+                    .to_owned(),
+            );
+            entries.push(item);
+        }
+        self.report(kind, Some(dir), entries)
+    }
+
+    /// The sandbox's private cargo home: its contents are the entry; the folder stays.
+    fn sandbox_cargo_cache(&self) -> KindReport {
+        let kind = DataKind::SandboxCargoCache;
+        let Some(target) = self
+            .loc
+            .host_config()
+            .and_then(|path| sandbox_cache_target(&path))
+        else {
+            return self.report(kind, None, vec![]);
+        };
+        let Some((root, path)) = anchored(&target.cargo_home) else {
+            return self.report(kind, Some(target.cargo_home), vec![]);
+        };
+        let (members, problem) = children(&path);
+        if members.is_empty() && problem.is_none() {
+            return self.report(kind, Some(path), vec![]);
+        }
+        let mut item = self.item(kind, &root, path.clone(), "present", None);
+        item.members = members;
+        if item.protected.is_none() {
+            item.protected = problem;
+        }
+        item.detail = Some(
+            "cache for offline builds in the process sandbox; empty it with `ww data purge --kind sandbox-cargo-cache --all`, refill with `ww sandbox fetch`".to_owned(),
+        );
+        self.report(kind, Some(path), vec![item])
+    }
+
+    fn windows_tree(&self) -> KindReport {
+        let (path, mut items, keep) = self.configured_tree();
+        items.extend(self.leftover_runtime_items(keep.as_deref()));
+        self.report(DataKind::WindowsTree, path, items)
+    }
+
+    /// `runtime-*` folders below `%LOCALAPPDATA%\werkWorker\sandbox` that no settings entry
+    /// points to: leftovers that still occupy disk space.
+    fn leftover_runtime_items(&self, keep: Option<&Path>) -> Vec<Item> {
+        let Some(local) = self.loc.packages.as_deref().and_then(Path::parent) else {
+            return Vec::new();
+        };
+        crate::cli_sandbox_setup::orphan_runtimes(local, keep)
+            .into_iter()
+            .map(|dir| {
+                let (root, path) = anchored(&dir).unwrap_or((dir.clone(), dir.clone()));
+                let mut item = self.item(DataKind::WindowsTree, &root, path, "leftover", None);
+                let manifest = dir.join("provisioning.json").is_file()
+                    || dir.join("provisioning.pending").is_file();
+                item.detail = Some(if manifest {
+                    format!(
+                        "no settings entry points here; remove with `ww sandbox remove --runtime \"{}\"`",
+                        dir.display()
+                    )
+                } else {
+                    "no settings entry and no manifest inside; delete the folder yourself when nothing uses it".to_owned()
+                });
+                item.protected = Some("Listed only; remove with `ww sandbox remove --runtime`".into());
+                item
+            })
+            .collect()
+    }
+
+    /// The provisioning the settings file points to: report path, items, runtime folder.
+    fn configured_tree(&self) -> (Option<PathBuf>, Vec<Item>, Option<PathBuf>) {
+        let Some(config_path) = self.loc.host_config() else {
+            return (None, vec![], None);
+        };
+        let Ok(config) = read_host_config(&config_path) else {
+            return (Some(config_path), vec![], None);
+        };
+        let Some(tree) = config.windows_process_tree.clone() else {
+            return (Some(config_path), vec![], None);
+        };
+        let manifest = tree.provisioning.clone();
+        let present = manifest.is_file();
+        let sandbox_root = manifest.parent().unwrap_or(Path::new("")).to_path_buf();
+        let anchor = anchored(&sandbox_root);
+        let (root, path) = anchor.unwrap_or((sandbox_root.clone(), sandbox_root.clone()));
+        let mut item = self.item(
+            DataKind::WindowsTree,
+            &root,
+            path,
+            if present { "provisioned" } else { "stale" },
+            None,
+        );
+        let workspace = provisioned_workspace(&config);
+        let workspace_bytes = workspace
+            .as_deref()
+            .and_then(|w| {
+                w.parent()
+                    .map(|parent| (parent.to_path_buf(), w.to_path_buf()))
+            })
+            .map(|(parent, w)| measure_tree(&parent, &w).bytes);
+        item.detail = Some(format!(
+            "manifest {}{}{}; remove with `ww sandbox remove`",
+            manifest.display(),
+            if present { "" } else { " (missing)" },
+            workspace
+                .map(|w| format!(
+                    "; workspace {} ({})",
+                    w.display(),
+                    human_size(workspace_bytes.unwrap_or(0))
+                ))
+                .unwrap_or_default(),
+        ));
+        item.protected = Some("Listed only; remove with `ww sandbox remove`".into());
+        (Some(sandbox_root.clone()), vec![item], Some(sandbox_root))
+    }
+}
+
+/// Informational read of `native-sandbox.json` (the host loads it with full trust checks).
+fn read_host_config(path: &Path) -> std::result::Result<HostConfig, String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() > 16_384 {
+        return Err("file is too large".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// Where the sandbox's cargo cache lives, read from the saved settings and the provisioning
+/// manifest (informational, like the other listings): `{private_temp}\cargo` inside a package
+/// temp folder (`...\AC\Temp`), and not a link.
+struct CacheTarget {
+    runtime: PathBuf,
+    cargo_home: PathBuf,
+}
+
+fn sandbox_cache_target(host_config: &Path) -> Option<CacheTarget> {
+    let manifest = read_host_config(host_config)
+        .ok()?
+        .windows_process_tree?
+        .provisioning;
+    let bytes = fs::read(&manifest).ok().filter(|b| b.len() <= 1 << 20)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let private_temp = PathBuf::from(value["private_temp"].as_str()?);
+    let cargo_home = private_temp.join("cargo");
+    let configured = value["toolchain_environment"]["CARGO_HOME"].as_str()?;
+    let well_formed = Path::new(configured) == cargo_home
+        && private_temp
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Temp"))
+        && private_temp
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n.eq_ignore_ascii_case("AC"))
+        // No link may sit between the cache and the sandbox profile root.
+        && crate::cli_sandbox_fetch::check_no_links_above(&cargo_home).is_ok();
+    let plain_dir =
+        fs::symlink_metadata(&cargo_home).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    let runtime = manifest.parent()?.to_path_buf();
+    (well_formed && plain_dir).then_some(CacheTarget {
+        runtime,
+        cargo_home,
+    })
+}
+
+/// Hold the sandbox's invocation lock while the cache is emptied: a running sandbox
+/// process uses the cache, and `ww sandbox fetch` holds the same lock while it fills it.
+fn acquire_sandbox_lock(loc: &Locations) -> Result<Option<File>> {
+    let Some(target) = loc
+        .host_config()
+        .and_then(|path| sandbox_cache_target(&path))
+    else {
+        return Ok(None);
+    };
+    let busy = || {
+        WorkerError::new(
+            "sandbox_busy",
+            "A sandbox run or `ww sandbox fetch` is active; the sandbox cargo cache is not emptied while it is in use.",
+        )
+    };
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target.runtime.join("invocation.lock"))
+    {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(busy()),
+        Ok(file) => file
+            .try_lock_exclusive()
+            .map(|()| Some(file))
+            .map_err(|_| busy()),
+    }
+}
+
+/// True when `native-sandbox.json` still points at an existing Windows tree provisioning.
+pub fn provisioning_exists(loc: &Locations) -> bool {
+    loc.host_config()
+        .and_then(|path| read_host_config(&path).ok())
+        .and_then(|config| config.windows_process_tree)
+        .is_some_and(|tree| tree.provisioning.is_file())
+}
+
+pub async fn collect_all(loc: &Locations, only: Option<DataKind>) -> Vec<KindReport> {
+    let mut collector = Collector { loc, facts: None };
+    let mut reports = Vec::new();
+    for kind in DataKind::LISTED {
+        if only.is_none_or(|only| only == DataKind::All || only == kind) {
+            reports.push(collector.collect(kind).await);
+        }
+    }
+    reports
+}
+
+fn print_kinds(reports: &[KindReport], entries: bool) {
+    println!(
+        "{:<13} {:<16} {:>8} {:>10}  {:<16}  PATH",
+        "KIND", "STATE", "ITEMS", "SIZE", "LAST CHANGE"
+    );
+    for report in reports {
+        println!(
+            "{:<13} {:<16} {:>8} {:>10}  {:<16}  {}",
+            report.kind.name(),
+            report.state,
+            report.items,
+            human_size(report.bytes),
+            report.last_change.as_deref().unwrap_or("-"),
+            report
+                .path
+                .as_ref()
+                .map_or("-".to_owned(), |p| p.display().to_string())
+        );
+        if report.state != "absent" || report.note.is_some() {
+            if let Some(note) = &report.note {
+                println!("    {note}");
+            }
+            println!("    remove: {}", report.remove_with);
+        }
+        if entries {
+            for entry in &report.entries {
+                println!(
+                    "    {}  {:<10} {:>10}  {:<16}  {}",
+                    entry.id,
+                    entry.state,
+                    human_size(entry.bytes),
+                    entry.last_change.as_deref().unwrap_or("-"),
+                    entry.path.display()
+                );
+                if let Some(detail) = &entry.detail {
+                    println!("        {detail}");
+                }
+                if let Some(why) = &entry.protected {
+                    println!("        protected: {why}");
+                }
+            }
+        }
+    }
+    let total: u64 = reports.iter().map(|r| r.bytes).sum();
+    println!(
+        "\nTotal {}. Nothing is removed by listing.",
+        human_size(total)
+    );
+}
+
+pub async fn list(loc: &Locations, json: bool, kind: Option<DataKind>) -> Result<()> {
+    let reports = collect_all(loc, kind).await;
+    if json {
+        let total: u64 = reports.iter().map(|r| r.bytes).sum();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"total_bytes": total, "kinds": reports})
+            )?
+        );
+    } else {
+        print_kinds(&reports, kind.is_some_and(|kind| kind != DataKind::All));
+    }
+    Ok(())
+}
+
+/// `ww sandbox list`: LPAC profiles and the Windows tree provisioning (read-only).
+pub async fn sandbox_list(loc: &Locations, json: bool) -> Result<()> {
+    let mut collector = Collector { loc, facts: None };
+    let reports = vec![
+        collector.collect(DataKind::LpacProfiles).await,
+        collector.collect(DataKind::WindowsTree).await,
+        collector.collect(DataKind::Attachments).await,
+        collector.collect(DataKind::HostConfig).await,
+    ];
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        print_kinds(&reports, true);
+        if !cfg!(windows) {
+            println!("The Windows sandbox kinds apply only on Windows.");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Outcome {
+    #[serde(flatten)]
+    pub item: Item,
+    pub action: String,
+}
+
+#[derive(Default, Serialize)]
+pub struct PurgeReport {
+    pub dry_run: bool,
+    pub entries: Vec<Outcome>,
+    pub eligible_bytes: u64,
+    pub removed: Vec<PathBuf>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+pub struct Selector {
+    pub id: Option<String>,
+    pub all: bool,
+    pub expired: bool,
+    pub orphaned: bool,
+}
+
+fn removal_hint(kind: DataKind) -> Option<&'static str> {
+    match kind {
+        DataKind::LpacProfiles => Some("ww sandbox remove-workspace-profiles <workspace>"),
+        DataKind::WindowsTree => Some("ww sandbox remove"),
+        DataKind::Attachments => Some("ww sandbox detach <folder>"),
+        DataKind::ReviewFindings => Some("ww sandbox review"),
+        DataKind::Backups => Some("ww cache purge --all --kind backup"),
+        DataKind::Temp => Some("ww tmp purge --all"),
+        _ => None,
+    }
+}
+
+/// Remove the selected entries of `kind` (or of every removable kind for `All`).
+pub async fn run_purge(
+    loc: &Locations,
+    kind: DataKind,
+    selector: &Selector,
+    include_config: bool,
+    dry_run: bool,
+) -> Result<PurgeReport> {
+    let kinds: Vec<DataKind> = if kind == DataKind::All {
+        if selector.id.is_some() || selector.expired || selector.orphaned {
+            return Err(WorkerError::new(
+                "invalid_arguments",
+                "`--kind all` only works with --all",
+            ));
+        }
+        DataKind::PURGEABLE.to_vec()
+    } else {
+        if let Some(hint) = removal_hint(kind) {
+            return Err(WorkerError::new(
+                "invalid_arguments",
+                format!(
+                    "{} is not removed by `ww data purge`; use `{hint}`",
+                    kind.name()
+                ),
+            ));
+        }
+        vec![kind]
+    };
+    if selector.expired && kind != DataKind::Artifacts {
+        return Err(WorkerError::new(
+            "invalid_arguments",
+            "--expired applies only to --kind artifacts",
+        ));
+    }
+    if selector.orphaned
+        && !matches!(
+            kind,
+            DataKind::Connections | DataKind::Access | DataKind::NetworkGrants
+        )
+    {
+        return Err(WorkerError::new(
+            "invalid_arguments",
+            "--orphaned applies only to --kind connections, access or network-grants",
+        ));
+    }
+    let mut report = PurgeReport {
+        dry_run,
+        ..Default::default()
+    };
+    let mut selected_kinds = Vec::new();
+    for kind_item in kinds {
+        if kind_item.needs_include_config() && !include_config {
+            if kind == DataKind::All {
+                report.skipped.push(format!(
+                    "{}: settings are kept without --include-config",
+                    kind_item.name()
+                ));
+                continue;
+            }
+            return Err(WorkerError::new(
+                "data_include_config",
+                format!(
+                    "Removing {} deletes saved settings; add --include-config to confirm",
+                    kind_item.name()
+                ),
+            ));
+        }
+        selected_kinds.push(kind_item);
+    }
+    // A running sandbox (or `ww sandbox fetch`) uses its cargo cache: refuse while it does.
+    let sandbox_lock = if !dry_run
+        && (selected_kinds.contains(&DataKind::SandboxCargoCache)
+            || selected_kinds.contains(&DataKind::FetchWork))
+    {
+        match acquire_sandbox_lock(loc) {
+            Ok(lock) => lock,
+            Err(error) if kind == DataKind::All => {
+                report
+                    .skipped
+                    .push(format!("sandbox-cargo-cache: {}", error.message));
+                selected_kinds
+                    .retain(|k| !matches!(k, DataKind::SandboxCargoCache | DataKind::FetchWork));
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    // A running host owns the store and writes artifacts: refuse before touching anything.
+    let lock = if selected_kinds
+        .iter()
+        .any(|k| matches!(k, DataKind::Store | DataKind::Artifacts))
+    {
+        acquire_store_lock(loc)?
+    } else {
+        None
+    };
+    let mut collector = Collector { loc, facts: None };
+    let mut found = false;
+    for &kind_item in &selected_kinds {
+        let listing = collector.collect(kind_item).await;
+        for item in listing.entries {
+            let wanted = if let Some(id) = &selector.id {
+                *id == item.id
+            } else if selector.expired {
+                item.state == "expired"
+            } else if selector.orphaned {
+                item.state == "orphaned"
+            } else {
+                selector.all
+            };
+            if !wanted {
+                continue;
+            }
+            found = true;
+            let mut item = item;
+            let action = purge_item(&mut item, dry_run, &mut report);
+            if item.protected.is_none() {
+                report.eligible_bytes = report.eligible_bytes.saturating_add(item.bytes);
+            }
+            report.entries.push(Outcome { item, action });
+        }
+    }
+    drop(lock);
+    drop(sandbox_lock);
+    if !dry_run {
+        for kind_item in selected_kinds {
+            tidy_empty_dirs(loc, kind_item);
+        }
+    }
+    if selector.id.is_some() && !found {
+        return Err(WorkerError::new(
+            "cleanup_not_found",
+            "Unknown ID for this kind; run `ww data list --kind <kind>` first",
+        ));
+    }
+    Ok(report)
+}
+
+fn purge_item(item: &mut Item, dry_run: bool, report: &mut PurgeReport) -> String {
+    if let Some(reason) = &item.protected {
+        return format!("protected: {reason}");
+    }
+    if dry_run {
+        return "would remove".into();
+    }
+    let mut failure = None;
+    for member in item.members.clone() {
+        match remove_tree(&item.root, &member) {
+            Ok(()) => report.removed.push(member),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                failure = Some(format!("{}: {error}", member.display()));
+                break;
+            }
+        }
+    }
+    match failure {
+        None => "removed".into(),
+        Some(message) => {
+            item.protected = Some(message.clone());
+            report.errors.push(message.clone());
+            format!("failed: {message}")
+        }
+    }
+}
+
+/// Remove directories this tool created once they are empty. Anything else in them is
+/// left alone (`remove_dir` fails on a non-empty directory).
+fn tidy_empty_dirs(loc: &Locations, kind: DataKind) {
+    let remove_if_empty = |dir: &Path| {
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            let _ = fs::remove_dir(dir);
+        }
+    };
+    let named = |dir: Option<&Path>, name: &str| {
+        dir.filter(|d| d.file_name().is_some_and(|n| n == name))
+            .map(Path::to_path_buf)
+    };
+    match kind {
+        DataKind::FetchWork => {
+            if let Some(dir) = &loc.fetch_dir {
+                remove_if_empty(dir);
+                if let Some(parent) = named(dir.parent(), "werkWorker") {
+                    remove_if_empty(&parent);
+                }
+            }
+        }
+        DataKind::Artifacts | DataKind::Store => {
+            if let Some(dir) = loc.artifacts_dir() {
+                remove_if_empty(&dir);
+            }
+            if let Some(dir) = named(loc.store_dir(), "werk-worker") {
+                remove_if_empty(&dir);
+            }
+        }
+        DataKind::Tools => {
+            if let Some(tools) = &loc.tools {
+                remove_if_empty(tools);
+                if let Some(dir) = named(tools.parent(), "werk-worker") {
+                    remove_if_empty(&dir);
+                }
+            }
+        }
+        DataKind::Connections
+        | DataKind::Access
+        | DataKind::NetworkGrants
+        | DataKind::Stray
+        | DataKind::Config
+        | DataKind::HostConfig
+        | DataKind::ObserveKey => {
+            if let Some(config) = &loc.config_dir {
+                remove_if_empty(&config.join("connections"));
+                remove_if_empty(&config.join("workspace-access"));
+                if let Some(dir) = named(Some(config), "werkworker") {
+                    remove_if_empty(&dir);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn print_purge(report: &PurgeReport) {
+    for entry in &report.entries {
+        println!(
+            "{}  {:<12} {:>10}  {}\n  {}",
+            entry.item.id,
+            entry.item.kind.name(),
+            human_size(entry.item.bytes),
+            entry.item.path.display(),
+            entry.action
+        );
+    }
+    for line in &report.skipped {
+        println!("skipped {line}");
+    }
+    println!(
+        "{} entries; {} eligible; {} paths removed{}",
+        report.entries.len(),
+        human_size(report.eligible_bytes),
+        report.removed.len(),
+        if report.dry_run { " (dry run)" } else { "" }
+    );
+}
+
+pub async fn purge(loc: &Locations, args: &PurgeArgs) -> Result<()> {
+    let selector = Selector {
+        id: args.id.clone(),
+        all: args.all,
+        expired: args.expired,
+        orphaned: args.orphaned,
+    };
+    let report = run_purge(loc, args.kind, &selector, args.include_config, args.dry_run).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_purge(&report);
+    }
+    // An explicitly selected entry that could not be removed is an error; `--all` skips
+    // protected entries and only fails on real deletion errors.
+    if !report.errors.is_empty()
+        || (args.id.is_some() && report.entries.iter().any(|e| e.item.protected.is_some()))
+    {
+        return Err(WorkerError::new(
+            "cleanup_blocked",
+            "Selected entries could not be removed; see the report",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn run(command: &DataCommand, store: Option<PathBuf>) -> Result<()> {
+    let loc = Locations::from_env(store);
+    match command {
+        DataCommand::List { json, kind } => list(&loc, *json, *kind).await,
+        DataCommand::Purge(args) => purge(&loc, args).await,
+    }
+}
+
+/// Number of `net.proxy` grants in a saved access file (the project's `grants` of
+/// `ww sandbox net allow` or the grants inside a saved policy).
+fn net_hosts(file: &serde_json::Value) -> usize {
+    let count = |list: &serde_json::Value| {
+        list.as_array().map_or(0, |items| {
+            items.iter().filter(|g| g["tool"] == "net.proxy").count()
+        })
+    };
+    count(&file["grants"])
+        + count(&file["policy"]["grants"])
+        + count(&file["policy"]["remembered_grants"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_formatting_matches_known_dates() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00");
+        assert_eq!(format_utc(1_700_000_000_000), "2023-11-14 22:13");
+        assert_eq!(format_utc(951_782_400_000), "2000-02-29 00:00");
+    }
+
+    #[test]
+    fn sizes_are_human_readable() {
+        assert_eq!(human_size(12), "12 B");
+        assert_eq!(human_size(1536), "1.5 KiB");
+    }
+
+    #[tokio::test]
+    async fn injected_locations_are_inventoried_and_purged_without_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let cfg = base.join("cfg/werkworker");
+        fs::create_dir_all(cfg.join("workspace-access")).unwrap();
+        fs::write(cfg.join("config.json"), "{}").unwrap();
+        fs::write(cfg.join("workspace-access/v2-abc.json"), "{}").unwrap();
+        fs::write(cfg.join("stale.tmp"), "x").unwrap();
+        let loc = Locations {
+            config_dir: Some(cfg.clone()),
+            ..Default::default()
+        };
+        let reports = collect_all(&loc, None).await;
+        let items = |kind: DataKind| reports.iter().find(|r| r.kind == kind).unwrap().items;
+        assert_eq!(items(DataKind::Config), 1);
+        assert_eq!(items(DataKind::Access), 1);
+        assert_eq!(items(DataKind::Stray), 1);
+        assert_eq!(items(DataKind::Store), 0);
+        let selector = Selector {
+            id: None,
+            all: true,
+            expired: false,
+            orphaned: false,
+        };
+        // Dry run first, then the real removal of everything including the settings.
+        let dry = run_purge(&loc, DataKind::All, &selector, true, true)
+            .await
+            .unwrap();
+        assert_eq!(dry.removed.len(), 0);
+        assert!(cfg.join("config.json").exists());
+        let real = run_purge(&loc, DataKind::All, &selector, true, false)
+            .await
+            .unwrap();
+        assert!(real.errors.is_empty());
+        // The recent stray file is protected as a possible save in progress.
+        assert!(cfg.join("stale.tmp").exists());
+        assert!(!cfg.join("config.json").exists());
+        assert!(!cfg.join("workspace-access").exists());
+    }
+
+    #[tokio::test]
+    async fn network_grants_are_their_own_kind_with_dry_run_and_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let cfg = base.join("cfg/werkworker");
+        let access = cfg.join("workspace-access");
+        fs::create_dir_all(&access).unwrap();
+        fs::write(access.join("v2-abc.json"), "{}").unwrap();
+        fs::write(
+            access.join("net-v2-def.json"),
+            r#"{"workspace_identity":"w","grants":[{"tool":"net.proxy","resource":"github.com:443"},{"tool":"net.proxy","resource":"pypi.org:443"}]}"#,
+        )
+        .unwrap();
+        let loc = Locations {
+            config_dir: Some(cfg.clone()),
+            ..Default::default()
+        };
+        assert_eq!(DataKind::NetworkGrants.name(), "network-grants");
+        let reports = collect_all(&loc, None).await;
+        let report = |kind: DataKind| reports.iter().find(|r| r.kind == kind).unwrap();
+        // The permissions file stays in `access`; the grants are listed on their own.
+        assert_eq!(report(DataKind::Access).items, 1);
+        assert_eq!(report(DataKind::NetworkGrants).items, 1);
+        let entry = &report(DataKind::NetworkGrants).entries[0];
+        assert!(entry.path.ends_with("net-v2-def.json"));
+        assert!(
+            entry
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("2 approved network hosts"),
+            "{:?}",
+            entry.detail
+        );
+        assert!(
+            report(DataKind::NetworkGrants)
+                .remove_with
+                .contains("--kind network-grants")
+        );
+        let selector = Selector {
+            id: None,
+            all: true,
+            expired: false,
+            orphaned: false,
+        };
+        // Dry run changes nothing; no --include-config is needed to withdraw approvals.
+        let dry = run_purge(&loc, DataKind::NetworkGrants, &selector, false, true)
+            .await
+            .unwrap();
+        assert_eq!(dry.entries.len(), 1);
+        assert!(dry.removed.is_empty() && access.join("net-v2-def.json").exists());
+        let real = run_purge(&loc, DataKind::NetworkGrants, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(real.errors.is_empty());
+        assert!(!access.join("net-v2-def.json").exists());
+        assert!(
+            access.join("v2-abc.json").exists(),
+            "permissions are untouched"
+        );
+    }
+
+    fn cargo_cache_fixture(base: &Path) -> (Locations, PathBuf, PathBuf) {
+        let cfg = base.join("cfg/werkworker");
+        let runtime = base.join("rt");
+        let temp = base.join("profile/AppData/Local/Packages/pkg/AC/Temp");
+        let cargo = temp.join("cargo");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(cargo.join("registry/cache/index")).unwrap();
+        fs::write(
+            cargo.join("registry/cache/index/a-1.0.0.crate"),
+            vec![7u8; 4096],
+        )
+        .unwrap();
+        fs::write(runtime.join("invocation.lock"), "").unwrap();
+        let manifest = runtime.join("provisioning.json");
+        fs::write(
+            &manifest,
+            serde_json::json!({
+                "private_temp": temp,
+                "toolchain_environment": {"CARGO_HOME": cargo},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            cfg.join("native-sandbox.json"),
+            serde_json::json!({"windows_process_tree": {"provisioning": manifest}}).to_string(),
+        )
+        .unwrap();
+        let loc = Locations {
+            config_dir: Some(cfg),
+            ..Default::default()
+        };
+        (loc, cargo, runtime)
+    }
+
+    #[tokio::test]
+    async fn sandbox_cargo_cache_is_listed_and_purged_without_deprovisioning() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (loc, cargo, runtime) = cargo_cache_fixture(&base);
+        let reports = collect_all(&loc, Some(DataKind::SandboxCargoCache)).await;
+        let report = reports
+            .iter()
+            .find(|r| r.kind == DataKind::SandboxCargoCache)
+            .unwrap();
+        assert_eq!(report.items, 1);
+        assert!(report.bytes >= 4096 && report.files == 1);
+        assert_eq!(DataKind::SandboxCargoCache.name(), "sandbox-cargo-cache");
+        assert!(report.remove_with.contains("ww sandbox fetch"));
+        let selector = Selector {
+            id: None,
+            all: true,
+            expired: false,
+            orphaned: false,
+        };
+        // Dry run changes nothing.
+        let dry = run_purge(&loc, DataKind::SandboxCargoCache, &selector, false, true)
+            .await
+            .unwrap();
+        assert_eq!(dry.removed.len(), 0);
+        assert!(cargo.join("registry").exists());
+        // A running sandbox (invocation lock held) blocks the purge; `all` skips it.
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(runtime.join("invocation.lock"))
+            .unwrap();
+        held.try_lock_exclusive().unwrap();
+        let busy = run_purge(&loc, DataKind::SandboxCargoCache, &selector, false, false)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(busy.code, "sandbox_busy");
+        let all = run_purge(&loc, DataKind::All, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(
+            all.skipped
+                .iter()
+                .any(|s| s.starts_with("sandbox-cargo-cache"))
+        );
+        assert!(cargo.join("registry/cache/index/a-1.0.0.crate").exists());
+        drop(held);
+        let real = run_purge(&loc, DataKind::SandboxCargoCache, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(real.errors.is_empty(), "{:?}", real.errors);
+        assert!(cargo.is_dir(), "the cache folder stays");
+        assert_eq!(fs::read_dir(&cargo).unwrap().count(), 0);
+        assert!(
+            runtime.join("provisioning.json").exists(),
+            "provisioning is untouched"
+        );
+        // Empty cache: nothing listed.
+        let reports = collect_all(&loc, Some(DataKind::SandboxCargoCache)).await;
+        assert_eq!(reports[0].items, 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_work_leftovers_are_listed_and_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let fetch = base.join("werkWorker/fetch");
+        fs::create_dir_all(fetch.join("ww-fetch-abc/ws")).unwrap();
+        fs::write(fetch.join("ww-fetch-abc/ws/Cargo.lock"), "x").unwrap();
+        fs::create_dir_all(fetch.join("other")).unwrap();
+        let loc = Locations {
+            fetch_dir: Some(fetch.clone()),
+            ..Default::default()
+        };
+        assert_eq!(DataKind::FetchWork.name(), "fetch-work");
+        let reports = collect_all(&loc, Some(DataKind::FetchWork)).await;
+        let report = reports
+            .iter()
+            .find(|r| r.kind == DataKind::FetchWork)
+            .unwrap();
+        assert_eq!(report.items, 1, "only ww-fetch-* entries are listed");
+        assert_eq!(report.entries[0].state, "leftover");
+        let selector = Selector {
+            id: None,
+            all: true,
+            expired: false,
+            orphaned: false,
+        };
+        let real = run_purge(&loc, DataKind::FetchWork, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(real.errors.is_empty(), "{:?}", real.errors);
+        assert!(!fetch.join("ww-fetch-abc").exists());
+        assert!(fetch.join("other").exists(), "other entries are kept");
+        // Once empty, the folder and its werkWorker parent go away.
+        fs::remove_dir(fetch.join("other")).unwrap();
+        run_purge(&loc, DataKind::FetchWork, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(!fetch.exists() && !base.join("werkWorker").exists());
+    }
+
+    #[tokio::test]
+    async fn sandbox_cargo_cache_behind_a_link_is_neither_listed_nor_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (loc, cargo, _) = cargo_cache_fixture(&base);
+        // Replace `Packages` (an ancestor of the cache) by a junction to the real folder.
+        let packages = base.join("profile/AppData/Local/Packages");
+        let moved = base.join("moved_packages");
+        fs::rename(&packages, &moved).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&packages)
+                .arg(&moved)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&moved, &packages).unwrap();
+        let reports = collect_all(&loc, Some(DataKind::SandboxCargoCache)).await;
+        assert_eq!(reports[0].items, 0);
+        let selector = Selector {
+            id: None,
+            all: true,
+            expired: false,
+            orphaned: false,
+        };
+        let purge = run_purge(&loc, DataKind::SandboxCargoCache, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(purge.entries.is_empty());
+        let relocated = moved.join("pkg/AC/Temp/cargo/registry");
+        assert!(relocated.exists(), "nothing was removed through the link");
+        let _ = cargo;
+        // Remove the junction first so cleanup never follows it.
+        let _ = fs::remove_dir(&packages);
+    }
+
+    #[tokio::test]
+    async fn sandbox_cargo_cache_ignores_malformed_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (loc, cargo, runtime) = cargo_cache_fixture(&base);
+        // CARGO_HOME that is not {private_temp}\cargo is never listed or removed.
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep.txt"), "x").unwrap();
+        fs::write(
+            runtime.join("provisioning.json"),
+            serde_json::json!({
+                "private_temp": cargo.parent().unwrap(),
+                "toolchain_environment": {"CARGO_HOME": elsewhere},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reports = collect_all(&loc, Some(DataKind::SandboxCargoCache)).await;
+        assert_eq!(reports[0].items, 0);
+        // A private temp that is not a package temp folder is refused as well.
+        fs::write(
+            runtime.join("provisioning.json"),
+            serde_json::json!({
+                "private_temp": base.join("elsewhere"),
+                "toolchain_environment": {"CARGO_HOME": elsewhere.join("cargo")},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir(elsewhere.join("cargo")).unwrap();
+        let reports = collect_all(&loc, Some(DataKind::SandboxCargoCache)).await;
+        assert_eq!(reports[0].items, 0);
+        assert!(elsewhere.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn target_and_repository_guards() {
+        assert!(guard_target(Path::new("/x/target/release/ww")).is_err());
+        assert!(guard_target(Path::new("/x/Target")).is_err());
+        assert!(guard_target(Path::new("/x/targets/ww")).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("bin")).unwrap();
+        assert!(guard_repository(&repo.join("bin/ww"), None).is_err());
+        // A repository rooted at the home directory (dotfiles) does not block everything.
+        assert!(guard_repository(&repo.join("bin/ww"), Some(&repo)).is_ok());
+        assert!(guard_repository(&dir.path().join("elsewhere/ww"), None).is_ok());
+    }
+}

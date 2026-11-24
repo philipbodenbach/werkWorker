@@ -135,7 +135,9 @@ pub(crate) fn verification_rejection(arguments: &Value, result: &Value) -> Optio
         );
     }
     let argv = arguments["argv"].as_array()?;
-    let program = argv.first()?.as_str()?.rsplit('/').next()?;
+    // Same program-name normalization as `inspection_only`: Windows paths and `.exe`.
+    let program = argv.first()?.as_str()?.rsplit(['/', '\\']).next()?;
+    let program = program.strip_suffix(".exe").unwrap_or(program);
     let option = argv.get(1).and_then(Value::as_str);
     let syntax_only = match program {
         "node" => matches!(option, Some("--check" | "-c")),
@@ -706,6 +708,8 @@ mod tests {
         for argv in [
             json!(["node", "--check", "game.js"]),
             json!(["/bin/sh", "-n", "counter.sh"]),
+            json!(["./sh.exe", "-n", "counter.sh"]),
+            json!(["C:\\Windows\\System32\\node.exe", "--check", "game.js"]),
             json!(["python3", "-m", "py_compile", "main.py"]),
         ] {
             let args = json!({"argv":argv});

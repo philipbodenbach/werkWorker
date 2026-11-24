@@ -3,6 +3,15 @@ use super::*;
 
 pub const CONTRACT_VERSION: u32 = 2;
 
+/// What `remove_native_workspace_profiles_and_acl` did with the workspace ACL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AclRestore {
+    /// The ACL and Low integrity label set by create-workspace were removed.
+    Restored,
+    /// They were not exactly the ones set by create-workspace (or could not be changed).
+    Left(String),
+}
+
 impl Sandbox {
     /// Describe effective authority without starting a program or changing ACLs.
     pub async fn execution_description(
@@ -16,10 +25,6 @@ impl Sandbox {
                 "sandbox_unavailable",
                 "The selected Windows process-tree profile requires native Windows",
             ));
-        }
-        #[cfg(windows)]
-        if self.native.windows_process_tree.is_some() {
-            windows_process_tree::require_qualified_profile()?;
         }
         workspace.revalidate().await?;
         if self.limits.timeout_ms == 0
@@ -89,7 +94,15 @@ impl Sandbox {
             json!(workspace.supports_persistent_identity());
         description["workspace_path"] = json!(workspace.path);
         description["workspace_writable"] = json!(writable);
-        description["network"] = json!(false);
+        // Only a verified proxy provisioning with approved hosts says anything but "no network".
+        description["network"] = if description["network_proxy"]["hosts"]
+            .as_u64()
+            .is_some_and(|hosts| hosts > 0)
+        {
+            json!("proxy")
+        } else {
+            json!(false)
+        };
         description["host_home"] = json!(false);
         description["limits"] = json!(self.limits);
         description["native_configuration"] = json!(self.native);
@@ -142,6 +155,29 @@ impl Sandbox {
         #[cfg(windows)]
         {
             windows::remove_workspace_profiles(workspace)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = workspace;
+            Err(WorkerError::new(
+                "sandbox_unavailable",
+                "AppContainer profile removal is Windows-only",
+            ))
+        }
+    }
+
+    /// Like [`Self::remove_native_workspace_profiles`], but first restores the workspace
+    /// ACL and integrity label that `create_native_workspace` set, if they are still
+    /// exactly what it set. The outcome says what happened to the ACL.
+    pub fn remove_native_workspace_profiles_and_acl(
+        &self,
+        workspace: &Workspace,
+    ) -> Result<AclRestore> {
+        #[cfg(windows)]
+        {
+            let restore = windows::restore_workspace_acl(workspace)?;
+            windows::remove_workspace_profiles(workspace)?;
+            Ok(restore)
         }
         #[cfg(not(windows))]
         {

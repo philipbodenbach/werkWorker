@@ -50,6 +50,22 @@ async fn file_descriptor_root_stays_confined_under_path_swap() {
     std::fs::create_dir(temp.path().join("root")).unwrap();
     std::fs::write(temp.path().join("root/a"), "safe").unwrap();
     let workspace = Workspace::open(temp.path().join("root")).await.unwrap();
+    // Unix confines the workspace through its directory descriptor, so the path
+    // can be swapped away. Windows pins the opened directory instead: it cannot
+    // be renamed while the workspace is open, so a path swap is impossible.
+    if cfg!(windows) {
+        assert!(
+            std::fs::rename(temp.path().join("root"), temp.path().join("old")).is_err(),
+            "an open Windows workspace root must not be renameable"
+        );
+        assert_eq!(workspace.read("a", 20).await.unwrap(), b"safe");
+        workspace.revalidate().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("root/a")).unwrap(),
+            "safe"
+        );
+        return;
+    }
     std::fs::rename(temp.path().join("root"), temp.path().join("old")).unwrap();
     std::fs::create_dir(temp.path().join("root")).unwrap();
     std::fs::write(temp.path().join("root/a"), "foreign").unwrap();
@@ -200,19 +216,29 @@ async fn missing_sandbox_fails_closed() {
         ..Default::default()
     };
     let workspace = Workspace::open(temp.path()).await.unwrap();
+    // Windows has no bubblewrap. Its fail-closed contract is that a workspace not
+    // prepared with `create_native_workspace` (here a plain temporary directory)
+    // is refused before anything is started.
+    let (argv, expected): (Vec<String>, _) = if cfg!(windows) {
+        (
+            ["cmd.exe", "/d", "/c", "echo escaped> escaped"]
+                .map(String::from)
+                .into(),
+            "sandbox_workspace_unprepared",
+        )
+    } else {
+        (
+            ["/bin/sh", "-c", "touch escaped"].map(String::from).into(),
+            "sandbox_unavailable",
+        )
+    };
     assert_eq!(
         sandbox
-            .run(
-                &workspace,
-                true,
-                &["/bin/sh".into(), "-c".into(), "touch escaped".into()],
-                ".",
-                CancellationToken::new()
-            )
+            .run(&workspace, true, &argv, ".", CancellationToken::new())
             .await
             .unwrap_err()
             .code,
-        "sandbox_unavailable"
+        expected
     );
     assert!(!temp.path().join("escaped").exists());
 }
@@ -232,6 +258,13 @@ async fn real_sandbox_host_sentinel_network_limits_and_descendant_cleanup() {
         },
         ..Default::default()
     };
+    if cfg!(windows) {
+        // Inherently Linux: bubblewrap, /workspace, python3 and rlimits. The
+        // Windows LPAC equivalents (host sentinel, network, read-only workspace,
+        // cancellation and limits) are tests/windows_sandbox.rs.
+        eprintln!("SKIP bubblewrap isolation contract on Windows; see tests/windows_sandbox.rs");
+        return;
+    }
     if let Err(error) = sandbox.require_process_backend().await {
         if std::env::var_os("REQUIRE_SANDBOX").is_some() {
             panic!("Required real sandbox unavailable: {error}");

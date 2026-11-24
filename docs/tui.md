@@ -177,13 +177,22 @@ characters. Redraws happen only after changes, at most 20 times per second.
 ## Edit profiles, permissions, tools, skills and agents
 
 Open **F5** or **`/settings`** (also **E** from F2). Use **Tab/Shift-Tab** or
-**Left/Right** to switch between Profiles, Permissions, Tools, Skills and Agents.
+**Left/Right** to switch between Profiles, Permissions, Tools, Skills, Agents and Sandbox.
 **Up/Down** selects an entry; **Space/Enter** chooses a profile or access preset,
 or toggles an individual tool/skill. Profiles include bundled and project/user
 profiles. Choosing a profile restores that preset's tool and skill selection;
 permissions are chosen separately. The details pane shows descriptions, profile
 instructions and skill contents. Both panes scroll independently with the wheel;
 Page Up/Down scrolls the details.
+
+The **Sandbox** tab shows the same summary as `ww sandbox doctor`: profile, file
+and network boundary, limits, provisioning state and problems with their next
+step. It is checked once on first view (in the background, since the check may
+start a test process) and again when you press Enter. Approval cards for
+`process.run` and `process.start` begin with the effective boundary, for example
+`Runs as sandbox account · no network · max 64 processes · 8 GiB · 10 min`.
+After each process tool result the transcript shows one receipt line such as
+`sandbox: process tree · 3.1 s · exit 0 · 7 processes · cleaned up`.
 
 **Ctrl-S** applies the draft to the current session and saves project defaults.
 **P** switches to saving only the current session. **Esc** closes the editor and
@@ -215,6 +224,31 @@ remain recorded. Hard-denied tools stay denied. Permission presets replace
 scoped grants with the selected scope and require approval for external actions.
 If saving defaults fails after the session update, the editor reports that
 partial save explicitly; resolve the error before retrying Ctrl-S.
+
+## Sandbox wizards (Windows)
+
+`ww sandbox setup`, `ww sandbox remove` and `ww sandbox status` open full-screen wizards
+when run in a terminal. They share the look of the other screens: a title bar with the
+step breadcrumb (`Step 2/5` on narrow terminals), a list with a selected row, a details
+panel, a progress gauge with elapsed time and a live-output panel.
+
+| Screen | What it shows |
+| --- | --- |
+| Setup 1 Detect | Rust, MSVC and Windows SDK with version and size; editable runtime and workspace folders |
+| Setup 2 Review | everything that will be created; Enter opens `[y] Execute / [n/Esc] Back` |
+| Setup 3 Administrator | one row per step (account, toolchain copy i/n, network filters, verify), spinner, bar |
+| Setup 4 Self-check | doctor summary: green ready, amber needs attention |
+| Setup 5 Done | next steps, `ww --workspace "<workspace>"` |
+| Remove | what will be removed; the workspace checkbox starts unticked (kept); progress; report |
+| Status | read-only facts; `r` checks again, `q` quits |
+
+Keys: arrows, PgUp/PgDn, Home/End select; Tab moves between the folder fields; Space
+toggles; Enter confirms; `q` or Esc goes back (quits on the first screen); Ctrl-C quits.
+In the administrator step Esc or Ctrl-C only stops waiting: the step continues, check it
+with `ww sandbox status`. The minimum size is 60 x 16. `--plain`, `--dry-run`, `--yes`,
+`--json` or a non-terminal use the text flow; `NO_COLOR` or `--plain` removes colour.
+From the main screen, F5 then the Sandbox tab: `S` sets up, `R` removes; the main screen is
+suspended while the wizard runs.
 
 ## Previous sessions
 

@@ -1,0 +1,15 @@
+# Run Prometheus on the same machine as `ww observe serve`; change the target otherwise.
+# Add this job next to the `werk` job of werk1112; both can be scraped by one Prometheus.
+# Container localhost is the container itself; use your host's reachable address.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+
+scrape_configs:
+  - job_name: werkworker
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: ./werkworker-api-key
+    static_configs:
+      - targets: ["127.0.0.1:9464"]

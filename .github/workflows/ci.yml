@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       windows11_acceptance:
-        description: Run process-tree acceptance on the dedicated Windows 11 x64 PSEC runner
+        description: Run process-tree acceptance on the dedicated Windows 11 x64 runner
         type: boolean
         default: false
 permissions:
@@ -200,9 +200,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Verify the ordinary Windows host and PSEC before installing the toolchain
+      - name: Verify the ordinary Windows 11 x64 host before installing the toolchain
         shell: pwsh
-        run: ./scripts/test-windows-process-tree.ps1 -EvidenceRoot "$env:RUNNER_TEMP/windows-tree-eligibility" -PreflightOnly -RequirePsec
+        run: ./scripts/test-windows-process-tree.ps1 -EvidenceRoot "$env:RUNNER_TEMP/windows-tree-eligibility" -PreflightOnly -RequireWindows11
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -249,7 +249,7 @@ jobs:
               InstalledManifest = $env:INSTALLED_MANIFEST
             }
           }
-          ./scripts/test-windows-process-tree.ps1 -EvidenceRoot "$env:RUNNER_TEMP/windows-process-tree" -BindAddress $Address.ToString() -RequirePsec @prepared
+          ./scripts/test-windows-process-tree.ps1 -EvidenceRoot "$env:RUNNER_TEMP/windows-process-tree" -BindAddress $Address.ToString() -RequireWindows11 @prepared
       - name: Preserve native tree results
         if: always()
         uses: actions/upload-artifact@v6

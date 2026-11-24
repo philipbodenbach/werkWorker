@@ -321,10 +321,11 @@ separate administrator setup, then run the installed `ww` as the normal host
 user with its explicit native configuration. This installation/start acceptance
 is separate from the packaging smoke and is described in
 [Windows process-tree provisioning](windows-process-tree-provisioning.md).
-The current process-tree profile is technically disabled with
-`sandbox_unqualified` because native isolation and process-limit checks failed.
-Installing or provisioning the helpers does not enable it; the existing LPAC
-profile remains available. See the [measured results](windows-process-tree-validation.md).
+Installing the helpers does not select the process-tree profile. It is used
+only after administrator provisioning and an explicit `windows_process_tree`
+entry in the host's native sandbox configuration; otherwise the LPAC
+single-process profile applies. `ww-windows-provision --deprovision` removes a
+provisioning again.
 
 Installers do not install a Rust toolchain, models or Bubblewrap. Native package
 availability is separate from sandbox support. This checkout adds native file

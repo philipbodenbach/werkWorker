@@ -195,6 +195,9 @@ async fn offline_cli_rename_export_and_confirmed_delete_without_workspace_or_pro
         .unwrap();
     let sid = session(&engine, &workspace).await.id().await;
     engine.close().await.unwrap();
+    // An open directory handle cannot be deleted on Windows, so release the
+    // engine, which keeps its sessions (and their workspace handles) until dropped.
+    drop(engine);
     std::fs::remove_dir(&workspace).unwrap();
     let call = |args: Vec<String>| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ww"));

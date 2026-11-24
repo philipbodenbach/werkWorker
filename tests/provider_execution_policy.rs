@@ -71,6 +71,7 @@ async fn exercise(native: bool) -> Vec<(String, Outcome, Option<String>)> {
         WerkProvider::connect_openai_compatible(config, Some(credential.into())).await
     }
     .unwrap();
+    let temp = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(Arc::new(provider))
         .harness(HarnessConfig {
             coding_checks: false,
@@ -79,7 +80,6 @@ async fn exercise(native: bool) -> Vec<(String, Outcome, Option<String>)> {
         .build()
         .await
         .unwrap();
-    let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("private-host-workspace-marker");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("input.txt"), "permitted input").unwrap();

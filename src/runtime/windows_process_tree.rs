@@ -1,8 +1,9 @@
 //! Host-owned supervision of a separately provisioned, unprivileged Windows tree.
 //! No provisioning, account repair, elevation or backend fallback occurs here.
 use super::{
-    LiveOutput, ProcessOutput, Sandbox, Workspace, windows_provision, windows_tree_desktop,
-    windows_tree_launcher, windows_tree_members, windows_tree_runner,
+    LiveOutput, NetworkObservation, ProcessOutput, Sandbox, Workspace, windows_net_probe,
+    windows_net_run, windows_provision, windows_tree_desktop, windows_tree_launcher,
+    windows_tree_members, windows_tree_runner,
 };
 use crate::{core::*, parallel::WorkspaceLease, policy::relative_path};
 use serde_json::{Value, json};
@@ -106,16 +107,7 @@ fn environment(values: &BTreeMap<String, String>) -> Result<Vec<u16>> {
     result.push(0);
     Ok(result)
 }
-// The delivered profile requires passing native tree and installed Cargo acceptance.
-pub(super) fn require_qualified_profile() -> Result<()> {
-    Err(WorkerError::new(
-        "sandbox_unqualified",
-        "The Windows process-tree profile is disabled pending complete native isolation, process-limit, lifecycle and installed offline Cargo qualification.",
-    ))
-}
-
 fn validate(sandbox: &Sandbox, writable: bool) -> Result<()> {
-    require_qualified_profile()?;
     let limits = &sandbox.limits;
     if !writable {
         return Err(WorkerError::new(
@@ -160,10 +152,10 @@ pub(super) fn description(
             )
         })?;
     let p = windows_provision::load(&config.provisioning, &workspace.path)?;
-    Ok(json!({
+    let mut description = json!({
         "backend":"windows-account-job-tree", "version":4,
         "provisioning":config.provisioning, "provisioning_sha256":p.manifest_digest,
-        "account_sid":p.manifest.user_sid, "workspace":p.manifest.workspace,
+        "account_sid":p.manifest.user_sid, "workspace":p.workspace,
         "appcontainer_sid":p.manifest.appcontainer_sid, "appcontainer_capabilities":[], "writer_sid":p.manifest.writer_sid,
         "session_id":p.manifest.session_id,
         "toolchains":p.manifest.toolchain_roots, "environment":p.manifest.toolchain_environment,
@@ -180,7 +172,31 @@ pub(super) fn description(
         "job_ui_restrictions":REQUIRED_UI_RESTRICTIONS,
         "resource_limits":sandbox.limits, "memory_scope":"aggregate Job commit", "cpu_scope":"aggregate Job user time",
         "limitations":["Dedicated per-workspace account; one active tree per provision", "Workspace-write mode only", "Existing Windows ACL grants to ordinary users remain readable; no inode-deny overlay", "Private temp persists until explicit host cleanup", "No per-file size or handle-count limit", "Native acceptance requires administrative provisioning"]
-    }))
+    });
+    // Only with a verified proxy provisioning: with at least one approved host the network is
+    // "only approved hosts through the local proxy" (see execution_description). The count is
+    // part of the approval hash, so a changed allowlist asks again.
+    if let windows_provision::NetworkAccess::Proxy { ports, .. } = &p.network {
+        description["network_proxy"] = json!({
+            "ports": format!("{}-{}", ports.start, ports.end),
+            "hosts": sandbox.native.net_allowlist.len(),
+        });
+    }
+    // Only for an attached project folder, so the description (and with it every approval
+    // hash) of the primary workspace stays exactly as before.
+    if let Some(denied) = &p.attachment_denied {
+        description["workspace_attached"] = json!(true);
+        description["workspace_denied"] =
+            json!(denied.iter().map(|t| t.path.as_str()).collect::<Vec<_>>());
+        description["workspace_denied_dirs"] = json!(
+            denied
+                .iter()
+                .filter(|t| t.dir && !t.secret)
+                .map(|t| t.path.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(description)
 }
 
 struct Attributes {
@@ -460,6 +476,7 @@ fn confirmed_payload_exit(process: HANDLE, runner_exit: i32) -> Result<i32> {
 
 struct Tree {
     job: OwnedHandle,
+    payload_job: Option<OwnedHandle>,
     members: windows_tree_members::MemberTracker,
     process: OwnedHandle,
     auxiliary: Mutex<Vec<OwnedHandle>>,
@@ -653,7 +670,6 @@ fn verify_job_limits(job: HANDLE, sandbox: &Sandbox) -> Result<()> {
     Ok(())
 }
 fn create_job(sandbox: &Sandbox) -> Result<OwnedHandle> {
-    let job = unsafe { own(CreateJobObjectW(null(), null()))? };
     let mut requested: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
     requested.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
@@ -663,11 +679,25 @@ fn create_job(sandbox: &Sandbox) -> Result<OwnedHandle> {
     requested.BasicLimitInformation.PerJobUserTimeLimit =
         (sandbox.limits.cpu_seconds * 10_000_000) as i64;
     requested.JobMemoryLimit = sandbox.limits.memory_bytes as usize;
+    create_verified_job(&requested)
+}
+
+fn create_payload_job() -> Result<OwnedHandle> {
+    // The trusted runner occupies the other slot in the outer two-process Job.
+    let mut requested: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    requested.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    requested.BasicLimitInformation.ActiveProcessLimit = 1;
+    create_verified_job(&requested)
+}
+
+fn create_verified_job(requested: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> Result<OwnedHandle> {
+    let job = unsafe { own(CreateJobObjectW(null(), null()))? };
     if unsafe {
         SetInformationJobObject(
             raw(&job),
             JobObjectExtendedLimitInformation,
-            (&requested as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            (requested as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         )
     } == 0
@@ -688,6 +718,36 @@ fn create_job(sandbox: &Sandbox) -> Result<OwnedHandle> {
         ));
     }
     Ok(job)
+}
+
+fn bind_payload_job(outer: HANDLE, leaf: HANDLE, suspended: HANDLE) -> Result<()> {
+    // A Job with UI limits cannot be nested during assignment. Establish membership
+    // while the root is suspended, then enforce the UI limits on its ancestor.
+    if unsafe { AssignProcessToJobObject(leaf, suspended) } == 0 {
+        return Err(failure("Assign suspended payload to its one-process Job"));
+    }
+    for job in [outer, leaf] {
+        let mut member = 0;
+        if unsafe { IsProcessInJob(suspended, job, &mut member) } == 0 {
+            return Err(failure("Verify suspended payload in both owned Jobs"));
+        }
+        if member == 0 {
+            return Err(WorkerError::new(
+                "sandbox_unavailable",
+                "Suspended payload is outside the approved Job hierarchy",
+            ));
+        }
+    }
+    let actual = limits(leaf)?.BasicLimitInformation;
+    if actual.ActiveProcessLimit != 1
+        || actual.LimitFlags != JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    {
+        return Err(WorkerError::new(
+            "sandbox_unavailable",
+            "Suspended payload Job lost its one-process limit",
+        ));
+    }
+    enforce_ui_restrictions(outer)
 }
 fn verify_account(token: HANDLE, expected: &str) -> Result<()> {
     let mut n = 0;
@@ -751,8 +811,9 @@ fn verify_account(token: HANDLE, expected: &str) -> Result<()> {
 
 fn resolve_program(
     argv: &[String],
-    workspace: &Workspace,
-    p: &windows_provision::Provisioning,
+    workspace: &Path,
+    roots: &[PathBuf],
+    environment: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
     if argv.is_empty()
         || argv.len() > 128
@@ -769,17 +830,41 @@ fn resolve_program(
         executable.set_extension("exe");
     }
     let given = executable.as_path();
-    let candidates = if given.is_absolute() {
-        vec![given.to_path_buf()]
-    } else if given.components().count() > 1 {
-        vec![workspace.path.join(given)]
-    } else {
-        let mut paths = vec![workspace.path.join(given), system.join(given)];
-        if let Some(path) = p.manifest.toolchain_environment.get("PATH") {
-            paths.extend(std::env::split_paths(path).map(|d| d.join(given)));
-        }
-        paths
-    };
+    if !given.is_absolute()
+        && (given.has_root() || matches!(given.components().next(), Some(Component::Prefix(_))))
+    {
+        return Err(WorkerError::new(
+            "invalid_argv",
+            "Drive-relative and root-relative executables are ambiguous",
+        ));
+    }
+    // A bare compiler/tool name denotes the approved toolchain. Running a
+    // workspace executable is still possible through an explicit relative path.
+    let bare = given.components().count() == 1 && !given.has_root();
+    let tool_name = given.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let toolchain_only = bare
+        && matches!(
+            tool_name.as_str(),
+            "cargo.exe" | "rustc.exe" | "rustdoc.exe" | "cl.exe" | "link.exe" | "lib.exe"
+        );
+    let candidates =
+        if toolchain_only && tool_name == "rustc.exe" && environment.contains_key("RUSTC") {
+            vec![PathBuf::from(&environment["RUSTC"])]
+        } else if given.is_absolute() {
+            vec![given.to_path_buf()]
+        } else if !bare {
+            vec![workspace.join(given)]
+        } else {
+            let mut paths = if toolchain_only {
+                Vec::new()
+            } else {
+                vec![workspace.join(given), system.join(given)]
+            };
+            if let Some(path) = environment.get("PATH") {
+                paths.extend(std::env::split_paths(path).map(|d| d.join(given)));
+            }
+            paths
+        };
     let program = candidates
         .into_iter()
         .find_map(|path| std::fs::canonicalize(path).ok())
@@ -789,12 +874,12 @@ fn resolve_program(
                 "Executable absent from explicit workspace/toolchain/System32 search paths",
             )
         })?;
-    let in_toolchain = p
-        .manifest
-        .toolchain_roots
+    let in_toolchain = roots
         .iter()
         .any(|root| std::fs::canonicalize(root).is_ok_and(|root| program.starts_with(root)));
-    if (!program.starts_with(&workspace.path) && !program.starts_with(system) && !in_toolchain)
+    if (toolchain_only && !in_toolchain)
+        || (!program.starts_with(workspace) && !program.starts_with(system) && !in_toolchain)
+        || !program.is_file()
         || !program
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
@@ -841,6 +926,7 @@ fn supervise(
     input: Vec<u8>,
     lease: Option<Arc<WorkspaceLease>>,
     completion: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<ProcessOutput>>>>>,
+    net_env: BTreeMap<String, String>,
 ) -> Result<ProcessOutput> {
     validate(&sandbox, writable)?;
     relative_path(&cwd)?;
@@ -855,9 +941,15 @@ fn supervise(
         )?);
         p.try_lock_invocation()?;
         p.require_confirmed_cleanup()?;
+        p.check_attachments()?;
         p
     };
-    let argv = resolve_program(&argv, &workspace, &p)?;
+    let argv = resolve_program(
+        &argv,
+        &workspace.path,
+        &p.manifest.toolchain_roots,
+        &p.manifest.toolchain_environment,
+    )?;
     let current = std::fs::canonicalize(workspace.path.join(&cwd))?;
     if !current.starts_with(&workspace.path) {
         return Err(WorkerError::new(
@@ -871,6 +963,19 @@ fn supervise(
         .parent()
         .ok_or_else(|| WorkerError::new("sandbox_unavailable", "Missing Windows directory"))?;
     let mut env = p.manifest.toolchain_environment.clone();
+    // Set by the host after the manifest keys, so no manifest or caller value survives.
+    env.insert(
+        windows_provision::OFFLINE_ENVIRONMENT_KEY.into(),
+        windows_provision::OFFLINE_ENVIRONMENT_VALUE.into(),
+    );
+    env.insert(
+        "CARGO_HOME".into(),
+        p.manifest
+            .private_temp
+            .join("cargo")
+            .to_string_lossy()
+            .into_owned(),
+    );
     for (key, value) in [
         ("SystemRoot", windows),
         ("WINDIR", windows),
@@ -883,6 +988,9 @@ fn supervise(
     }
     env.entry("PATH".into())
         .or_insert_with(|| system.to_string_lossy().into_owned());
+    // Proxy variables exist only for a run whose proxy the host just started and validated
+    // (windows_net_run); the runner accepts exactly this key set and checks every value again.
+    env.extend(net_env);
     let desktop_nonce = format!("werk-tree-{}", uuid::Uuid::new_v4());
     let request = serde_json::to_vec(&windows_tree_runner::Request {
         version: 4,
@@ -932,6 +1040,9 @@ fn supervise(
         ));
     }
     let job = create_job(&sandbox)?;
+    let payload_job = (sandbox.limits.processes == 2)
+        .then(create_payload_job)
+        .transpose()?;
     let members = windows_tree_members::MemberTracker::new(&job)?;
     let mut parent = null_mut();
     if unsafe {
@@ -997,8 +1108,15 @@ fn supervise(
         ));
     }
     let expected_user = user.clone();
+    // The single pre-run scan of the attached folders for this payload, after every check that
+    // can still refuse it: no payload can exist before `begin_invocation`, and none ever runs
+    // unchecked. Its receipt lines travel with this Provisioning to the receipt.
+    p.scan_attachment()?;
+    if let Err(error) = p.begin_invocation() {
+        p.abandon_attachment_scan();
+        return Err(error);
+    }
     let started = Instant::now();
-    p.begin_invocation()?;
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     if unsafe {
         CreateProcessW(
@@ -1039,12 +1157,15 @@ fn supervise(
             std::thread::sleep(Duration::from_millis(20));
         }
         p.confirm_cleanup()?;
+        // No launcher, so no payload: the check opened for it is owed nothing.
+        p.abandon_attachment_scan();
         return Err(error);
     }
     // Successful CreateProcessW returns both owned handles. Establish the lease
     // owner immediately, before any fallible verification or pipe operation.
     let mut tree = Tree {
         job,
+        payload_job,
         members,
         process: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
         auxiliary: Mutex::new(Vec::new()),
@@ -1390,7 +1511,9 @@ fn supervise(
                                 &tree._provision.manifest.writer_sid,
                             )?;
                             *tree.desktop_name.lock().unwrap() = desktop;
-                            enforce_ui_restrictions(raw(&tree.job))?;
+                            if tree.payload_job.is_none() {
+                                enforce_ui_restrictions(raw(&tree.job))?;
+                            }
                             stage = 1;
                         }
                         (
@@ -1406,7 +1529,7 @@ fn supervise(
                         ) => {
                             // GetProcessMitigationPolicy requires PROCESS_QUERY_INFORMATION.
                             let query_access = if sandbox.limits.processes == 2 {
-                                PROCESS_QUERY_INFORMATION
+                                PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA
                             } else {
                                 PROCESS_QUERY_LIMITED_INFORMATION
                             };
@@ -1436,6 +1559,9 @@ fn supervise(
                                 ));
                             }
                             tree.members.register_known(process_raw)?;
+                            if let Some(leaf) = &tree.payload_job {
+                                bind_payload_job(raw(&tree.job), raw(leaf), process_raw)?;
+                            }
                             verify_job_limits(raw(&tree.job), &sandbox)?;
                             if sandbox.limits.processes == 2
                                 && !windows_tree_runner::child_processes_blocked(process_raw)
@@ -1454,7 +1580,7 @@ fn supervise(
                             let mut namespace = tree.namespace.lock().unwrap();
                             namespace.insert(super::windows_tree_package_namespace::PackageNamespaceGuard::prepare(
                                 directory,
-                                manifest.session_id,
+                                windows_provision::current_session()?,
                                 &manifest.host_sid,
                                 &expected_user,
                                 &manifest.appcontainer_sid,
@@ -1526,6 +1652,9 @@ fn supervise(
         std::thread::sleep(Duration::from_millis(20));
     }
     tree._provision.confirm_cleanup()?;
+    // The job has drained and the invocation lock is still held: anything repository-like the
+    // run created that the user's git or editor could run is recorded now.
+    tree._provision.scan_attachment_after_run();
     tree.cleaned.store(true, Ordering::Release);
     active_trees().lock().unwrap().remove(&workspace.identity);
     if stdout.connected {
@@ -1546,6 +1675,7 @@ fn supervise(
             ),
         ));
     }
+    let (total_processes, limit) = tree.members.observations();
     let output = ProcessOutput {
         // Startup cancellation and timeout can precede the first payload
         // instruction. No workload exit code exists in that case.
@@ -1559,6 +1689,12 @@ fn supervise(
         truncated: out.truncated || err.truncated,
         timed_out,
         cancelled,
+        observations: super::ProcessObservations {
+            total_processes,
+            limit,
+        },
+        network: None,
+        attachment_notes: tree._provision.take_attachment_notes(),
     };
     // Release the native owner and lease after confirmed drain. The outer
     // supervisor thread publishes this result only after the remaining pipe,
@@ -1567,12 +1703,55 @@ fn supervise(
     Ok(output)
 }
 
-struct CancelOnDrop(CancellationToken);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
+/// Runs the network probe as a payload of this very tree (a copy of the runner from the
+/// provisioned read-only network tree), with a short timeout and without any network.
+struct TreeProbe {
+    sandbox: Sandbox,
+    workspace: Workspace,
+    lease: Arc<WorkspaceLease>,
+    cancel: CancellationToken,
+}
+#[async_trait::async_trait]
+impl windows_net_run::ProbeRunner for TreeProbe {
+    async fn run(
+        &self,
+        exe: &Path,
+        probe: &windows_net_probe::ProbeArgs,
+        keep: windows_net_run::RunKeep,
+    ) -> Result<String> {
+        let mut sandbox = self.sandbox.clone();
+        sandbox.limits.timeout_ms = sandbox.limits.timeout_ms.min(60_000);
+        sandbox.native.net_allowlist = Default::default();
+        let mut argv = vec![exe.to_string_lossy().into_owned()];
+        argv.extend(probe.to_argv());
+        let output = run_supervised(
+            &sandbox,
+            &self.workspace,
+            true,
+            &argv,
+            ".",
+            self.cancel.child_token(),
+            None,
+            None,
+            Some(self.lease.clone()),
+            BTreeMap::new(),
+            // The probe's own proxy holds the range; the supervisor thread keeps it alive.
+            Some(keep),
+            false,
+        )
+        .await?;
+        if output.exit_code != Some(0) || output.timed_out || output.cancelled {
+            return Err(WorkerError::new(
+                "network_probe_failed",
+                format!("The probe ended with {:?}", output.exit_code),
+            ));
+        }
+        Ok(output.stdout)
     }
 }
+
+/// Entry point of every payload run: decides the network (probe on first use, then the
+/// proxy for exactly the lifetime of this run), then supervises the tree as before.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     sandbox: &Sandbox,
@@ -1585,7 +1764,111 @@ pub(super) async fn run(
     stdin: Option<&str>,
     lease: Option<Arc<WorkspaceLease>>,
 ) -> Result<ProcessOutput> {
-    require_qualified_profile()?;
+    if sandbox.native.net_allowlist.is_empty() {
+        return run_supervised(
+            sandbox,
+            workspace,
+            writable,
+            argv,
+            cwd,
+            cancel,
+            live,
+            stdin,
+            lease,
+            BTreeMap::new(),
+            // No proxy: the range is held by a deny-all holder (when provisioned).
+            None,
+            true,
+        )
+        .await;
+    }
+    let lease = lease.unwrap_or_else(|| {
+        Arc::new(crate::parallel::WorkspaceAccess::default())
+            .try_acquire(workspace, true, "windows-process-tree")
+            .expect("A new local workspace admission has no competing leases")
+    });
+    sandbox.admit_windows_workspace(workspace, &lease)?;
+    let provision = lease.windows_tree.lock().unwrap().as_ref().cloned();
+    let plan = match provision {
+        Some(p) => {
+            let probe = TreeProbe {
+                sandbox: sandbox.clone(),
+                workspace: workspace.clone(),
+                lease: lease.clone(),
+                cancel: cancel.clone(),
+            };
+            windows_net_run::prepare(
+                &p.network,
+                &p.manifest_digest,
+                &sandbox.native.net_allowlist,
+                &p.workspace,
+                &probe,
+                windows_net_run::global_cache(),
+            )
+            .await
+        }
+        None => windows_net_run::Plan::Off(None),
+    };
+    let (net_env, run, unavailable) = match plan {
+        windows_net_run::Plan::On(run) => (run.env.clone(), Some(run), None),
+        windows_net_run::Plan::Off(error) => (BTreeMap::new(), None, error),
+    };
+    let result = run_supervised(
+        sandbox,
+        workspace,
+        writable,
+        argv,
+        cwd,
+        cancel,
+        live,
+        stdin,
+        Some(lease),
+        net_env,
+        // The supervisor thread keeps the proxy alive for the life of the Job.
+        run.as_ref().map(|r| r.keepalive()),
+        // With a running proxy it holds the range itself; otherwise a deny-all holder does.
+        run.is_none(),
+    )
+    .await;
+    // The proxy stops here, whatever the run's outcome was, except when the Job's end is
+    // unconfirmed: payload processes may still be alive, so it keeps holding the range.
+    let released = !matches!(&result, Err(e) if e.code == "cleanup_failed");
+    let observed = match (run, unavailable) {
+        (Some(run), _) => Some(run.finish(released)),
+        (None, Some(error)) => Some(NetworkObservation {
+            hosts_approved: sandbox.native.net_allowlist.len() as u64,
+            unavailable: Some(error.message),
+            ..Default::default()
+        }),
+        (None, None) => None,
+    };
+    result.map(|mut output| {
+        output.network = observed;
+        output
+    })
+}
+
+struct CancelOnDrop(CancellationToken);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+#[allow(clippy::too_many_arguments)]
+async fn run_supervised(
+    sandbox: &Sandbox,
+    workspace: &Workspace,
+    writable: bool,
+    argv: &[String],
+    cwd: &str,
+    cancel: CancellationToken,
+    live: Option<Arc<LiveOutput>>,
+    stdin: Option<&str>,
+    lease: Option<Arc<WorkspaceLease>>,
+    net_env: BTreeMap<String, String>,
+    proxy_keep: Option<windows_net_run::RunKeep>,
+    hold_range: bool,
+) -> Result<ProcessOutput> {
     // Direct SDK callers need the same admission before even cwd inspection.
     // The engine/builtin path already supplies this exact retained guard.
     let lease = Some(lease.unwrap_or_else(|| {
@@ -1594,10 +1877,33 @@ pub(super) async fn run(
             .expect("A new local workspace admission has no competing leases")
     }));
     sandbox.admit_windows_workspace(workspace, lease.as_ref().unwrap())?;
+    // The persistent network filters let the sandbox account reach the proxy port range on
+    // loopback in every run of a provisioning with the proxy option. Hold the whole range
+    // BEFORE the payload exists and until its whole Job has ended (this function returns only
+    // then); refuse the run when something else sits on a range port.
+    let range_hold = if hold_range {
+        let ports = lease
+            .as_ref()
+            .and_then(|l| l.windows_tree.lock().unwrap().as_ref().cloned())
+            .and_then(|p| {
+                p.manifest
+                    .network_proxy
+                    .as_ref()
+                    .map(|n| (n.ports.start, n.ports.end))
+            });
+        windows_net_run::secure_range(&windows_net_run::Plan::Off(None), ports).await?
+    } else {
+        None
+    };
     workspace.revalidate().await?;
     if cwd != "." {
         workspace.list(cwd, 20_000).await?;
     }
+    // Moves into the supervisor thread: the range holder lives exactly as long as the Job,
+    // even when this future is dropped (timeout, abort, runtime shutdown). The proxy's
+    // listeners are Tokio tasks: they stop with the runtime, and the payload then simply has no
+    // network (the held range keeps anything else from taking those ports).
+    let run_guard = windows_net_run::RunGuard::new(range_hold, proxy_keep);
     let guard = CancelOnDrop(cancel.child_token());
     let worker_cancel = guard.0.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1622,7 +1928,14 @@ pub(super) async fn run(
                 input,
                 lease,
                 completion.clone(),
+                net_env,
             );
+            // The Job has ended (or its end is unconfirmed: then the range stays held).
+            if matches!(&result, Err(e) if e.code == "cleanup_failed") {
+                run_guard.leak();
+            } else {
+                drop(run_guard);
+            }
             if let Some(tx) = completion.lock().unwrap().take() {
                 let _ = tx.send(result);
             }
@@ -1652,7 +1965,6 @@ impl Sandbox {
         let Some(config) = &self.native.windows_process_tree else {
             return Ok(());
         };
-        require_qualified_profile()?;
         let mut retained = lease.windows_tree.lock().unwrap();
         if retained.is_none() {
             let p = Arc::new(windows_provision::load(
@@ -1661,7 +1973,15 @@ impl Sandbox {
             )?);
             p.try_lock_invocation()?;
             p.require_confirmed_cleanup()?;
+            p.check_attachments()?;
             *retained = Some(p);
+        } else {
+            // Every admission within a lease: the cleanup check first (no tree of this
+            // provisioning may be alive), then the cheap attachment check. The walk runs once
+            // per payload, in `supervise`, right before the payload can exist.
+            let provision = retained.as_ref().unwrap();
+            provision.require_confirmed_cleanup()?;
+            provision.check_attachments()?;
         }
         // A trusted direct caller may retain and reuse a context. An existing
         // guard must not admit another tool after its background tree started.
@@ -1683,7 +2003,6 @@ impl Sandbox {
         &self,
         workspace: &Workspace,
     ) -> Result<(Value, Vec<OwnedHandle>)> {
-        require_qualified_profile()?;
         let tree = active_trees()
             .lock()
             .unwrap()
@@ -1750,7 +2069,6 @@ impl Sandbox {
 }
 
 pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {
-    require_qualified_profile()?;
     let config = sandbox.native.windows_process_tree.as_ref().unwrap();
     let metadata = std::fs::metadata(&config.provisioning)?;
     if metadata.len() > 65536 {
@@ -1775,7 +2093,8 @@ pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {
         "exit".into(),
         "0".into(),
     ];
-    let output = run(
+    // The doctor probe never uses the network, whatever hosts are approved.
+    let output = run_supervised(
         sandbox,
         &workspace,
         true,
@@ -1785,6 +2104,9 @@ pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {
         None,
         None,
         None,
+        BTreeMap::new(),
+        None,
+        true,
     )
     .await?;
     if output.exit_code != Some(0) || output.cancelled || output.timed_out {
@@ -1804,6 +2126,115 @@ pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {
 mod exit_tests {
     use super::*;
     use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn reserve_payload_slot_before_resuming_fixed_job_members() {
+        let mut requested: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        requested.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        requested.BasicLimitInformation.ActiveProcessLimit = 2;
+        let outer = create_verified_job(&requested).unwrap();
+        let leaf = create_payload_job().unwrap();
+        let image = wide(system_directory().unwrap().join("cmd.exe")).unwrap();
+        let jobs = [raw(&outer)];
+        let mut attributes = Attributes::new().unwrap();
+        attributes
+            .set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)
+            .unwrap();
+        let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = attributes.pointer;
+        let spawn = || {
+            let mut command = wide("cmd.exe /d /c exit 37").unwrap();
+            let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+            assert_ne!(
+                unsafe {
+                    CreateProcessW(
+                        image.as_ptr(),
+                        command.as_mut_ptr(),
+                        null(),
+                        null(),
+                        0,
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS,
+                        null(),
+                        null(),
+                        &startup.StartupInfo,
+                        &mut info,
+                    )
+                },
+                0,
+                "{}",
+                std::io::Error::last_os_error(),
+            );
+            unsafe { (own(info.hProcess).unwrap(), own(info.hThread).unwrap()) }
+        };
+        let runner = spawn();
+        let payload = spawn();
+        bind_payload_job(raw(&outer), raw(&leaf), raw(&payload.0)).unwrap();
+        assert_eq!(
+            ui_restrictions(raw(&outer)).unwrap(),
+            REQUIRED_UI_RESTRICTIONS
+        );
+        let mut runner_in_leaf = 0;
+        assert_ne!(
+            unsafe { IsProcessInJob(raw(&runner.0), raw(&leaf), &mut runner_in_leaf) },
+            0
+        );
+        assert_eq!(runner_in_leaf, 0);
+        for (process, thread) in [payload, runner] {
+            assert_eq!(unsafe { ResumeThread(raw(&thread)) }, 1);
+            assert_eq!(
+                unsafe { WaitForSingleObject(raw(&process), 10_000) },
+                WAIT_OBJECT_0
+            );
+            assert_eq!(confirmed_payload_exit(raw(&process), 37).unwrap(), 37);
+        }
+    }
+
+    #[test]
+    fn bare_compiler_names_are_bound_to_the_provisioned_toolchain() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let workspace = base.join("workspace");
+        let bin = base.join("tools");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        for path in [
+            workspace.join("cargo.exe"),
+            bin.join("cargo.exe"),
+            bin.join("pinned-rustc.exe"),
+        ] {
+            std::fs::write(path, []).unwrap();
+        }
+        let roots = [bin.clone()];
+        let mut environment = BTreeMap::from([
+            ("PATH".into(), bin.display().to_string()),
+            (
+                "RUSTC".into(),
+                bin.join("pinned-rustc.exe").display().to_string(),
+            ),
+        ]);
+        let lookup = |name: &str, env: &BTreeMap<String, String>| {
+            resolve_program(&[name.into()], &workspace, &roots, env)
+                .map(|args| PathBuf::from(&args[0]))
+        };
+        assert_eq!(
+            lookup("cargo", &environment).unwrap(),
+            bin.join("cargo.exe").canonicalize().unwrap()
+        );
+        assert_eq!(
+            lookup("rustc.exe", &environment).unwrap(),
+            bin.join("pinned-rustc.exe").canonicalize().unwrap()
+        );
+        assert!(lookup("cargo", &BTreeMap::new()).is_err());
+        assert_eq!(
+            lookup(r".\cargo.exe", &environment).unwrap(),
+            workspace.join("cargo.exe").canonicalize().unwrap()
+        );
+        environment.insert("PATH".into(), workspace.display().to_string());
+        assert!(lookup("Cargo.EXE", &environment).is_err());
+        assert!(lookup(r"C:cargo.exe", &environment).is_err());
+    }
 
     #[test]
     fn retained_query_handle_can_read_child_policy() {

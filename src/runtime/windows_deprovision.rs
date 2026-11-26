@@ -480,7 +480,8 @@ struct NetworkPlan {
 fn plan_network(engine: &Engine, manifest: &ProvisionManifest) -> Result<NetworkPlan> {
     let sublayer = guid(&manifest.network_sublayer_key)?;
     let name = network_object_name(&manifest.username);
-    let expected = expected_condition_bytes(&manifest.user_sid)?;
+    let conditions = expected_conditions(manifest)?;
+    let expected = &conditions.deny;
     let mut plan = NetworkPlan {
         filters: Vec::new(),
         sublayer: None,
@@ -499,7 +500,7 @@ fn plan_network(engine: &Engine, manifest: &ProvisionManifest) -> Result<Network
         }
         let result = match unsafe { filter.as_ref() } {
             None => Err(fail("Empty WFP filter")),
-            Some(f) => check_deny_filter(f, key, layer, condition_key, sublayer, &name, &expected),
+            Some(f) => check_deny_filter(f, key, layer, condition_key, sublayer, &name, expected),
         };
         unsafe {
             FwpmFreeMemory0((&mut filter as *mut *mut FWPM_FILTER0).cast());
@@ -516,7 +517,7 @@ fn plan_network(engine: &Engine, manifest: &ProvisionManifest) -> Result<Network
             &mut network::SystemExemptions,
             manifest,
             proxy,
-            &expected,
+            &conditions.as_ref(),
         )?;
     }
     let mut found = null_mut();
@@ -1018,11 +1019,25 @@ pub fn deprovision(
                     ),
                 ));
             }
-            warnings.extend(stuck.iter().map(|(path, error)| format!(
-                "KEPT with sandbox permissions: {} ({}). The sandbox SIDs' entries stay as orphaned entries; the original permissions were saved in its journal, which is deleted with the runtime folder",
-                path.display(),
-                error.message
-            )));
+            warnings.extend(stuck.iter().map(|(path, error)| {
+                let parents = attach::ancestors::ancestor_dirs(path)
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>();
+                let parents = if parents.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ". Parent-folder entries for the sandbox SIDs may also stay on: {}",
+                        parents.join(", ")
+                    )
+                };
+                format!(
+                    "KEPT with sandbox permissions: {} ({}). The sandbox SIDs' entries stay as orphaned entries; the original permissions were saved in its journal, which is deleted with the runtime folder{parents}",
+                    path.display(),
+                    error.message
+                )
+            }));
         }
     }
     // 3. Remove in dependency order; every step tolerates already absent objects.
@@ -1469,6 +1484,105 @@ mod tests {
         }
     }
 
+    /// Runs `check` on a deny filter that carries exactly `bytes` as its account condition.
+    fn deny_filter_check(manifest: &ProvisionManifest, bytes: &[u8]) -> Result<()> {
+        let name = network_object_name(NAME);
+        let wide_name = wide(&name).unwrap();
+        let (layer, condition_key) = DENY_FILTERS[0];
+        let key = guid(&uuid::Uuid::new_v4().to_string()).unwrap();
+        let sublayer = guid(&uuid::Uuid::new_v4().to_string()).unwrap();
+        let mut blob = FWP_BYTE_BLOB {
+            size: bytes.len() as u32,
+            data: bytes.as_ptr().cast_mut(),
+        };
+        let mut condition = FWPM_FILTER_CONDITION0 {
+            fieldKey: condition_key,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_SECURITY_DESCRIPTOR_TYPE,
+                Anonymous: FWP_CONDITION_VALUE0_0 { sd: &mut blob },
+            },
+        };
+        let mut filter: FWPM_FILTER0 = unsafe { zeroed() };
+        filter.filterKey = key;
+        filter.displayData.name = wide_name.as_ptr().cast_mut();
+        filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+        filter.layerKey = layer;
+        filter.subLayerKey = sublayer;
+        filter.weight.r#type = FWP_UINT8;
+        filter.weight.Anonymous.uint8 = 15;
+        filter.numFilterConditions = 1;
+        filter.filterCondition = &mut condition;
+        filter.action.r#type = FWP_ACTION_BLOCK;
+        let expected = expected_condition_bytes(manifest, ConditionKind::Deny)?;
+        check_deny_filter(
+            &filter,
+            key,
+            layer,
+            condition_key,
+            sublayer,
+            &name,
+            &expected,
+        )
+    }
+
+    #[test]
+    fn removal_accepts_the_condition_of_the_manifest_schema_only() {
+        const PACKAGE: &str = "S-1-15-2-1-2-3-4-5-6-7";
+        let mut old = manifest();
+        old.schema_version = 7;
+        old.appcontainer_sid = PACKAGE.into();
+        let mut new = old.clone();
+        new.schema_version = SCHEMA;
+        let old_bytes = expected_condition_bytes(&old, ConditionKind::Deny).unwrap();
+        let new_bytes = expected_condition_bytes(&new, ConditionKind::Deny).unwrap();
+        assert_ne!(old_bytes, new_bytes);
+        // Old filters under an old manifest, new filters under a new one: removable.
+        assert!(deny_filter_check(&old, &old_bytes).is_ok());
+        assert!(deny_filter_check(&new, &new_bytes).is_ok());
+        // The other combination is never accepted (not "any of the two").
+        assert!(deny_filter_check(&old, &new_bytes).is_err());
+        assert!(deny_filter_check(&new, &old_bytes).is_err());
+        // A manifest of every older schema reads the old condition.
+        for schema in [5, 6, 7] {
+            old.schema_version = schema;
+            assert_eq!(
+                expected_condition_bytes(&old, ConditionKind::Deny).unwrap(),
+                old_bytes
+            );
+        }
+        new.schema_version = NETWORK_SCHEMA;
+        assert_eq!(
+            expected_condition_bytes(&new, ConditionKind::Deny).unwrap(),
+            new_bytes
+        );
+        // Schemas 8 and 11 (runner without git settings), 12 and 13 (runner without crash mode) and 14 and 15 share the condition of
+        // schema 8; every one of them is removable, none accepts the pre-8 condition.
+        for schema in [
+            GIT_OLD_SCHEMA,
+            GIT_OLD_NETWORK_SCHEMA,
+            CRASH_OLD_SCHEMA,
+            CRASH_OLD_NETWORK_SCHEMA,
+            SCHEMA,
+            NETWORK_SCHEMA,
+        ] {
+            new.schema_version = schema;
+            assert_eq!(
+                expected_condition_bytes(&new, ConditionKind::Deny).unwrap(),
+                new_bytes,
+                "schema {schema}"
+            );
+            assert!(
+                deny_filter_check(&new, &new_bytes).is_ok(),
+                "schema {schema}"
+            );
+            assert!(
+                deny_filter_check(&new, &old_bytes).is_err(),
+                "schema {schema}"
+            );
+        }
+    }
+
     fn junction(link: &Path, target: &Path) {
         let status = std::process::Command::new("cmd.exe")
             .arg("/d")
@@ -1786,8 +1900,12 @@ mod tests {
         assert!(!wide_ptr_equals(wide_name.as_ptr(), "other"));
         assert!(!wide_ptr_equals(null(), &name));
 
-        let expected = expected_condition_bytes(USER).unwrap();
-        let other = expected_condition_bytes(WRITER).unwrap();
+        let mut current = manifest();
+        current.appcontainer_sid = "S-1-15-2-1-2-3-4-5-6-7".into();
+        let expected = expected_condition_bytes(&current, ConditionKind::Deny).unwrap();
+        let mut other_account = current.clone();
+        other_account.user_sid = WRITER.into();
+        let other = expected_condition_bytes(&other_account, ConditionKind::Deny).unwrap();
         let (layer, condition_key) = DENY_FILTERS[0];
         let key = guid(&uuid::Uuid::new_v4().to_string()).unwrap();
         let sublayer = guid(&uuid::Uuid::new_v4().to_string()).unwrap();

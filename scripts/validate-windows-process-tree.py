@@ -667,10 +667,54 @@ def provisioned_cargo(manifest):
     return cargo
 
 
+# Evidence line each single diagnostic cell prints besides the common "passed" marker.
+DIAGNOSTIC_CELL_MARKERS = {
+    "console-git": "NATIVE_TREE_CONSOLE_GIT_OK",
+    "console-child": "NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK",
+    "console-host": "NATIVE_TREE_CONSOLE_HOST_OK",
+    "crash": "NATIVE_TREE_CRASH_SILENT_OK",
+}
+
+
+def required_markers(diagnostic, networked):
+    """Output lines a passing run must contain. A networked provisioning (a `network_proxy` in
+    its manifest) additionally requires the loopback cell, so a skipped cell cannot pass."""
+    if diagnostic:
+        markers = ["NATIVE_TREE_DIAGNOSTIC_ONLY_PASSED " + diagnostic]
+        if diagnostic == "network-loopback":
+            markers.append("NATIVE_TREE_NETWORK_LOOPBACK_OK")
+        cell_marker = DIAGNOSTIC_CELL_MARKERS.get(diagnostic)
+        if cell_marker:
+            markers.append(cell_marker)
+        return markers
+    markers = [
+        *("NATIVE_TREE_LIFECYCLE_OK " + case for case in
+          ("normal", "parent-exit", "timeout", "cancel", "abort", "engine-close")),
+        "NATIVE_TREE_CONSOLE_BUDGET_OK console-alloc",
+        "NATIVE_TREE_CONSOLE_BUDGET_OK console-child",
+        "NATIVE_TREE_CONSOLE_GIT_OK", "NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK",
+        "NATIVE_TREE_CONSOLE_HOST_OK",
+        "NATIVE_TREE_UI_BOUNDARIES_OK", "NATIVE_TREE_DNS_BROKER_DENIED_OK",
+        "NATIVE_TREE_THREAD_IDENTITY_NETWORK_MATRIX_OK",
+        "NATIVE_TREE_HOST_LOGON_SID_BOUNDARY_OK",
+        "NATIVE_TREE_FILE_REGISTRY_NETWORK_IPC_HANDLES_OK",
+        "NATIVE_TREE_REGISTRY_HOST_READBACK [17, 17, 17]",
+        "test ordinary_registry_control_changes_only_the_named_generation ... ok",
+        "NATIVE_TREE_INBOUND_LOOPBACK_OK", "NATIVE_TREE_RESOURCE_OK memory",
+        "NATIVE_TREE_RESOURCE_OK cpu", "NATIVE_TREE_BOUNDED_OUTPUT_AND_DRAIN_OK",
+        "NATIVE_TREE_OFFLINE_CARGO_OK", "NATIVE_TREE_CRASH_WORKSPACE_BARRIER_OK",
+        "NATIVE_TREE_HOST_DEATH_AND_RESTART_DENIAL_OK",
+    ]
+    if networked:
+        markers.append("NATIVE_TREE_NETWORK_LOOPBACK_OK")
+    return markers
+
+
 def suite(args, environment):
     if not args.bind_address:
         raise ValueError("--bind-address is required for the native suite")
-    cargo = provisioned_cargo(json.loads(args.manifest.read_text(encoding="utf-8")))
+    manifest_json = json.loads(args.manifest.read_text(encoding="utf-8"))
+    cargo = provisioned_cargo(manifest_json)
     cargo_sha = digest(cargo)
     witness = Witness(args.bind_address)
     try:
@@ -700,22 +744,7 @@ def suite(args, environment):
                        "external_witness": witness.endpoint,
                        "witness_host_controls": list(witness.controls),
                        "witness_connections": witness.connections})
-        required = [
-            *("NATIVE_TREE_LIFECYCLE_OK " + case for case in
-              ("normal", "parent-exit", "timeout", "cancel", "abort", "engine-close")),
-            "NATIVE_TREE_CONSOLE_BUDGET_OK console-alloc",
-            "NATIVE_TREE_CONSOLE_BUDGET_OK console-child",
-            "NATIVE_TREE_UI_BOUNDARIES_OK", "NATIVE_TREE_DNS_BROKER_DENIED_OK",
-            "NATIVE_TREE_THREAD_IDENTITY_NETWORK_MATRIX_OK",
-            "NATIVE_TREE_HOST_LOGON_SID_BOUNDARY_OK",
-            "NATIVE_TREE_FILE_REGISTRY_NETWORK_IPC_HANDLES_OK",
-            "NATIVE_TREE_REGISTRY_HOST_READBACK [17, 17, 17]",
-            "test ordinary_registry_control_changes_only_the_named_generation ... ok",
-            "NATIVE_TREE_INBOUND_LOOPBACK_OK", "NATIVE_TREE_RESOURCE_OK memory",
-            "NATIVE_TREE_RESOURCE_OK cpu", "NATIVE_TREE_BOUNDED_OUTPUT_AND_DRAIN_OK",
-            "NATIVE_TREE_OFFLINE_CARGO_OK", "NATIVE_TREE_CRASH_WORKSPACE_BARRIER_OK",
-            "NATIVE_TREE_HOST_DEATH_AND_RESTART_DENIAL_OK",
-        ] if not args.diagnostic else ["NATIVE_TREE_DIAGNOSTIC_ONLY_PASSED " + args.diagnostic]
+        required = required_markers(args.diagnostic, bool(manifest_json.get("network_proxy")))
         output = Path(result["log"]).read_text(encoding="utf-8", errors="replace")
         result["missing_acceptance_evidence"] = [item for item in required if item not in output]
         expected_controls = ["before", "after", "finish"] if args.diagnostic in (None, "boundaries") else ["finish"]
@@ -1163,7 +1192,7 @@ def main():
     parser.add_argument("--installed-bin", type=Path)
     parser.add_argument("--rust-probe", type=Path, help="Original acceptance probe, verified by SHA-256")
     parser.add_argument("--bind-address", help="Explicit assigned non-loopback IPv4 address for the controlled witness")
-    parser.add_argument("--diagnostic", choices=["boundaries", "inbound", "resources", "output", "cargo", "console", "ui", "dns", "network-token"])
+    parser.add_argument("--diagnostic", choices=["boundaries", "inbound", "resources", "output", "cargo", "console", "console-git", "console-child", "console-host", "ui", "crash", "dns", "network-token", "network-loopback"])
     args = parser.parse_args()
     args.source = args.source.resolve(strict=True)
     args.manifest = args.manifest.resolve(strict=True)

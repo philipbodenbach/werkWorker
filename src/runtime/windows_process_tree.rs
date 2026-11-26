@@ -1,9 +1,9 @@
 //! Host-owned supervision of a separately provisioned, unprivileged Windows tree.
 //! No provisioning, account repair, elevation or backend fallback occurs here.
 use super::{
-    LiveOutput, NetworkObservation, ProcessOutput, Sandbox, Workspace, windows_net_probe,
-    windows_net_run, windows_provision, windows_tree_desktop, windows_tree_launcher,
-    windows_tree_members, windows_tree_runner,
+    LiveOutput, NetworkObservation, ProcessOutput, Sandbox, Workspace, windows_git_env,
+    windows_net_probe, windows_net_run, windows_provision, windows_tree_desktop,
+    windows_tree_launcher, windows_tree_members, windows_tree_runner,
 };
 use crate::{core::*, parallel::WorkspaceLease, policy::relative_path};
 use serde_json::{Value, json};
@@ -115,7 +115,7 @@ fn validate(sandbox: &Sandbox, writable: bool) -> Result<()> {
             "The provisioned coding account requires explicit workspace write authority; no read-only fallback",
         ));
     }
-    if limits.processes < 2
+    if limits.processes < windows_tree_runner::MIN_PROCESS_LIMIT
         || limits.processes > 4096
         || limits.memory_bytes == 0
         || limits.memory_bytes > usize::MAX as u64
@@ -130,7 +130,7 @@ fn validate(sandbox: &Sandbox, writable: bool) -> Result<()> {
     {
         return Err(WorkerError::new(
             "invalid_limits",
-            "Windows tree requires finite representable limits, at least two Job slots (runner plus payload), and at most 16 MiB output per stream",
+            "Windows tree requires finite representable limits, at least three Job slots (runner, payload and the payload's console host), and at most 16 MiB output per stream",
         ));
     }
     Ok(())
@@ -164,10 +164,10 @@ pub(super) fn description(
         "network_sublayer_key":p.manifest.network_sublayer_key,
         "network_sublayer_weight":p.manifest.network_sublayer_weight,
         "ipc":"dedicated account and object ACLs; account-scoped RPC denial; private noninteractive window station and desktop with exact host-owned ACLs; full Job UI restrictions; private authenticated stdio pipes",
-        "inheritance":"atomic host-owned Job; exact three-stdio handle allowlist; no breakaway; inherited logon SIDs deny-only",
+        "inheritance":"atomic host-owned Job; exact three-stdio handle allowlist; no breakaway; inherited logon SIDs deny-only; the payload tree shares one hidden console on the private desktop whose console host is a counted Job member",
         "payload_token":"zero-capability AppContainer on the write-restricted dedicated account",
         "cleanup":"trusted supervisor retains workspace admission and invocation lock until the complete process-handle ledger matches the Job lifetime count, every recorded process is signaled, the Job is empty and private USER handles are closed; crash receipt blocks subsequent workspace tools pending trusted recovery",
-        "effective_process_limit":sandbox.limits.processes, "trusted_runner_processes":1,
+        "effective_process_limit":sandbox.limits.processes, "trusted_runner_processes":1, "console_host_processes":windows_tree_runner::CONSOLE_HOST_PROCESSES,
         "process_history_limit":windows_tree_members::MAX_TRACKED_PROCESSES,
         "job_ui_restrictions":REQUIRED_UI_RESTRICTIONS,
         "resource_limits":sandbox.limits, "memory_scope":"aggregate Job commit", "cpu_scope":"aggregate Job user time",
@@ -649,13 +649,25 @@ fn enforce_ui_restrictions(job: HANDLE) -> Result<()> {
     }
     Ok(())
 }
-fn verify_job_limits(job: HANDLE, sandbox: &Sandbox) -> Result<()> {
-    let actual = limits(job)?;
-    let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+/// Exact limit flags of the run Job. `DIE_ON_UNHANDLED_EXCEPTION` makes Windows force
+/// `SEM_NOGPFAULTERRORBOX` for every member, so a payload crash ends the process
+/// silently instead of opening a hard-error box on the user's input desktop.
+fn tree_job_flags() -> u32 {
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_JOB_MEMORY
-        | JOB_OBJECT_LIMIT_JOB_TIME;
-    if actual.BasicLimitInformation.LimitFlags != flags
+        | JOB_OBJECT_LIMIT_JOB_TIME
+}
+/// Exact limit flags of the one-process payload leaf Job (same crash-dialog rule).
+fn payload_job_flags() -> u32 {
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+}
+fn verify_job_limits(job: HANDLE, sandbox: &Sandbox) -> Result<()> {
+    let actual = limits(job)?;
+    if actual.BasicLimitInformation.LimitFlags != tree_job_flags()
         || actual.BasicLimitInformation.ActiveProcessLimit != sandbox.limits.processes as u32
         || actual.BasicLimitInformation.PerJobUserTimeLimit
             != (sandbox.limits.cpu_seconds * 10_000_000) as i64
@@ -671,10 +683,7 @@ fn verify_job_limits(job: HANDLE, sandbox: &Sandbox) -> Result<()> {
 }
 fn create_job(sandbox: &Sandbox) -> Result<OwnedHandle> {
     let mut requested: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-    requested.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_JOB_MEMORY
-        | JOB_OBJECT_LIMIT_JOB_TIME;
+    requested.BasicLimitInformation.LimitFlags = tree_job_flags();
     requested.BasicLimitInformation.ActiveProcessLimit = sandbox.limits.processes as u32;
     requested.BasicLimitInformation.PerJobUserTimeLimit =
         (sandbox.limits.cpu_seconds * 10_000_000) as i64;
@@ -683,10 +692,10 @@ fn create_job(sandbox: &Sandbox) -> Result<OwnedHandle> {
 }
 
 fn create_payload_job() -> Result<OwnedHandle> {
-    // The trusted runner occupies the other slot in the outer two-process Job.
+    // The trusted runner and the payload's console host occupy the other slots of the outer
+    // three-process Job; the console host is created before this leaf Job binds the payload.
     let mut requested: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-    requested.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    requested.BasicLimitInformation.LimitFlags = payload_job_flags();
     requested.BasicLimitInformation.ActiveProcessLimit = 1;
     create_verified_job(&requested)
 }
@@ -739,9 +748,7 @@ fn bind_payload_job(outer: HANDLE, leaf: HANDLE, suspended: HANDLE) -> Result<()
         }
     }
     let actual = limits(leaf)?.BasicLimitInformation;
-    if actual.ActiveProcessLimit != 1
-        || actual.LimitFlags != JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    {
+    if actual.ActiveProcessLimit != 1 || actual.LimitFlags != payload_job_flags() {
         return Err(WorkerError::new(
             "sandbox_unavailable",
             "Suspended payload Job lost its one-process limit",
@@ -990,10 +997,19 @@ fn supervise(
         .or_insert_with(|| system.to_string_lossy().into_owned());
     // Proxy variables exist only for a run whose proxy the host just started and validated
     // (windows_net_run); the runner accepts exactly this key set and checks every value again.
+    let networked = !net_env.is_empty();
     env.extend(net_env);
+    // Git settings of every run: no credential helper, and the attached folder (only that
+    // one) trusted. `.git` stays write-denied for the sandbox; this only lets git read it.
+    env.extend(windows_git_env::build(
+        p.attachment_denied
+            .is_some()
+            .then_some(p.workspace.as_path()),
+        networked,
+    ));
     let desktop_nonce = format!("werk-tree-{}", uuid::Uuid::new_v4());
     let request = serde_json::to_vec(&windows_tree_runner::Request {
-        version: 4,
+        version: 5,
         approved_process_limit: sandbox.limits.processes,
         appcontainer_sid: p.manifest.appcontainer_sid.clone(),
         writer_sid: p.manifest.writer_sid.clone(),
@@ -1002,6 +1018,7 @@ fn supervise(
         host_sid: p.manifest.host_sid.clone(),
         argv,
         cwd: current,
+        workspace: p.workspace.clone(),
         environment: env,
     })?;
     if request.len() > MAX_REQUEST || input.len() > 1024 * 1024 {
@@ -1040,7 +1057,7 @@ fn supervise(
         ));
     }
     let job = create_job(&sandbox)?;
-    let payload_job = (sandbox.limits.processes == 2)
+    let payload_job = (sandbox.limits.processes == windows_tree_runner::FULL_PROCESS_BUDGET)
         .then(create_payload_job)
         .transpose()?;
     let members = windows_tree_members::MemberTracker::new(&job)?;
@@ -1528,7 +1545,9 @@ fn supervise(
                             },
                         ) => {
                             // GetProcessMitigationPolicy requires PROCESS_QUERY_INFORMATION.
-                            let query_access = if sandbox.limits.processes == 2 {
+                            let query_access = if sandbox.limits.processes
+                                == windows_tree_runner::FULL_PROCESS_BUDGET
+                            {
                                 PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA
                             } else {
                                 PROCESS_QUERY_LIMITED_INFORMATION
@@ -1563,7 +1582,7 @@ fn supervise(
                                 bind_payload_job(raw(&tree.job), raw(leaf), process_raw)?;
                             }
                             verify_job_limits(raw(&tree.job), &sandbox)?;
-                            if sandbox.limits.processes == 2
+                            if sandbox.limits.processes == windows_tree_runner::FULL_PROCESS_BUDGET
                                 && !windows_tree_runner::child_processes_blocked(process_raw)
                                     .map_err(|error| {
                                         WorkerError::new("sandbox_unavailable", error.to_string())
@@ -2062,7 +2081,7 @@ impl Sandbox {
         Ok((
             json!({"active_processes":tree.active()?,"process_ids":processes,"membership_verified":true,"runner_pid":tree.pid,"desktop":tree.desktop_name.lock().unwrap().clone(),
             "limits":{"ui_restrictions":ui_restrictions(raw(&tree.job))?,"processes":info.BasicLimitInformation.ActiveProcessLimit,"memory_bytes":info.JobMemoryLimit,"cpu_seconds":info.BasicLimitInformation.PerJobUserTimeLimit/10_000_000,
-            "kill_on_close":info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0,"breakaway":info.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK|JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)!=0}}),
+            "kill_on_close":info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0,"die_on_unhandled_exception":info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION != 0,"breakaway":info.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK|JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)!=0}}),
             pinned,
         ))
     }
@@ -2130,8 +2149,7 @@ mod exit_tests {
     #[test]
     fn reserve_payload_slot_before_resuming_fixed_job_members() {
         let mut requested: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-        requested.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        requested.BasicLimitInformation.LimitFlags = payload_job_flags();
         requested.BasicLimitInformation.ActiveProcessLimit = 2;
         let outer = create_verified_job(&requested).unwrap();
         let leaf = create_payload_job().unwrap();
@@ -2189,6 +2207,50 @@ mod exit_tests {
             );
             assert_eq!(confirmed_payload_exit(raw(&process), 37).unwrap(), 37);
         }
+    }
+
+    #[test]
+    fn every_payload_job_requires_silent_crash_handling() {
+        for flags in [tree_job_flags(), payload_job_flags()] {
+            assert_ne!(flags & JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, 0);
+            assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+            assert_eq!(
+                flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK),
+                0
+            );
+        }
+        // A Job the kernel reports without the flag fails the leaf bind check.
+        let leaf = create_payload_job().unwrap();
+        assert_ne!(
+            limits(raw(&leaf)).unwrap().BasicLimitInformation.LimitFlags
+                & JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+            0
+        );
+        let mut stripped: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        stripped.BasicLimitInformation.LimitFlags =
+            payload_job_flags() & !JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        stripped.BasicLimitInformation.ActiveProcessLimit = 1;
+        let bare = create_verified_job(&stripped).unwrap();
+        let outer = create_verified_job(&{
+            let mut o: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+            o.BasicLimitInformation.LimitFlags = payload_job_flags();
+            o.BasicLimitInformation.ActiveProcessLimit = 2;
+            o
+        })
+        .unwrap();
+        let mut command = std::process::Command::new(system_directory().unwrap().join("cmd.exe"));
+        command
+            .args(["/d", "/c", "exit", "0"])
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let child = command.spawn().unwrap();
+        let result = bind_payload_job(raw(&outer), raw(&bare), child.as_raw_handle());
+        unsafe { TerminateProcess(child.as_raw_handle(), 1) };
+        let mut child = child;
+        let _ = child.wait();
+        assert!(
+            result.is_err(),
+            "a payload Job without the flag must be refused"
+        );
     }
 
     #[test]

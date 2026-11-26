@@ -1506,6 +1506,23 @@ pub fn remove_stale(root: &Path, max_age: Duration) -> usize {
     removed
 }
 
+/// Removes the default work root `...\werkWorker\fetch` when nothing is in it any more, and
+/// its parent `...\werkWorker` when that is empty too. Any other folder, and anything with
+/// content, stays. `remove_dir` fails on a non-empty folder, so nothing is deleted by force.
+pub fn tidy_fetch_root(root: &Path) {
+    let is_default = root.file_name().is_some_and(|n| n == "fetch")
+        && root
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "werkWorker");
+    if is_default
+        && fs::remove_dir(root).is_ok()
+        && let Some(parent) = root.parent()
+    {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
 /// Work folders older than this are leftovers of a crashed run.
 const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
 
@@ -2245,6 +2262,10 @@ mod windows {
             provisioning.workspace.clone(),
         )?;
         let checked = check(&plan)?;
+        // Without a way to confirm, fail before the preview is printed.
+        if !args.dry_run && checked.summary.external() > 0 {
+            crate::cli_sandbox_setup::require_confirmation_path(args.yes)?;
+        }
         print!("{}", render_preview(&plan, &checked));
         if args.dry_run {
             println!("\nDry run: nothing was downloaded or changed.");
@@ -2267,7 +2288,10 @@ mod windows {
         provisioning.try_lock_invocation()?;
         // A crashed earlier run leaves a receipt; the cache is not touched until it is resolved.
         provisioning.require_confirmed_cleanup()?;
-        let report = execute(&plan, true, std::env::vars().collect())?;
+        let result = execute(&plan, true, std::env::vars().collect());
+        // The work folder is empty again, whether the fetch worked or not.
+        tidy_fetch_root(&plan.temp_root);
+        let report = result?;
         println!("\n{}", render_report(&report));
         Ok(())
     }
@@ -2905,6 +2929,33 @@ mod tests {
         assert_eq!(clean_text(hostile), "okgnp.exexy z\nline");
         let listed = cap_list(vec!["a\u{202E}b".to_owned()]);
         assert_eq!(listed, "\n  - ab");
+    }
+
+    #[test]
+    fn empty_default_fetch_root_and_parent_are_tidied_but_nothing_else() {
+        let base = tempfile::tempdir().unwrap();
+        let parent = base.path().join("werkWorker");
+        let root = parent.join("fetch");
+        fs::create_dir_all(&root).unwrap();
+        // Content in the root: untouched.
+        fs::create_dir(root.join("ww-fetch-x")).unwrap();
+        tidy_fetch_root(&root);
+        assert!(root.join("ww-fetch-x").is_dir());
+        fs::remove_dir(root.join("ww-fetch-x")).unwrap();
+        // A sibling in the parent: only the root goes.
+        fs::create_dir(parent.join("sandbox")).unwrap();
+        tidy_fetch_root(&root);
+        assert!(!root.exists() && parent.join("sandbox").is_dir());
+        // Empty root and parent both go.
+        fs::remove_dir(parent.join("sandbox")).unwrap();
+        fs::create_dir(&root).unwrap();
+        tidy_fetch_root(&root);
+        assert!(!parent.exists());
+        // Any other folder name is never removed.
+        let other = base.path().join("temp");
+        fs::create_dir(&other).unwrap();
+        tidy_fetch_root(&other);
+        assert!(other.is_dir());
     }
 
     #[test]

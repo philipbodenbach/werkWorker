@@ -63,12 +63,46 @@ use windows_sys::{
     core::GUID,
 };
 
-/// Schema 6 adds `attachments`; manifests of schema 5 (no attachments) stay loadable.
-const SCHEMA: u32 = 6;
+/// Schema 6 added `attachments`; manifests of schema 5 (no attachments) stay readable.
+const ATTACHMENT_SCHEMA: u32 = 6;
 const MIN_SCHEMA: u32 = 5;
-/// Schema 7 adds `network_proxy` and is written only when the provisioning has that option;
-/// every other provisioning keeps writing schema 6 byte for byte.
-pub(crate) const NETWORK_SCHEMA: u32 = 7;
+/// Schema 14: the filters of schema 8 (the account network conditions also grant the
+/// AppContainer package SID, see [`condition_sddl`]); the bump only makes a provisioning carry
+/// the sandbox runner that sets the silent error mode every payload process inherits (a crash
+/// opens no dialog on the user's desktop) and gives the payload tree its own hidden console on the
+/// private desktop (console programs started without redirection work; one Job slot goes to the
+/// console host). Every older manifest is refused at
+/// launch (`sandbox_reprovision_required`); only the removal tools still read it, comparing the
+/// condition bytes of its own schema exactly.
+const SCHEMA: u32 = 14;
+/// Schema 15 adds `network_proxy` to schema 14 and is written only when the provisioning has that
+/// option; every other provisioning writes schema 14. Its filters are those of schemas 10 and 11
+/// (resource-assignment permits match the account alone).
+pub(crate) const NETWORK_SCHEMA: u32 = 15;
+/// The network schema whose resource-assignment permits (protocol and local-port conditions)
+/// never matched the payload's bind. Never written any more and refused at launch, but its
+/// filters are still recognised by exact match so they can be removed.
+pub(crate) const LEGACY_NETWORK_SCHEMA: u32 = 9;
+/// First network schema whose resource-assignment permits match the account alone.
+pub(crate) const ACCOUNT_ONLY_ASSIGN_SCHEMA: u32 = 10;
+/// The network schema whose filters equal the current ones but whose network self-check treated
+/// a UDP datagram that merely left the socket as a leak, so its network option never connected.
+/// Never written any more and refused at launch; its filters are still removable.
+pub(crate) const UDP_PROBE_OLD_SCHEMA: u32 = 10;
+/// The schemas written before the sandbox runner learned to pass git settings (the payload's
+/// `GIT_CONFIG_*` list): 8 without and 11 with the network option. Their filters equal those of
+/// 12 and 13 (and so 14 and 15), but a runner of theirs rejects the new keys, so a launch, attach, doctor, status
+/// or audit refuses them (`sandbox_reprovision_required`); only the removal tools read them.
+pub(crate) const GIT_OLD_SCHEMA: u32 = 8;
+pub(crate) const GIT_OLD_NETWORK_SCHEMA: u32 = 11;
+/// The schemas written before the sandbox runner set `SEM_NOGPFAULTERRORBOX` for its payload
+/// (12 without and 13 with the network option): a crash in their sandbox opens an error dialog
+/// on the user's desktop, and their payload has no console (git via cmd crashes, child output is lost). Their filters equal those of 14 and 15; a launch, attach, doctor,
+/// status or audit refuses them (`sandbox_reprovision_required`); only the removal tools read them.
+pub(crate) const CRASH_OLD_SCHEMA: u32 = 12;
+pub(crate) const CRASH_OLD_NETWORK_SCHEMA: u32 = 13;
+/// First schema whose account network conditions also grant the AppContainer package SID.
+const PACKAGE_CONDITION_SCHEMA: u32 = 8;
 pub use network::{NetworkAccess, NetworkProxyManifest, ProxyPorts};
 /// Lets Cargo find the provisioned MSVC linker without a project `.cargo/config.toml`.
 /// The value must be one `link.exe` inside the read-only toolchain roots.
@@ -164,7 +198,7 @@ pub struct ProvisionManifest {
     /// real folder and its journal at launch).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
-    /// Schema 7: the optional loopback-proxy network policy. Absent means no network at all.
+    /// Schema 15 (13, 11, 10, 9 before): the optional loopback-proxy network policy. Absent means no network at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_proxy: Option<NetworkProxyManifest>,
 }
@@ -826,8 +860,51 @@ impl Drop for Engine {
         }
     }
 }
-fn user_condition(user_sid: &str) -> Result<Local> {
-    descriptor(&format!("D:(A;;0x1;;;{user_sid})"))
+/// Which filters a condition descriptor is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConditionKind {
+    /// The seven blocks and the two listen blocks.
+    Deny,
+    /// The four proxy permits.
+    Permit,
+}
+/// SDDL of the account condition of the network filters. WFP evaluates it with an access check
+/// against the socket's token. The payload token is a lowbox (AppContainer) token, and such an
+/// access check also needs a package SID granted, and the restricted-SID pass of a
+/// write-restricted token needs the writer group (live test 2026-11-24: with the account SID
+/// alone the filters never matched and loopback outside the proxy range was reachable).
+/// The normal pass always needs the user ACE: the writer group has no members and only appears
+/// as a restricting SID in sandbox tokens, so no other user's token matches either kind.
+/// - Deny: the account plus ALL APPLICATION PACKAGES, ALL RESTRICTED APPLICATION PACKAGES and
+///   the writer, so every token of the account matches the blocks (any package, LPAC).
+/// - Permit: the account, exactly the manifest's package, and the writer.
+///
+/// Manifests of schema 7 or lower carry the account SID only (`None`), recognised for removal.
+fn condition_sddl(
+    user_sid: &str,
+    writer_sid: &str,
+    package_sid: Option<&str>,
+    kind: ConditionKind,
+) -> String {
+    match (package_sid, kind) {
+        (None, _) => format!("D:(A;;0x1;;;{user_sid})"),
+        (Some(_), ConditionKind::Deny) => format!(
+            "D:(A;;0x1;;;{user_sid})(A;;0x1;;;AC)(A;;0x1;;;S-1-15-2-2)(A;;0x1;;;{writer_sid})"
+        ),
+        (Some(package), ConditionKind::Permit) => {
+            format!("D:(A;;0x1;;;{user_sid})(A;;0x1;;;{package})(A;;0x1;;;{writer_sid})")
+        }
+    }
+}
+/// The condition the manifest's schema defines (exact per schema, never "any of them").
+fn user_condition(manifest: &ProvisionManifest, kind: ConditionKind) -> Result<Local> {
+    descriptor(&condition_sddl(
+        &manifest.user_sid,
+        &manifest.writer_sid,
+        (manifest.schema_version >= PACKAGE_CONDITION_SCHEMA)
+            .then_some(manifest.appcontainer_sid.as_str()),
+        kind,
+    ))
 }
 fn network_sublayer_weight(engine: &Engine, sublayer: GUID) -> Result<u16> {
     let mut actual_sublayer = null_mut();
@@ -875,14 +952,34 @@ fn wide_ptr_equals(ptr: *const u16, expected: &str) -> bool {
             .eq(expected.encode_utf16())
     }
 }
-/// The security descriptor bytes every deny condition must carry for `user_sid`.
-fn expected_condition_bytes(user_sid: &str) -> Result<Vec<u8>> {
-    let sd = user_condition(user_sid)?;
+/// The security descriptor bytes every deny condition must carry for this manifest.
+fn expected_condition_bytes(manifest: &ProvisionManifest, kind: ConditionKind) -> Result<Vec<u8>> {
+    let sd = user_condition(manifest, kind)?;
     let size = unsafe { GetSecurityDescriptorLength(sd.0) } as usize;
     Ok(unsafe { std::slice::from_raw_parts(sd.0.cast::<u8>(), size) }.to_vec())
 }
+/// Both condition descriptors of a manifest, as the bytes the filters must carry.
+struct ConditionBytes {
+    deny: Vec<u8>,
+    permit: Vec<u8>,
+}
+impl ConditionBytes {
+    fn as_ref(&self) -> network::Conditions<'_> {
+        network::Conditions {
+            deny: &self.deny,
+            permit: &self.permit,
+        }
+    }
+}
+fn expected_conditions(manifest: &ProvisionManifest) -> Result<ConditionBytes> {
+    Ok(ConditionBytes {
+        deny: expected_condition_bytes(manifest, ConditionKind::Deny)?,
+        permit: expected_condition_bytes(manifest, ConditionKind::Permit)?,
+    })
+}
 /// Exact identity of one deny filter: key, layer, sublayer, flags, weight,
-/// action, display name and its single condition granting only the account.
+/// action, display name and its single account condition (the exact bytes of the manifest's
+/// schema; see [`condition_sddl`]).
 /// Shared by launch verification and by `--deprovision` before any deletion.
 fn check_deny_filter(
     f: &FWPM_FILTER0,
@@ -939,7 +1036,7 @@ fn verify_network(manifest: &ProvisionManifest) -> Result<()> {
             manifest.network_sublayer_weight
         )));
     }
-    let expected_bytes = expected_condition_bytes(&manifest.user_sid)?;
+    let expected_bytes = expected_condition_bytes(manifest, ConditionKind::Deny)?;
     let name = network_object_name(&manifest.username);
     for (text, (layer, condition_key)) in manifest.network_filter_keys.iter().zip(DENY_FILTERS) {
         let key = guid(text)?;
@@ -989,6 +1086,7 @@ pub(super) fn is_approved_payload_environment_key(name: &str) -> bool {
     is_toolchain_environment_key(name)
         || name == OFFLINE_ENVIRONMENT_KEY
         || super::windows_net_env::is_network_environment_key(name)
+        || super::windows_git_env::is_git_config_key(name)
 }
 /// Environment keys whose value is exactly one file (not a directory list).
 fn is_toolchain_file_key(name: &str) -> bool {
@@ -1041,6 +1139,60 @@ fn validate_environment(
     }
     Ok(())
 }
+/// The manifest must be of a schema this version launches: older ones fail closed.
+fn check_schema(manifest: &ProvisionManifest) -> Result<()> {
+    if !(MIN_SCHEMA..=NETWORK_SCHEMA).contains(&manifest.schema_version)
+        || manifest.credential_file != SECRET_FILE
+    {
+        return Err(fail("Provisioning version/credential identity mismatch"));
+    }
+    if !schema_launches(manifest.schema_version) {
+        return Err(reprovision_required(manifest));
+    }
+    Ok(())
+}
+
+/// Whether a provisioning of this schema may launch (or take an attachment): schemas below 8
+/// never matched the payload's token, network schema 9 never let it reach the proxy, network
+/// schema 10 carries a probe that cannot connect (its self-check reads blocked UDP as a leak),
+/// schemas 8 and 11 carry a runner that cannot pass git settings, and schemas 12 and 13 carry a
+/// runner whose payload crash opens an error dialog on the user's desktop.
+pub(crate) fn schema_launches(schema: u32) -> bool {
+    schema >= SCHEMA
+}
+
+/// Refusal of a provisioning made by a version whose network filters did not cover the
+/// AppContainer payload. Fails closed; the filters are still removable (`ww sandbox remove`).
+pub(crate) fn reprovision_required(manifest: &ProvisionManifest) -> WorkerError {
+    let what = if manifest.schema_version == LEGACY_NETWORK_SCHEMA {
+        "whose proxy permit never allowed the connection, so its network option could not reach the proxy"
+    } else if manifest.schema_version == UDP_PROBE_OLD_SCHEMA {
+        "whose network self-check treated blocked UDP as a leak, so its network option never connected"
+    } else if manifest.schema_version == GIT_OLD_SCHEMA
+        || manifest.schema_version == GIT_OLD_NETWORK_SCHEMA
+    {
+        "whose sandbox runner cannot pass git settings, so git in attached folders fails"
+    } else if manifest.schema_version == CRASH_OLD_SCHEMA
+        || manifest.schema_version == CRASH_OLD_NETWORK_SCHEMA
+    {
+        "whose sandbox runner lets a crashing program open an error dialog on your desktop"
+    } else {
+        "whose network filters did not cover the app container"
+    };
+    WorkerError::new(
+        "sandbox_reprovision_required",
+        format!(
+            "The sandbox was set up by an older version (provisioning schema {}) {what}. It is not used. Run `ww sandbox remove` (it detaches attached folders itself), then `ww sandbox setup{}` and attach the folders again.",
+            manifest.schema_version,
+            if manifest.network_proxy.is_some() {
+                " --network"
+            } else {
+                ""
+            }
+        ),
+    )
+}
+
 /// Pin and inspect the exact configured provisioning state before every launch.
 pub fn load(path: &Path, workspace: &Path) -> Result<Provisioning> {
     load_checked(path, Some(workspace))
@@ -1080,11 +1232,7 @@ fn load_checked(path: &Path, workspace: Option<&Path>) -> Result<Provisioning> {
     if manifest.host_sid != host {
         return Err(user_mismatch());
     }
-    if !(MIN_SCHEMA..=NETWORK_SCHEMA).contains(&manifest.schema_version)
-        || manifest.credential_file != SECRET_FILE
-    {
-        return Err(fail("Provisioning version/credential identity mismatch"));
-    }
+    check_schema(&manifest)?;
     if appcontainer::package_sid(&manifest.user_sid)? != manifest.appcontainer_sid {
         return Err(fail(
             "Provisioned package identity is not bound to its account",
@@ -1284,7 +1432,7 @@ impl Provisioning {
         fs2::FileExt::try_lock_exclusive(&self.invocation_lock).map_err(|error| {
             WorkerError::new(
                 "sandbox_busy",
-                format!("Provisioned workspace is already active or cannot be locked: {error}"),
+                format!("The sandbox is in use: a sandbox run or a sandboxed tool call of another werkWorker session is still running (or the lock cannot be taken): {error}"),
             )
         })
     }
@@ -1467,19 +1615,28 @@ fn set_acl(path: &Path, sddl: &str) -> Result<()> {
         )
     })
 }
-/// Size for the progress line only; errors and links count as zero.
-fn dir_megabytes(root: &Path) -> u64 {
-    let (mut bytes, mut pending) = (0u64, vec![root.to_path_buf()]);
-    while let Some(dir) = pending.pop() {
+/// Size for the progress line only, of what the copy takes (without `excludes`); errors and
+/// links count as zero.
+fn dir_megabytes(root: &Path, excludes: &[String]) -> u64 {
+    dir_bytes(root, excludes) >> 20
+}
+
+fn dir_bytes(root: &Path, excludes: &[String]) -> u64 {
+    let (mut bytes, mut pending) = (0u64, vec![(root.to_path_buf(), PathBuf::new())]);
+    while let Some((dir, relative)) = pending.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let below = relative.join(entry.file_name());
+            if is_excluded_path(&below, excludes) {
+                continue;
+            }
             match entry.metadata() {
-                Ok(m) if m.is_dir() => pending.push(entry.path()),
+                Ok(m) if m.is_dir() => pending.push((entry.path(), below)),
                 Ok(m) => bytes += m.len(),
                 Err(_) => {}
             }
         }
     }
-    bytes >> 20
+    bytes
 }
 
 /// Normalized exclusion pattern: `/` separators, lower case, no leading or trailing slash.
@@ -1613,7 +1770,7 @@ fn install_network(manifest: &mut ProvisionManifest) -> Result<()> {
         status("Install persistent network sublayer", unsafe {
             FwpmSubLayerAdd0(engine.0, &sublayer, sd.0)
         })?;
-        let user = user_condition(&manifest.user_sid)?;
+        let user = user_condition(manifest, ConditionKind::Deny)?;
         let mut blob = FWP_BYTE_BLOB {
             size: unsafe { GetSecurityDescriptorLength(user.0) },
             data: user.0.cast(),
@@ -1651,7 +1808,7 @@ fn install_network(manifest: &mut ProvisionManifest) -> Result<()> {
                 &mut network::WfpStore(&engine),
                 manifest,
                 proxy,
-                &expected_condition_bytes(&manifest.user_sid)?,
+                &expected_conditions(manifest)?.as_ref(),
             )?;
         }
         status("Commit account network deny", unsafe {
@@ -1682,7 +1839,7 @@ fn install_network(manifest: &mut ProvisionManifest) -> Result<()> {
             &mut network::SystemExemptions,
             manifest,
             proxy,
-            &expected_condition_bytes(&manifest.user_sid)?,
+            &expected_conditions(manifest)?.as_ref(),
         )?;
     }
     Ok(())
@@ -1912,7 +2069,13 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
                 index + 1,
                 request.toolchain_sources.len(),
                 source.file_name().unwrap_or_default().to_string_lossy(),
-                dir_megabytes(source)
+                dir_megabytes(
+                    source,
+                    request
+                        .toolchain_excludes
+                        .get(&index)
+                        .map_or(&[][..], Vec::as_slice)
+                )
             ));
             copy_tree_filtered(
                 source,
@@ -2060,6 +2223,279 @@ pub fn provision(request: ProvisionRequest) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PACKAGE: &str = "S-1-15-2-1-2-3-4-5-6-7";
+
+    #[test]
+    fn copy_progress_size_leaves_out_the_excludes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Lib/site-packages")).unwrap();
+        std::fs::write(dir.path().join("python.exe"), vec![0u8; 100]).unwrap();
+        std::fs::write(
+            dir.path().join("Lib/site-packages/big.bin"),
+            vec![0u8; 5000],
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Lib/x.pyc"), vec![0u8; 700]).unwrap();
+        assert_eq!(dir_bytes(dir.path(), &[]), 5800);
+        let excludes = vec!["Lib/site-packages".to_owned(), "*.pyc".to_owned()];
+        assert_eq!(dir_bytes(dir.path(), &excludes), 100);
+    }
+
+    fn schema_manifest(schema: u32) -> ProvisionManifest {
+        ProvisionManifest {
+            schema_version: schema,
+            host_sid: "S-1-5-21-1-2-3-1000".into(),
+            username: "wwbox_0123456789ab".into(),
+            user_sid: "S-1-5-21-1-2-3-1001".into(),
+            appcontainer_sid: PACKAGE.into(),
+            writer_sid: "S-1-5-21-1-2-3-1002".into(),
+            workspace: PathBuf::new(),
+            private_temp: PathBuf::new(),
+            runner: PathBuf::new(),
+            runner_sha256: String::new(),
+            toolchain_roots: Vec::new(),
+            installed_toolchain_hashes: BTreeMap::new(),
+            toolchain_environment: BTreeMap::new(),
+            network_sublayer_key: uuid::Uuid::new_v4().to_string(),
+            network_sublayer_weight: u16::MAX,
+            network_filter_keys: Vec::new(),
+            session_id: 1,
+            credential_file: SECRET_FILE.into(),
+            attachments: Vec::new(),
+            network_proxy: None,
+        }
+    }
+
+    #[test]
+    fn condition_bytes_follow_the_manifest_schema_and_kind_exactly() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let writer = "S-1-5-21-1-2-3-1002";
+        let bytes = |sddl: String| {
+            let sd = descriptor(&sddl).unwrap();
+            let size = unsafe { GetSecurityDescriptorLength(sd.0) } as usize;
+            unsafe { std::slice::from_raw_parts(sd.0.cast::<u8>(), size) }.to_vec()
+        };
+        let old = bytes(format!("D:(A;;0x1;;;{user})"));
+        let deny = bytes(format!(
+            "D:(A;;0x1;;;{user})(A;;0x1;;;AC)(A;;0x1;;;S-1-15-2-2)(A;;0x1;;;{writer})"
+        ));
+        let permit = bytes(format!(
+            "D:(A;;0x1;;;{user})(A;;0x1;;;{PACKAGE})(A;;0x1;;;{writer})"
+        ));
+        assert!(old != deny && old != permit && deny != permit);
+        for schema in [5, 6, 7] {
+            let m = schema_manifest(schema);
+            for kind in [ConditionKind::Deny, ConditionKind::Permit] {
+                assert_eq!(expected_condition_bytes(&m, kind).unwrap(), old, "{schema}");
+            }
+        }
+        for schema in [
+            GIT_OLD_SCHEMA,
+            CRASH_OLD_SCHEMA,
+            SCHEMA,
+            GIT_OLD_NETWORK_SCHEMA,
+            CRASH_OLD_NETWORK_SCHEMA,
+            NETWORK_SCHEMA,
+        ] {
+            let m = schema_manifest(schema);
+            let kind = |k| expected_condition_bytes(&m, k).unwrap();
+            assert_eq!(kind(ConditionKind::Deny), deny, "schema {schema}");
+            assert_eq!(kind(ConditionKind::Permit), permit, "schema {schema}");
+            // The permit is bound to exactly this package; the deny is not (any package).
+            let mut other = m.clone();
+            other.appcontainer_sid = "S-1-15-2-9-9-9-9-9-9-9".into();
+            assert_eq!(
+                expected_condition_bytes(&other, ConditionKind::Deny).unwrap(),
+                deny
+            );
+            assert_ne!(
+                expected_condition_bytes(&other, ConditionKind::Permit).unwrap(),
+                permit
+            );
+            // Another account never yields the same bytes.
+            let mut stranger = m.clone();
+            stranger.user_sid = "S-1-5-21-1-2-3-4001".into();
+            assert_ne!(
+                expected_condition_bytes(&stranger, ConditionKind::Deny).unwrap(),
+                deny
+            );
+        }
+        assert_eq!(
+            (
+                SCHEMA,
+                NETWORK_SCHEMA,
+                LEGACY_NETWORK_SCHEMA,
+                UDP_PROBE_OLD_SCHEMA
+            ),
+            (14, 15, 9, 10)
+        );
+        assert_eq!((GIT_OLD_SCHEMA, GIT_OLD_NETWORK_SCHEMA), (8, 11));
+        assert_eq!((CRASH_OLD_SCHEMA, CRASH_OLD_NETWORK_SCHEMA), (12, 13));
+    }
+
+    #[test]
+    fn older_schemas_are_refused_at_launch_with_the_reprovision_code() {
+        for schema in [5, 6, 7] {
+            let error = check_schema(&schema_manifest(schema)).unwrap_err();
+            assert_eq!(
+                error.code, "sandbox_reprovision_required",
+                "schema {schema}"
+            );
+            assert!(
+                error.message.contains("ww sandbox remove"),
+                "{}",
+                error.message
+            );
+            assert!(
+                error.message.contains("ww sandbox setup"),
+                "{}",
+                error.message
+            );
+            assert!(!error.message.contains("--network"));
+        }
+        let mut networked = schema_manifest(7);
+        networked.network_proxy = Some(NetworkProxyManifest {
+            ports: ProxyPorts {
+                start: 60080,
+                end: 60089,
+            },
+            permit_filter_keys: Vec::new(),
+            loopback_exempt: true,
+            tree: PathBuf::new(),
+            ca_bundle_sha256: String::new(),
+        });
+        let networked_proxy = networked.network_proxy.clone().unwrap();
+        let error = check_schema(&networked).unwrap_err();
+        assert_eq!(error.code, "sandbox_reprovision_required");
+        assert!(
+            error.message.contains("setup --network"),
+            "{}",
+            error.message
+        );
+        // Current schemas pass; unknown ones keep failing with the plain identity error.
+        check_schema(&schema_manifest(SCHEMA)).unwrap();
+        check_schema(&schema_manifest(NETWORK_SCHEMA)).unwrap();
+        // Network schema 9: its proxy permit never matched, so it is refused with its own text.
+        let mut legacy = schema_manifest(LEGACY_NETWORK_SCHEMA);
+        legacy.network_proxy = networked.network_proxy.clone();
+        let error = check_schema(&legacy).unwrap_err();
+        assert_eq!(error.code, "sandbox_reprovision_required");
+        for needle in [
+            "schema 9",
+            "proxy permit never allowed the connection",
+            "ww sandbox remove",
+            "ww sandbox setup --network",
+        ] {
+            assert!(
+                error.message.contains(needle),
+                "{needle}: {}",
+                error.message
+            );
+        }
+        assert!(
+            !error.message.contains("app container"),
+            "{}",
+            error.message
+        );
+        // The guide's cause is schema-neutral, so it never contradicts the schema-9 details.
+        let rendered = crate::error_guide::render_error(&error);
+        assert!(!rendered.contains("did not cover"), "{rendered}");
+        assert!(
+            rendered.contains("proxy permit never allowed"),
+            "{rendered}"
+        );
+        // Network schema 10: same filters as 11, but its network self-check treated blocked UDP
+        // as a leak, so it is refused with its own text.
+        let mut old_probe = schema_manifest(UDP_PROBE_OLD_SCHEMA);
+        old_probe.network_proxy = networked.network_proxy.clone();
+        let error = check_schema(&old_probe).unwrap_err();
+        assert_eq!(error.code, "sandbox_reprovision_required");
+        for needle in [
+            "schema 10",
+            "network self-check treated blocked UDP as a leak",
+            "its network option never connected",
+            "ww sandbox remove",
+            "it detaches attached folders itself",
+            "ww sandbox setup --network",
+        ] {
+            assert!(
+                error.message.contains(needle),
+                "{needle}: {}",
+                error.message
+            );
+        }
+        assert!(
+            !error.message.contains("app container"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("proxy permit"), "{}", error.message);
+        let rendered = crate::error_guide::render_error(&error);
+        assert!(rendered.contains("treated blocked UDP"), "{rendered}");
+        assert!(!rendered.contains("did not cover"), "{rendered}");
+        // Schema 9 keeps its own text, not the schema-10 one.
+        assert!(!error.message.contains("never allowed"));
+        // Schemas 8 and 11 carry a runner that cannot pass git settings: their own text, and the
+        // `--network` hint only when the provisioning has the network option.
+        for (schema, networked) in [(GIT_OLD_SCHEMA, false), (GIT_OLD_NETWORK_SCHEMA, true)] {
+            let mut old = schema_manifest(schema);
+            old.network_proxy = networked.then(|| networked_proxy.clone());
+            let error = check_schema(&old).unwrap_err();
+            assert_eq!(error.code, "sandbox_reprovision_required", "{schema}");
+            for needle in [
+                format!("schema {schema}"),
+                "runner cannot pass git settings".to_string(),
+                "git in attached folders fails".to_string(),
+                "ww sandbox remove".to_string(),
+                "it detaches attached folders itself".to_string(),
+                "ww sandbox setup".to_string(),
+            ] {
+                assert!(
+                    error.message.contains(&needle),
+                    "{needle}: {}",
+                    error.message
+                );
+            }
+            assert_eq!(error.message.contains("--network"), networked, "{schema}");
+            assert!(!error.message.contains("Unapproved"), "{}", error.message);
+            assert!(!error.message.contains("app container"));
+            assert!(!error.message.contains("UDP"));
+            let rendered = crate::error_guide::render_error(&error);
+            assert!(!rendered.contains("did not cover"), "{rendered}");
+            assert!(!schema_launches(schema));
+        }
+        // Schemas 12 and 13 carry a runner whose payload crash opens an error dialog.
+        for (schema, networked) in [(CRASH_OLD_SCHEMA, false), (CRASH_OLD_NETWORK_SCHEMA, true)] {
+            let mut old = schema_manifest(schema);
+            old.network_proxy = networked.then(|| networked_proxy.clone());
+            let error = check_schema(&old).unwrap_err();
+            assert_eq!(error.code, "sandbox_reprovision_required", "{schema}");
+            for needle in [
+                format!("schema {schema}"),
+                "lets a crashing program open an error dialog on your desktop".to_string(),
+                "ww sandbox remove".to_string(),
+                "it detaches attached folders itself".to_string(),
+                "ww sandbox setup".to_string(),
+            ] {
+                assert!(
+                    error.message.contains(&needle),
+                    "{needle}: {}",
+                    error.message
+                );
+            }
+            assert_eq!(error.message.contains("--network"), networked, "{schema}");
+            assert!(!error.message.contains("git settings"), "{}", error.message);
+            assert!(!error.message.contains("UDP"));
+            assert!(!schema_launches(schema));
+        }
+        assert!(schema_launches(SCHEMA) && schema_launches(NETWORK_SCHEMA));
+        for schema in [0, 4, NETWORK_SCHEMA + 1] {
+            let error = check_schema(&schema_manifest(schema)).unwrap_err();
+            assert_eq!(error.code, "sandbox_unavailable");
+        }
+        assert!(crate::error_guide::known_codes().any(|c| c == "sandbox_reprovision_required"));
+    }
 
     #[test]
     fn user_binding_accepts_the_same_user_from_any_interactive_session() {

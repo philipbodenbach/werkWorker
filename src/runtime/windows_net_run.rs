@@ -140,6 +140,17 @@ fn own_address() -> Option<IpAddr> {
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
+/// Decoy tasks of one probe; they stop (and their sockets close) when this is dropped.
+struct Watchers(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for Watchers {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// Starts a throwaway proxy (no approved hosts) and decoy listeners outside the port range,
 /// runs the probe inside the sandbox and judges the result.
 async fn run_probe(
@@ -152,61 +163,105 @@ async fn run_probe(
         .await
         .map_err(|e| e.message)?;
     let proxy_port = proxy.port().ok_or("The probe proxy has no port")?;
-    // Decoy listeners the fence must keep the sandbox from ever reaching: loopback IPv4 and
-    // IPv6 outside the provisioned range, and the host's own non-loopback address.
+    // Decoys the fence must keep the sandbox from ever reaching: TCP listeners and UDP sockets
+    // on loopback IPv4 and IPv6 outside the provisioned range, and on the host's own
+    // non-loopback address. A TCP connection, or a UDP datagram carrying this run's random
+    // token, that arrives at one of them proves the fence leaks, whatever the probe reports.
     let accepts = Arc::new(AtomicUsize::new(0));
-    let mut watchers = Vec::new();
-    let mut decoy = |ip: IpAddr| -> std::result::Result<Option<u16>, String> {
+    let udp_arrivals = Arc::new(AtomicUsize::new(0));
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let mut watchers = Watchers(Vec::new());
+    let mut decoy = |ip: IpAddr, udp: bool| -> std::result::Result<Option<u16>, String> {
         for _ in 0..16 {
-            let Ok(listener) = std::net::TcpListener::bind((ip, 0)) else {
-                return Ok(None);
-            };
-            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-            if (ports.0..=ports.1).contains(&port) {
-                continue;
-            }
-            listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-            let listener =
-                tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-            let counter = accepts.clone();
-            watchers.push(tokio::spawn(async move {
-                while listener.accept().await.is_ok() {
-                    counter.fetch_add(1, Ordering::SeqCst);
+            let (port, task) = if udp {
+                let Ok(socket) = std::net::UdpSocket::bind((ip, 0)) else {
+                    return Ok(None);
+                };
+                let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+                if (ports.0..=ports.1).contains(&port) {
+                    continue;
                 }
-            }));
+                socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+                let socket = tokio::net::UdpSocket::from_std(socket).map_err(|e| e.to_string())?;
+                let (counter, token) = (udp_arrivals.clone(), token.clone());
+                let task = tokio::spawn(async move {
+                    let mut buffer = [0u8; 2048];
+                    while let Ok((n, _)) = socket.recv_from(&mut buffer).await {
+                        if windows_net_probe::carries_token(&buffer[..n], &token) {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+                (port, task)
+            } else {
+                let Ok(listener) = std::net::TcpListener::bind((ip, 0)) else {
+                    return Ok(None);
+                };
+                let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                if (ports.0..=ports.1).contains(&port) {
+                    continue;
+                }
+                listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+                let counter = accepts.clone();
+                let task = tokio::spawn(async move {
+                    while listener.accept().await.is_ok() {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                (port, task)
+            };
+            watchers.0.push(task);
             return Ok(Some(port));
         }
         Ok(None)
     };
-    let decoy_v4 = decoy(IpAddr::V4(Ipv4Addr::LOCALHOST))?
-        .ok_or("No loopback port outside the proxy range is free")?;
-    let decoy_v6 = decoy(IpAddr::V6(Ipv6Addr::LOCALHOST))?.unwrap_or(0);
+    let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let decoy_v4 =
+        decoy(loopback_v4, false)?.ok_or("No loopback port outside the proxy range is free")?;
+    let decoy_v6 = decoy(loopback_v6, false)?.unwrap_or(0);
     let host_ip = own_address();
     let decoy_host = match host_ip {
-        Some(ip) => decoy(ip)?,
+        Some(ip) => decoy(ip, false)?,
+        None => None,
+    };
+    let udp_v4 =
+        decoy(loopback_v4, true)?.ok_or("No loopback UDP port outside the proxy range is free")?;
+    let udp_v6 = decoy(loopback_v6, true)?.unwrap_or(0);
+    let udp_host = match host_ip {
+        Some(ip) => decoy(ip, true)?,
         None => None,
     };
     let args = ProbeArgs {
         proxy_port,
         decoy_v4,
         decoy_v6,
-        host_ip: host_ip.filter(|_| decoy_host.is_some()),
+        host_ip: host_ip.filter(|_| decoy_host.is_some() || udp_host.is_some()),
         decoy_host: decoy_host.unwrap_or(0),
         range: ports,
+        udp_v4,
+        udp_v6,
+        udp_host: udp_host.unwrap_or(0),
+        token,
     };
     let outcome = runner.run(exe, &args, proxy.keepalive()).await;
     if matches!(&outcome, Err(e) if e.code == "cleanup_failed") {
         // The probe payload may still be running: the range stays held until the host exits.
         std::mem::forget(proxy);
     }
-    // A connection that was still in flight when the probe ended must be counted too.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    for watcher in watchers {
-        watcher.abort();
-    }
+    // A connection or datagram that was still in flight when the probe ended must be counted
+    // too: a short drain window, then the decoys close.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(watchers);
     let stdout = outcome.map_err(|e| format!("The network probe could not run: {}", e.message))?;
     let report: ProbeReport = windows_net_probe::parse(&stdout)?;
-    windows_net_probe::evaluate(&report, accepts.load(Ordering::SeqCst))
+    windows_net_probe::evaluate(
+        &report,
+        accepts.load(Ordering::SeqCst),
+        udp_arrivals.load(Ordering::SeqCst),
+    )
 }
 
 /// Holds every port of the provisioned range (both loopback addresses, exclusively) for the
@@ -251,11 +306,20 @@ impl Drop for RunGuard {
     }
 }
 
-fn range_busy(port: u16, detail: &str) -> WorkerError {
+/// The refusal for a range port something else holds. It names the port, the whole range and
+/// the address (so the family, IPv4 or IPv6) where the port could not be bound, which is what
+/// `netstat -ano | findstr :<port>` needs.
+fn range_busy(busy: &net_proxy::RangeBusy, range: (u16, u16)) -> WorkerError {
+    let family = if busy.address.contains(':') {
+        "IPv6"
+    } else {
+        "IPv4"
+    };
     WorkerError::new(
         "network_range_busy",
         format!(
-            "Port {port} of the sandbox proxy range is used by another program ({detail}), so it cannot be held for this run"
+            "Port {} of the sandbox proxy range {}-{} is used by another program (found on {} / {family}: {}), so it cannot be held for this run",
+            busy.port, range.0, range.1, busy.address, busy.detail
         ),
     )
 }
@@ -290,7 +354,7 @@ async fn secure_range_retrying(
                 attempt += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            Err(busy) => return Err(range_busy(busy.port, &busy.detail)),
+            Err(busy) => return Err(range_busy(&busy, (a, b))),
         }
     }
 }
@@ -373,12 +437,17 @@ mod tests {
         serde_json::to_string(&windows_net_probe::good_report()).unwrap()
     }
 
+    type Reply = Box<dyn Fn(&ProbeArgs) -> Result<String> + Send + Sync>;
+
     struct Fake {
         calls: AtomicUsize,
-        reply: Box<dyn Fn(u16, u16) -> Result<String> + Send + Sync>,
+        reply: Reply,
     }
     impl Fake {
         fn new(reply: impl Fn(u16, u16) -> Result<String> + Send + Sync + 'static) -> Self {
+            Self::with_args(move |args| reply(args.proxy_port, args.decoy_v4))
+        }
+        fn with_args(reply: impl Fn(&ProbeArgs) -> Result<String> + Send + Sync + 'static) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
                 reply: Box::new(reply),
@@ -392,7 +461,7 @@ mod tests {
     impl ProbeRunner for Fake {
         async fn run(&self, _exe: &Path, args: &ProbeArgs, _keep: RunKeep) -> Result<String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            (self.reply)(args.proxy_port, args.decoy_v4)
+            (self.reply)(args)
         }
     }
 
@@ -818,6 +887,29 @@ mod tests {
         assert!(hold.is_some());
     }
 
+    #[test]
+    fn the_range_refusal_names_port_range_and_address_family() {
+        let v4 = net_proxy::RangeBusy {
+            port: 47825,
+            address: "127.0.0.1".into(),
+            detail: "access denied".into(),
+        };
+        let message = range_busy(&v4, (47820, 47830)).message;
+        for part in ["47825", "47820-47830", "127.0.0.1", "IPv4", "access denied"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        let v6 = net_proxy::RangeBusy {
+            port: 47826,
+            address: "[::]".into(),
+            detail: "in use".into(),
+        };
+        let message = range_busy(&v6, (47820, 47830)).message;
+        for part in ["47826", "[::]", "IPv6"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert_eq!(range_busy(&v6, (1, 2)).code, "network_range_busy");
+    }
+
     #[tokio::test]
     async fn a_foreign_listener_on_a_range_port_refuses_the_run() {
         let _ranges = RANGES.lock().await;
@@ -924,6 +1016,115 @@ mod tests {
         let (proxy, decoy) = seen.lock().unwrap().unwrap();
         assert!((ports.start..=ports.end).contains(&proxy));
         assert!(!(ports.start..=ports.end).contains(&decoy));
+    }
+
+    /// Sends `datagram` to a UDP decoy of the probe, as a leaking sandbox would.
+    fn send_udp(port: u16, datagram: &[u8]) {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        socket.send_to(datagram, ("127.0.0.1", port)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_token_datagram_at_a_udp_decoy_fails_the_check_and_other_datagrams_do_not() {
+        let _ranges = RANGES.lock().await;
+        let a = access();
+        let allow = allow(&["github.com"]);
+        let check = |fake: Fake| {
+            let (a, allow) = (a.clone(), allow.clone());
+            async move {
+                let cache = ProbeCache::default();
+                let plan = prepare(&a, "u", &allow, ws(), &fake, &cache).await;
+                reason(&plan).map(|(_, text)| text)
+            }
+        };
+        // The probe says "blocked" everywhere, but the token reached the loopback UDP decoy.
+        let text = check(Fake::with_args(|args| {
+            assert!(args.udp_v4 != 0 && !args.token.is_empty());
+            send_udp(args.udp_v4, args.token.as_bytes());
+            Ok(good())
+        }))
+        .await;
+        let text = text.expect("a leaked datagram must fail the check");
+        assert!(
+            text.contains("UDP datagram from inside the sandbox reached a host decoy"),
+            "{text}"
+        );
+        assert!(text.contains("no network"), "{text}");
+        // The token may be wrapped in other bytes.
+        let text = check(Fake::with_args(|args| {
+            send_udp(args.udp_v4, format!("xx{}yy", args.token).as_bytes());
+            Ok(good())
+        }))
+        .await;
+        assert!(text.is_some());
+        // The same traffic without the token (any other local program) is ignored.
+        let text = check(Fake::with_args(|args| {
+            send_udp(args.udp_v4, b"someone else");
+            send_udp(args.udp_v4, &args.token.as_bytes()[..args.token.len() - 1]);
+            Ok(good())
+        }))
+        .await;
+        assert!(text.is_none(), "{text:?}");
+        // The IPv6 decoy and the host-address decoy observe too (when the host has them).
+        let text = check(Fake::with_args(|args| {
+            if args.udp_v6 != 0 {
+                let socket = std::net::UdpSocket::bind(("::1", 0)).unwrap();
+                socket
+                    .send_to(args.token.as_bytes(), ("::1", args.udp_v6))
+                    .unwrap();
+            }
+            if let (Some(ip), true) = (args.host_ip, args.udp_host != 0) {
+                let socket = std::net::UdpSocket::bind((ip, 0)).unwrap();
+                socket
+                    .send_to(args.token.as_bytes(), (ip, args.udp_host))
+                    .unwrap();
+            }
+            Ok(good())
+        }))
+        .await;
+        let sent_any =
+            std::net::UdpSocket::bind(("::1", 0)).is_ok() || super::own_address().is_some();
+        assert_eq!(text.is_some(), sent_any, "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn the_udp_decoys_and_the_token_are_fresh_and_outside_the_proxy_range() {
+        let _ranges = RANGES.lock().await;
+        let a = access();
+        let NetworkAccess::Proxy { ports, .. } = a.clone() else {
+            unreachable!()
+        };
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        for run in 0..2 {
+            let sink = seen.clone();
+            let fake = Fake::with_args(move |args| {
+                sink.lock().unwrap().push(args.clone());
+                Ok(good())
+            });
+            let plan = prepare(
+                &a,
+                &format!("fresh{run}"),
+                &allow(&["github.com"]),
+                ws(),
+                &fake,
+                &ProbeCache::default(),
+            )
+            .await;
+            assert!(matches!(plan, Plan::On(_)));
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for args in seen.iter() {
+            assert!(args.udp_v4 != 0);
+            for port in [args.udp_v4, args.udp_v6, args.udp_host] {
+                assert!(!(ports.start..=ports.end).contains(&port), "{port}");
+            }
+            assert_eq!(args.token.len(), 32);
+            assert!(args.token.bytes().all(|b| b.is_ascii_hexdigit()));
+            // What the host passes always parses on the probe side.
+            assert_eq!(ProbeArgs::parse(&args.to_argv()[1..]).as_ref(), Some(args));
+        }
+        assert_ne!(seen[0].token, seen[1].token);
     }
 
     #[tokio::test]

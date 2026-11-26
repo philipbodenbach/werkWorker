@@ -156,6 +156,7 @@ impl Env for FakeEnv {
 
 fn status(healthy: bool) -> Status {
     Status {
+        kept_workspace: None,
         attachments: vec![],
         orphans: vec![],
         configured: true,
@@ -748,6 +749,37 @@ async fn remove_defaults_to_keeping_the_workspace_and_passes_the_toggle_to_the_p
 }
 
 #[test]
+fn remove_workspace_flags_preselect_the_answer_and_lock_the_checkbox() {
+    let (_dir, plan) = remove_plan();
+    let mut remove =
+        RemoveWizard::new(plan.clone(), PathBuf::from("x.exe")).with_workspace_choice(Some(true));
+    assert!(remove.plan.remove_workspace);
+    remove.update(key(KeyCode::Char('w')));
+    assert!(
+        remove.plan.remove_workspace,
+        "a given flag cannot be toggled"
+    );
+    remove.update(key(KeyCode::Enter));
+    let effects = remove.update(key(KeyCode::Enter));
+    let Some(Effect::Elevate(job)) = effects.first() else {
+        panic!("no elevation requested")
+    };
+    assert!(job.args.iter().any(|a| a == "--remove-workspace"));
+    let mut keep =
+        RemoveWizard::new(plan.clone(), PathBuf::from("x.exe")).with_workspace_choice(Some(false));
+    keep.update(key(KeyCode::Char('w')));
+    assert!(!keep.plan.remove_workspace);
+    let rows = keep.rows();
+    assert!(
+        rows.iter().any(|row| row.1[2].contains("--keep-workspace")),
+        "{rows:?}"
+    );
+    let mut ask = RemoveWizard::new(plan, PathBuf::from("x.exe")).with_workspace_choice(None);
+    ask.update(key(KeyCode::Char('w')));
+    assert!(ask.plan.remove_workspace, "no flag: the question stays");
+}
+
+#[test]
 fn remove_with_workspace_ticked_asks_for_deletion_and_reports() {
     let (_dir, plan) = remove_plan();
     let mut wizard = RemoveWizard::new(plan, PathBuf::from("x.exe"));
@@ -880,6 +912,16 @@ fn status_view_for_an_unprovisioned_machine() {
     let mut view = StatusView::with(empty);
     let screen = render(&mut view, 100, 24);
     assert!(screen.contains("Not provisioned"), "{screen}");
+    // Closing leaves a short text summary in the scrollback.
+    let effects = view.update(key(KeyCode::Char('q')));
+    let Some(Effect::Quit(quit)) = effects.first() else {
+        panic!("q must quit")
+    };
+    let message = quit.message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains("provisioned: no") && message.contains("Next step"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -911,6 +953,7 @@ fn folder_plan(attach: bool) -> FolderPlan {
                 secret: true,
             },
         ],
+        ancestors: vec![PathBuf::from(r"C:\Users\me\code")],
         warnings: vec!["The git repository has 3 uncommitted change(s).".into()],
         git_dirty: Some(3),
         state: attach.then_some(String::new()).or(Some("attached".into())),
@@ -937,6 +980,8 @@ fn attach_wizard_reviews_warns_confirms_and_elevates_once() {
     }
     let wide = render(&mut wizard, 140, 30);
     for needle in [
+        "Parent folders",
+        r"C:\Users\me\code",
         "Write-denied",
         ".git",
         "Secret files",
@@ -1001,6 +1046,7 @@ fn detach_wizard_and_failures_never_claim_success() {
         "Will be restored",
         "original permissions",
         "Ownership",
+        "Parent folders",
     ] {
         assert!(screen.contains(needle), "missing {needle}\n{screen}");
     }

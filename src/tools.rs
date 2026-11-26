@@ -580,11 +580,7 @@ impl Tool for Builtin {
                     // never enters the result a model sees or a stored session. Only an opaque note id
                     // does; the local console looks the hosts up. The reason an approved network was not
                     // offered is host-written text and may be shown.
-                    if let Some(id) = crate::runtime::attach_notes::stash(&output.attachment_notes) { result["attach_note"] = json!(id); }
-                    if let Some(net) = &output.network {
-                        if let Some(id) = crate::runtime::network_notes::stash(&net.denied_hosts) { result["net_note"] = json!(id); }
-                        if let Some(reason) = &net.unavailable { result["net_unavailable"] = json!(reason); }
-                    }
+                    for (key, value) in output.local_notes() { result[key] = value; }
                     // A completed zero exit confirms execution. Cancellation can precede payload admission.
                     if output.exit_code == Some(0) && !output.timed_out && !output.cancelled {
                         result["executed"] = json!(true);

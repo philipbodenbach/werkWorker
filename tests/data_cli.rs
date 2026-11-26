@@ -302,6 +302,7 @@ async fn list_reports_every_kind_with_path_size_count_and_state() {
             "review-findings",
             "sandbox-cargo-cache",
             "fetch-work",
+            "sandbox-workspace",
             "backups",
             "temp"
         ]

@@ -26,6 +26,28 @@ class InstalledWorkloads(unittest.TestCase):
             cargo.touch()
             self.assertEqual(validator.provisioned_cargo(manifest), cargo.resolve())
 
+    def test_network_loopback_evidence_is_required_for_a_networked_provisioning(self):
+        loopback = "NATIVE_TREE_NETWORK_LOOPBACK_OK"
+        self.assertNotIn(loopback, validator.required_markers(None, False))
+        self.assertIn(loopback, validator.required_markers(None, True))
+        self.assertEqual(
+            validator.required_markers("network-loopback", True),
+            ["NATIVE_TREE_DIAGNOSTIC_ONLY_PASSED network-loopback", loopback])
+        self.assertEqual(validator.required_markers("dns", True),
+                         ["NATIVE_TREE_DIAGNOSTIC_ONLY_PASSED dns"])
+
+    def test_console_and_crash_cells_have_required_evidence(self):
+        full = validator.required_markers(None, False)
+        for marker in ("NATIVE_TREE_CONSOLE_GIT_OK", "NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK",
+                       "NATIVE_TREE_CONSOLE_HOST_OK"):
+            self.assertIn(marker, full)
+        for cell, marker in (("console-git", "NATIVE_TREE_CONSOLE_GIT_OK"),
+                             ("console-child", "NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK"),
+                             ("console-host", "NATIVE_TREE_CONSOLE_HOST_OK"),
+                             ("crash", "NATIVE_TREE_CRASH_SILENT_OK")):
+            self.assertEqual(validator.required_markers(cell, False),
+                             ["NATIVE_TREE_DIAGNOSTIC_ONLY_PASSED " + cell, marker])
+
     def test_list_receipt_is_bound_to_one_exact_request(self):
         turn = validator.tool_turn("process.run", {"argv": ["probe.exe", "--list"], "cwd": "fresh"})
         request = turn["deltas"][0]

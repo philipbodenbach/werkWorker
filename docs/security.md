@@ -209,6 +209,76 @@ a range port could receive sandbox traffic; the sandbox environment must point
 only at the bound port, and `reserve_range` holds the unused range ports (and
 fails if one is already taken). Unix sockets are created under a 0177 umask.
 
+The account filters match with an access check against the socket's token. The payload token is a
+lowbox, write-restricted token, so the blocks grant the account, ALL APPLICATION PACKAGES, ALL
+RESTRICTED APPLICATION PACKAGES and the (empty) writer group, and the proxy permits grant the
+account, exactly the manifest's package and the writer group. The normal pass always needs the
+account SID, so no other user's token matches. With the account SID alone the condition never
+matched the payload, and the loopback exemption of the network option opened every loopback port
+(TCP and UDP). The RPC block is effective for the payload only since this fix, so a re-provisioned
+sandbox needs requalification. Provisionings of earlier versions (manifest schema 7 or lower) are refused with
+`sandbox_reprovision_required` and must be re-created; see
+[provisioning](windows-process-tree-provisioning.md#what-the-filters-match).
+
+The resource-assignment permits of the network option match the account alone (network schema
+10). Schema 9 added TCP and local-port-0 conditions that never matched (the bind is classified
+with the already chosen port), so every bind and therefore every connect was blocked; provisionings
+of schema 9 are refused with `sandbox_reprovision_required` and must be re-created. Accepted
+residual: during a run the payload can bind TCP/UDP sockets to local ports. It still cannot
+listen, accept inbound or connect anywhere but loopback inside the proxy range, and the run holds
+the range ports before launch, so they cannot be squatted; the worst effect is occupying a free
+host port for at most the run's lifetime. The range is held (by the proxy in a networked run,
+otherwise by a deny-all holder) because the permits cover every port of the range: if another local
+program could take one, the sandbox could reach it; during a networked run `ww.exe` therefore
+listens on all ports of the range (default 47820-47829) on `127.0.0.1` and `::1`.
+
+The startup probe counts UDP as leaked only when it is observed. The host binds a UDP socket
+next to each TCP decoy (loopback IPv4, loopback IPv6, the host's own address; outside the proxy
+range) and the probe sends a datagram carrying a per-run random token to each; any datagram with
+the token that arrives, including during a short drain window after the probe exits, fails the
+check. The external UDP check is "open" only when a well-formed DNS answer (matching transaction
+id, QR bit set) arrives from 8.8.8.8:53 or [2606:4700:4700::1111]:53; a local `send()` that
+succeeds proves nothing, because for UDP the filter drops the datagram silently. Residual: an
+outbound-only datagram to a truly external address whose reply is blocked cannot be observed by
+the probe. The probe is a canary; the fence itself is the WFP filter set, which every launch
+verifies exactly against the manifest. The host decoys observe outbound UDP directly for loopback
+and the host's own address. Network schema 11 (filters identical to schema 10) carries the probe
+that does this (schema 15 since the git settings and crash mode below); provisionings of schema 10 are refused
+with `sandbox_reprovision_required` and must be re-created.
+
+### Git in an attached folder (parent entries, payload git settings)
+
+Git stats every component of the absolute path before it creates a directory below it, and the
+sandbox could not stat the parents of an attached folder. `ww sandbox attach` therefore adds one
+explicit, non-inheritable entry with exactly `FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE`
+to every directory strictly between the volume root and the attached folder, for the sandbox
+principals that lack it there (the AppContainer package; the sandbox account where its group
+memberships give it nothing, for example below `C:\Users\<host>`). What it exposes: the
+attributes and timestamps of those parent folders and the fact that they exist; no listing, no
+file names, no content, no permission reading, no write of any kind. The volume root is excluded
+on purpose: git skips it, and changing its DACL has the widest blast radius. The entry is shown in
+the attach preview before the administrator prompt, recorded in the journal before it is written,
+and removed on detach (also by `ww sandbox remove`) unless another attachment still records it.
+Nothing else on a parent changes: the entry is written through a handle on the exact directory
+(never propagated to children) after its identity was checked, and the original DACL comes back
+byte for byte.
+
+The host also passes the payload one `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`
+list (never a config file the payload could write): `credential.helper` empty (the copied Git's
+system config would otherwise start `git credential-manager` as an msys shell, which cannot run in
+the sandbox: an AppContainer may not create objects in the global namespace, so no msys `sh` or
+`bash` runs there), for an attached workspace `safe.directory` = that folder and that folder `/*`
+(not `*`, not other folders; the host-owned repository would otherwise be "dubious ownership"),
+and with the network option `http.sslBackend=openssl`. The runner accepts exactly this shape.
+`.git` stays write-denied for the sandbox; `safe.directory` only lets git read it. Schemas 14 and
+15 (the current ones) carry the runner that accepts these keys; provisionings of schema 8, 11, 12 and 13 are refused with
+`sandbox_reprovision_required` and must be re-created.
+
+Known limits: AppContainer processes may not create objects in `\BaseNamedObjects`, so msys
+(Git for Windows) `sh.exe` and `bash.exe` fail to start in the sandbox (`NtCreateDirectoryObject`,
+0xC0000022). Git hooks, `!` aliases and credential helpers that are shell scripts therefore do not
+run there; for the payload's git the host sets `credential.helper` empty.
+
 Error codes: `proxy_host_denied`, `proxy_private_address`, `proxy_auth_failed`,
 `proxy_limit`, `proxy_bind_failed`, `network_probe_failed`, `network_unavailable`
 (category `sandbox_denied_network`).
@@ -296,6 +366,70 @@ Expected result: among the checked targets only devices that Windows grants to E
 ALL APPLICATION PACKAGES (`\Device\KsecDD`, `\Device\Null`, `\Device\CNG`) should be listed.
 The workspace and the private temp are not targets of their own; they show up only if they
 are first-level folders of a volume root. Anything else in the list is a finding to review.
+
+Measured on one machine (live `ww sandbox doctor --audit`, 2026-11-25, provisioning schema 10; a
+measurement of that machine at that time, not a guarantee for any other): of 201 host objects
+checked, 3 were writable, `\Device\CNG`, `\Device\KsecDD` and `\Device\Null`, each granted by
+Everyone (`0x1201bf`) in the account and restricting-SID pass and by ALL APPLICATION PACKAGES in the
+AppContainer pass. 11 objects were not evaluated: access denied for `C:\Config.Msi`, `C:\found.001`,
+`C:\Recovery`, `System Volume Information` on each drive, `F:\Recovery` and `C:\Windows\Temp`;
+error 1168 for `\Device\ConDrv`; error 87 for `\Device\DeviceApi`. 2 links were not followed. The
+limits (4000 objects, 1000 first-level entries, 60 s) were not reached, so the result was not
+truncated.
+
+## Crash dialogs
+
+A crashing payload must not open an error box on the user's desktop. The payload runs on a
+private desktop, but the Windows hard-error box for an unhandled exception ("... stopped
+working", with an OK / debugger choice) lands on the interactive input desktop, where the user
+sees it, and the process blocks on it until the run times out.
+
+The decisive mechanism is the **error mode of the runner**: before it creates the payload it sets
+`SEM_NOGPFAULTERRORBOX` (together with `SEM_FAILCRITICALERRORS`) and never passes
+`CREATE_DEFAULT_ERROR_MODE`, so every payload process and its descendants inherit the mode and an
+unhandled exception ends the process with its exception code, silently. Live test, schema 13: a
+crashing `git.exe` (0xC0000008) ended the run within 5 s with no box when its parent had set the
+mode, and the box appeared with the old runner (mode 0x1 only).
+
+The process-tree Jobs (run Job and the one-process payload Job) also carry
+`JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`, and the host's Job checks and the launcher's Job
+check require it (a Job without it fails closed). This is defence in depth only: with that flag
+alone, on a machine with a JIT debugger registered (`AeDebug`), the live test still showed the
+box. No breakaway flag is added.
+
+Because the runner is copied into the provisioning at setup, provisionings of schema 12 and 13
+(runner without the mode) are refused with `sandbox_reprovision_required`; schemas 14 and 15 carry
+the new runner (which also gives the payload its own hidden console, see "Payload console" below).
+
+Residual risk: a payload can clear its own error mode (`SetErrorMode(0)`) and then crash on
+purpose, which can still show the box on the user's desktop. The dialog is a nuisance (the run is
+bounded by its timeout and is cancellable), not a boundary break: it exposes nothing and grants
+the payload nothing.
+
+## Payload console
+
+The payload tree has a console of its own. The runner creates the payload with
+`CREATE_NEW_CONSOLE` (never `DETACHED_PROCESS`) and `STARTF_USESHOWWINDOW` with `SW_HIDE`; its
+standard input, output and error stay the three authenticated stdio pipes. Every process the
+payload starts shares that one console instead of each getting an invisible console of its own.
+
+Why: a payload without a console hands every console program it starts without its own
+redirection (`cmd /c git ...`, `subprocess.run(["git", ...])`) a brand-new console whose handles
+become that program's standard handles. Its output never reached the captured pipes, and git for
+Windows died with `0xC0000008` on those fresh console handles under the AppContainer's strict
+handle checks. With the shared console, git works and the output of children started without
+redirection arrives in the captured stdout.
+
+Where it lives: the console window is created on the payload's private, noninteractive desktop
+only and hidden, so it never appears on the user's desktop. The console host (`conhost.exe`) that
+serves it is started inside the run's Job under the payload's token (the live cell `console-host`
+checks this) and is a Job member like any other process: it counts against the process limit (one
+slot, next to the trusted runner), the Job's kill-on-close and the cleanup confirmation end it,
+and the smallest valid limit is three (runner, payload, console host). At exactly three the
+payload may not create any child; every larger limit leaves `limit - 3` processes for
+descendants. The creation flags never include `CREATE_DEFAULT_ERROR_MODE`, so the silent error
+mode of the previous section is still inherited. Schemas 14 and 15 carry this runner; older
+provisionings are refused as described there.
 
 ## Win32k decision
 

@@ -263,18 +263,28 @@ pub struct RangeHold {
 #[derive(Debug)]
 pub struct RangeBusy {
     pub port: u16,
+    /// The address (and so the family) whose bind failed: `127.0.0.1`, `[::1]`, `0.0.0.0`
+    /// (a wildcard IPv4 listener) or `[::]` (a wildcard IPv6 listener).
+    pub address: String,
     pub detail: String,
 }
 
 /// Binds the placeholder listeners of one port: `Err` when the port is taken (a wildcard
 /// listener counts); IPv6 is skipped only when the host has no IPv6 loopback at all.
 fn reserve_port(port: u16) -> Result<Vec<std::net::TcpListener>, std::io::Error> {
-    refuse_wildcard_listener(port)?;
-    let mut held = vec![listen_std(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?];
-    match listen_std(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {
+    reserve_port_at(port).map_err(|(_, e)| e)
+}
+
+/// Like `reserve_port`, but a failure also names the address that could not be bound.
+fn reserve_port_at(port: u16) -> Result<Vec<std::net::TcpListener>, (SocketAddr, std::io::Error)> {
+    refuse_wildcard_listener_at(port)?;
+    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut held = vec![listen_std(v4).map_err(|e| (v4, e))?];
+    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    match listen_std(v6) {
         Ok(l) => held.push(l),
         Err(e) if ipv6_loopback_missing(&e) => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err((v6, e)),
     }
     Ok(held)
 }
@@ -285,11 +295,17 @@ fn reserve_port(port: u16) -> Result<Vec<std::net::TcpListener>, std::io::Error>
 /// range counts as taken. The probe only binds (never listens, so no firewall prompt and no
 /// moment of accepting LAN connections) and closes the socket again at once.
 fn refuse_wildcard_listener(port: u16) -> Result<(), std::io::Error> {
-    bind_exclusive(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
-    match bind_exclusive(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))) {
+    refuse_wildcard_listener_at(port).map_err(|(_, e)| e)
+}
+
+fn refuse_wildcard_listener_at(port: u16) -> Result<(), (SocketAddr, std::io::Error)> {
+    let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    bind_exclusive(v4).map_err(|e| (v4, e))?;
+    let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+    match bind_exclusive(v6) {
         Ok(_) => Ok(()),
         Err(e) if ipv6_loopback_missing(&e) => Ok(()),
-        Err(e) => Err(e),
+        Err(e) => Err((v6, e)),
     }
 }
 
@@ -321,8 +337,12 @@ fn spawn_placeholder(l: std::net::TcpListener, cancel: CancellationToken) -> std
 pub fn hold_range(a: u16, b: u16) -> Result<RangeHold, RangeBusy> {
     let mut sockets = Vec::new();
     for port in a..=b {
-        sockets.extend(reserve_port(port).map_err(|e| RangeBusy {
+        sockets.extend(reserve_port_at(port).map_err(|(addr, e)| RangeBusy {
             port,
+            address: match addr.ip() {
+                std::net::IpAddr::V4(ip) => ip.to_string(),
+                std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+            },
             detail: e.to_string(),
         })?);
     }

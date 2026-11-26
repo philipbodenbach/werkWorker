@@ -170,6 +170,11 @@ pub struct AttachJournal {
     /// that existed are not accepted at launch).
     #[serde(default)]
     pub dirs_delete_denied: bool,
+    /// Parent folders (strictly between the volume root and this folder) on which attach added
+    /// the metadata-only entry git needs (see `ancestors`); detach removes exactly these
+    /// (journals written before that existed have none and detach as before).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_grants: Vec<AncestorGrant>,
     pub phase: String,
     pub objects_total: u64,
     pub objects_done: u64,
@@ -1168,6 +1173,16 @@ enum Elevated {
     Detach,
 }
 
+/// A provisioning of an older schema cannot launch (its network filters did not cover the
+/// payload), so attaching a folder to it would only change user data for nothing. Detaching stays
+/// possible: removal and the user's rollback depend on it.
+fn require_attachable_schema(manifest: &ProvisionManifest, operation: Elevated) -> Result<()> {
+    if operation == Elevated::Attach && !schema_launches(manifest.schema_version) {
+        return Err(reprovision_required(manifest));
+    }
+    Ok(())
+}
+
 /// Only attach strictly needs SeRestorePrivilege (it gives new placeholders a foreign owner).
 /// Detach is the documented rollback and stays best effort: re-owning problems are reported
 /// per object instead of blocking it.
@@ -1331,6 +1346,8 @@ pub struct Context {
     pub locations: Locations,
     /// SDDL of the journal and manifest files (host-only).
     pub trusted_sddl: String,
+    /// Where attach may add parent-folder entries (never in unit tests unless they ask).
+    pub ancestors: AncestorScope,
     /// Keeps the provisioning root pinned for the operation.
     _pin: Option<Pinned>,
 }
@@ -1352,6 +1369,7 @@ impl Context {
             sids,
             locations,
             trusted_sddl,
+            ancestors: AncestorScope::Off,
             _pin: None,
         }
     }
@@ -1369,6 +1387,7 @@ impl Context {
                 "The provisioning is incomplete (provisioning.pending); attaching needs a finished setup",
             ));
         }
+        require_attachable_schema(&manifest, operation)?;
         Self::from_verified(pin, &manifest)
     }
 
@@ -1388,6 +1407,7 @@ impl Context {
             sids: SandboxSids::from_manifest(manifest),
             locations: Locations::from_manifest(manifest, &pin.path, host_profile),
             trusted_sddl: trusted_for(&manifest.host_sid),
+            ancestors: AncestorScope::All,
             _pin: Some(pin),
         })
     }
@@ -1454,7 +1474,9 @@ impl Context {
         let mut manifest: ProvisionManifest = serde_json::from_slice(&bytes)
             .map_err(|e| fail(format!("Invalid provisioning manifest: {e}")))?;
         change(&mut manifest);
-        manifest.schema_version = SCHEMA;
+        // Attachments need schema 6 at least; a newer schema (and with it the condition the
+        // network filters were installed with) is never lowered or raised here.
+        manifest.schema_version = manifest.schema_version.max(ATTACHMENT_SCHEMA);
         write_trusted(
             &path,
             &serde_json::to_vec_pretty(&manifest).map_err(|e| fail(e.to_string()))?,
@@ -1713,6 +1735,8 @@ pub struct AttachReport {
     pub label_skipped: u64,
     pub protected_deny: Vec<String>,
     pub deny_targets: Vec<String>,
+    /// Parent folders that carry the metadata-only entry for this folder (attached or shared).
+    pub ancestor_grants: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -2174,6 +2198,7 @@ pub fn attach_with(
                     .iter()
                     .map(|t| t.path.clone())
                     .collect(),
+                ancestor_grants: ancestor_paths(&journal.ancestor_grants),
                 warnings: vec!["Already attached; nothing was changed".into()],
             });
         }
@@ -2274,6 +2299,7 @@ pub fn attach_with(
                 prelabelled: Vec::new(),
                 ancestors_denied: false,
                 dirs_delete_denied: false,
+                ancestor_grants: Vec::new(),
                 phase: "journal".into(),
                 objects_total: preflight.objects(),
                 objects_done: 0,
@@ -2518,6 +2544,25 @@ pub fn attach_with(
         let file = open_object(&path, true)?;
         ensure_deny_flags(&file, 0, ANCESTOR_DENY, &ctx.sids)?;
     }
+    // 4b. The parent folders get the metadata-only entry git needs to create directories below
+    // them. Planned from the live permissions, journalled, then applied; a parent that cannot
+    // be changed only costs git inside the folder, so it is a warning and never fails the attach.
+    journal.phase = "ancestors".into();
+    let (planned, planning) =
+        ancestors::plan(ctx, &canonical, &journal.id, &journal.ancestor_grants, true);
+    warnings.extend(planning);
+    journal.ancestor_grants = planned;
+    ctx.write_journal(&journal)?;
+    crash_point("after_ancestor_plan")?;
+    if !journal.ancestor_grants.is_empty() {
+        progress("Granting the parent folders read-attributes access...");
+    }
+    let (in_place, failed) = ancestors::apply(&journal.ancestor_grants);
+    warnings.extend(failed);
+    if in_place != journal.ancestor_grants {
+        journal.ancestor_grants = in_place;
+        ctx.write_journal(&journal)?;
+    }
     // 5. Done: the journal says attached before the manifest does.
     journal.status = AttachmentState::Attached;
     journal.phase = "done".into();
@@ -2537,6 +2582,7 @@ pub fn attach_with(
         label_skipped: inherited.label_skipped,
         protected_deny,
         deny_targets: applied,
+        ancestor_grants: ancestor_paths(&journal.ancestor_grants),
         warnings,
     })
 }
@@ -2777,6 +2823,10 @@ pub struct DetachReport {
     /// Host-owned `.git`, `.husky`, `.vscode`, `.werkworker` or `.github\workflows` objects found
     /// without the sandbox deny entries (created after the attach, never protected): review them.
     pub unprotected_metadata: Vec<String>,
+    /// Parent folders whose metadata-only entry for this attachment was removed.
+    pub ancestors_removed: Vec<String>,
+    /// Parent folders whose entry stays because another attached folder still needs it.
+    pub ancestors_kept: Vec<String>,
     /// Everything that could not be restored exactly.
     pub problems: Vec<String>,
     pub journal_removed: bool,
@@ -2989,6 +3039,8 @@ fn detach_journal(ctx: &Context, journal: &mut AttachJournal) -> Result<DetachRe
         placeholders_removed: 0,
         left_sandbox_owned: 0,
         unprotected_metadata: Vec::new(),
+        ancestors_removed: Vec::new(),
+        ancestors_kept: Vec::new(),
         problems: Vec::new(),
         journal_removed: false,
     };
@@ -3252,6 +3304,12 @@ fn detach_journal(ctx: &Context, journal: &mut AttachJournal) -> Result<DetachRe
         drop(root_file);
         remove_placeholders(&resolved, journal, &mut report);
     }
+    // The parent folders' metadata-only entries go in every case (also when the folder itself
+    // is gone), except those another attachment still records.
+    let removal = ancestors::remove(ctx, journal);
+    report.ancestors_removed = ancestor_paths_of(&removal.removed);
+    report.ancestors_kept = ancestor_paths_of(&removal.kept);
+    report.problems.extend(removal.problems);
     // The findings file goes with the journal; what it still holds is said first.
     for finding in read_findings(&ctx.root, &journal.id) {
         report.problems.push(crate::runtime::attach_notes::sanitize_full(&format!(
@@ -4046,13 +4104,15 @@ fn run_unchecked(provisioning_root: &Path) -> bool {
 
 /// Attach and detach run only while no sandbox run of the provisioning is active: they hold
 /// its invocation lock (a launch holds it from before its pre-run scan until after its
-/// post-run scan, and a werkWorker session holds it for its lifetime). No lock file: no
-/// launch is possible either.
+/// post-run scan, and a werkWorker session holds it from its first sandboxed tool call
+/// until that tool call, and any background process it started, has finished and the
+/// workspace is released; an idle session that has made no sandboxed call holds nothing).
+/// No lock file: no launch is possible either.
 fn hold_invocation_lock(provisioning_root: &Path) -> Result<Option<File>> {
     let busy = || {
         WorkerError::new(
             "sandbox_busy",
-            "A sandbox run of this provisioning is active (or a werkWorker session holds the sandbox); attaching or detaching a folder waits until it is free. Close that session or wait for the run to finish, then try again",
+            "A sandbox run of this provisioning is active (a `ww run`, or a sandboxed tool call of a werkWorker session that is still running); attaching or detaching a folder waits until it is free. Wait for that run or tool call to finish (or stop it), then try again",
         )
     };
     const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -5186,6 +5246,8 @@ pub struct AttachPlan {
     pub path: PathBuf,
     pub preflight: Preflight,
     pub needs_confirmation: bool,
+    /// Parent folders that will get the metadata-only entry (read attributes and pass through).
+    pub ancestors: Vec<PathBuf>,
 }
 
 /// All checks that need no administrator rights, so mistakes are reported before UAC.
@@ -5229,10 +5291,24 @@ pub fn plan_attachment(
         (canonical, file)
     };
     let preflight = preflight_tree(&canonical, deny, on_progress)?;
+    // Read-only look at the parents' permissions (no administrator rights needed); a parent it
+    // cannot read is listed too, because the elevated step may still need to change it.
+    let mut scope_ctx = ctx;
+    scope_ctx.ancestors = AncestorScope::All;
+    let (planned, unreadable) = ancestors::plan(&scope_ctx, &canonical, "", &[], false);
+    let mut parents: Vec<PathBuf> = planned.into_iter().map(|g| g.path).collect();
+    parents.extend(unreadable.iter().filter_map(|w| {
+        ancestors::ancestor_dirs(&canonical)
+            .into_iter()
+            .find(|p| w.starts_with(&format!("{}: ", p.display())))
+    }));
+    parents.sort();
+    parents.dedup();
     Ok(AttachPlan {
         path: plain(&canonical),
         needs_confirmation: preflight.objects() > CONFIRM_OBJECTS,
         preflight,
+        ancestors: parents,
     })
 }
 
@@ -5259,8 +5335,22 @@ pub fn detach(provisioning_root: &Path, dir: &Path) -> Result<DetachReport> {
     detach_with(&ctx, dir)
 }
 
+#[path = "windows_attach_ancestors.rs"]
+pub mod ancestors;
 #[path = "windows_attach_scan.rs"]
 mod scan;
+use ancestors::{AncestorGrant, AncestorScope};
+
+fn ancestor_paths_of(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().map(|p| p.display().to_string()).collect()
+}
+
+fn ancestor_paths(grants: &[AncestorGrant]) -> Vec<String> {
+    grants
+        .iter()
+        .map(|g| g.path.display().to_string())
+        .collect()
+}
 
 #[cfg(test)]
 #[path = "windows_attach_tests.rs"]

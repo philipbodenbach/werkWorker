@@ -401,7 +401,12 @@ pub fn network_state(descriptor: &Value) -> NetworkState {
     if descriptor["backend"] == "windows-account-job-tree"
         && descriptor["network_enforcement"].is_string()
     {
-        return NetworkState::Blocked;
+        // A networked provisioning adds `network_proxy {hosts, ports}`: approved hosts are
+        // reachable through the local proxy, nothing else is.
+        return match descriptor["network_proxy"]["hosts"].as_u64() {
+            Some(hosts) if hosts > 0 => NetworkState::Proxy(hosts),
+            _ => NetworkState::Blocked,
+        };
     }
     NetworkState::Unknown
 }
@@ -532,7 +537,8 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
             ),
         };
         out.push_str(&text);
-        if contract["network_proxy"].is_object() && contract["network"] == false {
+        if contract["network_proxy"].is_object() && network_state(contract) == NetworkState::Blocked
+        {
             out.push_str(
                 "  A local proxy is set up for approved hosts (git, pip), but none is approved yet.\n  Approve one with: ww sandbox net allow <host>\n",
             );
@@ -714,6 +720,23 @@ pub fn boundary_line(sandbox: &Value) -> Option<String> {
     Some(parts.join(crate::cli_console::sep()))
 }
 
+/// The failed tool's own message (`data.message`: for example the busy proxy port of
+/// `network_range_busy`), cleaned for the console and bounded. It can carry text that came from
+/// outside (paths, OS errors), so control and format characters are removed first.
+pub fn tool_error_detail(data: &Value) -> Option<String> {
+    const MAX: usize = 400;
+    let text = crate::cli_sandbox_fetch::clean_text(data.get("message")?.as_str()?);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    Some(if text.chars().count() > MAX {
+        format!("{}...", text.chars().take(MAX).collect::<String>())
+    } else {
+        text
+    })
+}
+
 /// One line for `data.sandbox_receipt` (schema 1). Unknown schemas and missing receipts
 /// render nothing; absent optional fields are omitted.
 pub fn receipt_line(data: &Value) -> Option<String> {
@@ -796,7 +819,10 @@ fn receipt_line_with(
 const MAX_DENIED_SHOWN: usize = 16;
 
 /// `network: N allowed · M denied hosts`, only for a run that was offered the proxy. M counts
-/// the distinct denied hosts when the local list is present, otherwise denied connections.
+/// the distinct denied hosts when the local list is present. Without the list the receipt only
+/// has a count of denied connections (a denial the proxy could not attribute to a host, such as
+/// a request without the run's proxy credentials, is counted but never named, and the local list
+/// is lost with the process), so the line then says so instead of claiming hosts.
 fn network_part(
     data: &Value,
     hosts: &[werk_worker::runtime::network_notes::NoteHost],
@@ -804,7 +830,19 @@ fn network_part(
     let network = data["sandbox_receipt"].get("network")?;
     let allowed = network["allowed_connections"].as_u64()?;
     let denied = if hosts.is_empty() {
-        network["denied_connections"].as_u64()?
+        let connections = network["denied_connections"].as_u64()?;
+        if connections > 0 {
+            return Some(format!(
+                "network: {allowed} allowed{}{connections} denied {} (host names not recorded)",
+                crate::cli_console::sep(),
+                if connections == 1 {
+                    "connection"
+                } else {
+                    "connections"
+                }
+            ));
+        }
+        connections
     } else {
         hosts.len() as u64
     };
@@ -1192,6 +1230,21 @@ Use --verbose for identifiers or --json for the full report.
     }
 
     #[test]
+    fn doctor_explains_an_older_provisioning_with_the_reprovision_step() {
+        let report = json!({"schema_version":2,"capabilities":{
+            "files":{"available":true},
+            "process":{"implemented":true,"available":false,"probe_verified":false,
+                "error":{"code":"sandbox_reprovision_required",
+                    "message":"The sandbox was set up by an older version"}}},
+            "resource_limits":limits()});
+        let text = render_doctor(&report, &ctx("windows"), false);
+        assert!(text.contains("Sandbox must be set up again"), "{text}");
+        assert!(text.contains("[sandbox_reprovision_required]"), "{text}");
+        assert!(text.contains("ww sandbox remove"), "{text}");
+        assert!(text.contains("ww sandbox setup"), "{text}");
+    }
+
+    #[test]
     fn doctor_summary_lists_problems_with_next_steps() {
         let report = json!({"schema_version":2,"capabilities":{
             "files":{"available":true},
@@ -1512,10 +1565,38 @@ Use --verbose for identifiers or --json for the full report.
         let line = receipt_line(&base).unwrap();
         assert!(line.starts_with("sandbox: process tree"), "{line}");
         assert!(line.contains("network: 3 allowed"), "{line}");
-        assert!(line.contains("2 denied hosts"), "{line}");
+        // No local list: the count is of connections and the line says the names are unknown.
+        assert!(
+            line.contains("2 denied connections (host names not recorded)"),
+            "{line}"
+        );
+        assert!(!line.contains("denied hosts"), "{line}");
         assert!(
             !line.contains('\n'),
             "no local notes without host names: {line}"
+        );
+        let one = json!({"sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
+            "network":{"allowed_connections":1,"denied_connections":1}}});
+        assert!(
+            receipt_line(&one)
+                .unwrap()
+                .contains("1 allowed \u{b7} 1 denied connection (host names not recorded)"),
+        );
+        // Nothing denied: no claim about names at all.
+        let none = json!({"sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
+            "network":{"allowed_connections":4,"denied_connections":0}}});
+        let line = receipt_line(&none).unwrap();
+        assert!(
+            line.contains("0 denied hosts") && !line.contains("not recorded"),
+            "{line}"
+        );
+        // A note id this process no longer holds is the same case.
+        let mut gone = base.clone();
+        gone["net_note"] = json!("forgotten");
+        assert!(
+            receipt_line(&gone)
+                .unwrap()
+                .contains("host names not recorded")
         );
         // The local list wins for the number of hosts and adds the way to approve one.
         let mut with_hosts = base.clone();
@@ -1631,6 +1712,31 @@ Use --verbose for identifiers or --json for the full report.
         let text = render_doctor(&report, &DoctorContext::default(), false);
         assert!(text.contains("Blocked for programs"), "{text}");
         assert!(text.contains("ww sandbox net allow <host>"), "{text}");
+    }
+
+    #[test]
+    fn real_networked_descriptor_has_no_network_field() {
+        let tree = |hosts: u64| {
+            json!({"backend":"windows-account-job-tree","version":4,
+            "network_enforcement":"zero-capability AppContainer with account-scoped WFP filters",
+            "network_proxy":{"hosts":hosts,"ports":"47820-47829"},"effective_process_limit":64})
+        };
+        assert_eq!(network_state(&tree(3)), NetworkState::Proxy(3));
+        assert_eq!(network_state(&tree(0)), NetworkState::Blocked);
+        let doctor = |hosts| {
+            let report = json!({"capabilities":{"files":{"available":true},
+                "process":{"available":true,"contract":tree(hosts)}},"resource_limits":limits()});
+            render_doctor(&report, &ctx("windows"), false)
+        };
+        let text = doctor(3);
+        assert!(
+            text.contains("only approved hosts through the local proxy (3 hosts approved)"),
+            "{text}"
+        );
+        assert!(!text.contains("Blocked for programs"), "{text}");
+        let text = doctor(0);
+        assert!(text.contains("Blocked for programs"), "{text}");
+        assert!(text.contains("none is approved yet"), "{text}");
     }
 
     #[test]

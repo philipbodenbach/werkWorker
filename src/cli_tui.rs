@@ -52,10 +52,14 @@ fn tool_result_label(result: &ToolResult) -> String {
     match result.error_code.as_deref() {
         Some(code) => {
             let guide = error_guide::guide(code);
-            if guide.known {
+            let label = if guide.known {
                 format!("{label}: {} - {} [{code}]", guide.title, guide.next_step)
             } else {
                 format!("{label} [{code}]")
+            };
+            match crate::cli_sandbox::tool_error_detail(&result.data) {
+                Some(detail) => format!("{label} Detail: {detail}"),
+                None => label,
             }
         }
         None => label,
@@ -3264,6 +3268,17 @@ mod tests {
         );
         failed.error_code = Some(String::from("not_a_known_code"));
         assert_eq!(tool_result_label(&failed), "Failed [not_a_known_code]");
+        failed.error_code = Some("network_range_busy".into());
+        failed.data =
+            serde_json::json!({"message": "Port 47825 of the sandbox proxy range 1-2 is used"});
+        assert!(
+            tool_result_label(&failed).ends_with(
+                "[network_range_busy] Detail: Port 47825 of the sandbox proxy range 1-2 is used"
+            ),
+            "{}",
+            tool_result_label(&failed)
+        );
+        failed.data = serde_json::json!({"passed":true});
         failed.error_code = Some("path_denied".into());
         assert!(
             tool_result_label(&failed)

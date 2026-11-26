@@ -181,6 +181,19 @@ fn read_bounded(handle: &OwnedHandle, host: &OwnedHandle, limit: usize) -> Resul
         bytes.extend_from_slice(&chunk[..read as usize]);
     }
 }
+/// Limit flags the launcher's Job must carry. `DIE_ON_UNHANDLED_EXCEPTION` is required
+/// so a Job without it (crash dialogs possible) fails closed.
+fn required_flags() -> u32 {
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY
+        | JOB_OBJECT_LIMIT_JOB_TIME
+}
+fn flags_acceptable(flags: u32) -> bool {
+    flags & required_flags() == required_flags()
+        && flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) == 0
+}
 fn contained() -> Result<()> {
     let mut member = 0;
     if unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut member) } == 0 || member == 0 {
@@ -201,15 +214,9 @@ fn contained() -> Result<()> {
     {
         return Err(failure("Read trusted launcher Job limits"));
     }
-    let required = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_JOB_MEMORY
-        | JOB_OBJECT_LIMIT_JOB_TIME;
-    if info.BasicLimitInformation.LimitFlags & required != required
-        || info.BasicLimitInformation.LimitFlags
-            & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
-            != 0
-        || info.BasicLimitInformation.ActiveProcessLimit < 2
+    if !flags_acceptable(info.BasicLimitInformation.LimitFlags)
+        || info.BasicLimitInformation.ActiveProcessLimit
+            < super::windows_tree_runner::MIN_PROCESS_LIMIT as u32
         || info.BasicLimitInformation.PerJobUserTimeLimit <= 0
         || info.JobMemoryLimit == 0
     {
@@ -461,5 +468,20 @@ pub(super) fn main() -> i32 {
     match execute() {
         Ok(()) => 0,
         Err(_) => 125,
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    #[test]
+    fn launcher_job_requires_die_on_unhandled_exception() {
+        let ok = required_flags();
+        assert!(flags_acceptable(ok));
+        assert!(!flags_acceptable(
+            ok & !JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+        ));
+        assert!(!flags_acceptable(ok | JOB_OBJECT_LIMIT_BREAKAWAY_OK));
     }
 }

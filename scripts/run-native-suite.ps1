@@ -160,4 +160,8 @@ try {
     } finally { $Stream.Dispose() }
 }
 Write-Host "Native suite: $($Result.status) in $($Result.duration_seconds) s. Result: $ResultFile"
+if ($Result.Contains('totals')) {
+    # The host-crash case leaves a synthetic unfinished-run receipt (incomplete-run.json) by design.
+    Write-Host 'The sandbox now needs `ww sandbox remove` and `ww sandbox setup` (the host-crash case of the suite leaves a synthetic unfinished-run receipt; `ww sandbox doctor` shows cleanup_required until then).'
+}
 if ($Result.status -ne 'PASS') { exit 1 }

@@ -104,6 +104,9 @@ pub enum DataKind {
     SandboxCargoCache,
     /// Leftover work folders of `ww sandbox fetch` (`%LOCALAPPDATA%\werkWorker\fetch`).
     FetchWork,
+    /// The default sandbox workspace folder that `ww sandbox remove` kept
+    /// (`%USERPROFILE%\werkworker-workspace`) while no sandbox is set up.
+    SandboxWorkspace,
     /// Saved program versions (`ww cache`).
     Backups,
     /// Temporary files (`ww tmp`).
@@ -113,7 +116,7 @@ pub enum DataKind {
 }
 
 impl DataKind {
-    const LISTED: [DataKind; 18] = [
+    const LISTED: [DataKind; 19] = [
         DataKind::Store,
         DataKind::Artifacts,
         DataKind::Config,
@@ -130,6 +133,7 @@ impl DataKind {
         DataKind::ReviewFindings,
         DataKind::SandboxCargoCache,
         DataKind::FetchWork,
+        DataKind::SandboxWorkspace,
         DataKind::Backups,
         DataKind::Temp,
     ];
@@ -166,6 +170,7 @@ impl DataKind {
             DataKind::ReviewFindings => "review-findings",
             DataKind::SandboxCargoCache => "sandbox-cargo-cache",
             DataKind::FetchWork => "fetch-work",
+            DataKind::SandboxWorkspace => "sandbox-workspace",
             DataKind::Backups => "backups",
             DataKind::Temp => "temp",
             DataKind::All => "all",
@@ -208,6 +213,9 @@ impl DataKind {
             DataKind::SandboxCargoCache => {
                 "ww data purge --kind sandbox-cargo-cache --all (the sandbox stays set up; refill with `ww sandbox fetch`)"
             }
+            DataKind::SandboxWorkspace => {
+                "ww data purge --kind sandbox-workspace --all (only an empty folder; one with files is yours: delete it yourself)"
+            }
             DataKind::Backups => "ww cache purge --all --kind backup",
             DataKind::Temp => "ww tmp purge --all",
             DataKind::All => "",
@@ -233,6 +241,8 @@ pub struct Locations {
     pub temp_dir: Option<PathBuf>,
     /// Windows: `%LOCALAPPDATA%\werkWorker\fetch`, the work root of `ww sandbox fetch`.
     pub fetch_dir: Option<PathBuf>,
+    /// Windows: `%USERPROFILE%\werkworker-workspace`, the workspace `ww sandbox setup` creates.
+    pub default_workspace: Option<PathBuf>,
 }
 
 impl Locations {
@@ -270,6 +280,13 @@ impl Locations {
             state_home: cli_cleanup::state_home().ok(),
             temp_dir: Some(std::env::temp_dir()),
             fetch_dir: cfg!(windows).then(crate::cli_sandbox_fetch::default_fetch_root),
+            default_workspace: cfg!(windows)
+                .then(|| {
+                    std::env::var_os("USERPROFILE")
+                        .filter(|v| !v.is_empty())
+                        .map(|p| PathBuf::from(p).join("werkworker-workspace"))
+                })
+                .flatten(),
         }
     }
     fn store_dir(&self) -> Option<&Path> {
@@ -648,6 +665,7 @@ impl Collector<'_> {
             DataKind::ReviewFindings => self.review_findings(),
             DataKind::SandboxCargoCache => self.sandbox_cargo_cache(),
             DataKind::FetchWork => self.fetch_work(),
+            DataKind::SandboxWorkspace => self.sandbox_workspace(),
             DataKind::Backups => self.summary(kind, true),
             DataKind::Temp => self.summary(kind, false),
             DataKind::All => unreachable!("expanded before collection"),
@@ -1217,6 +1235,50 @@ impl Collector<'_> {
         self.report(kind, Some(dir), entries)
     }
 
+    /// The default workspace folder left behind by `ww sandbox remove` (which keeps the
+    /// workspace unless asked). Listed only while no sandbox uses it. Only an EMPTY folder is
+    /// purgeable; one with files is the user's data and gets an instruction instead.
+    fn sandbox_workspace(&self) -> KindReport {
+        let kind = DataKind::SandboxWorkspace;
+        let Some(dir) = self.loc.default_workspace.clone() else {
+            return self.report(kind, None, vec![]);
+        };
+        let Some((root, path)) = anchored(&dir) else {
+            return self.report(kind, Some(dir), vec![]);
+        };
+        if fs::symlink_metadata(&path).is_err() {
+            return self.report(kind, Some(dir), vec![]);
+        }
+        // The workspace of an existing provisioning is part of that sandbox (`windows-tree`).
+        let in_use = self
+            .loc
+            .host_config()
+            .is_some_and(|config| workspace_in_use(&config, &path));
+        if in_use {
+            return self.report(kind, Some(dir), vec![]);
+        }
+        let (members, problem) = children(&path);
+        let mut item = self.item(kind, &root, path.clone(), "kept", None);
+        let linked = plain_directory(&path).err().map(|e| e.to_string());
+        let problem = problem.or(linked);
+        let empty = members.is_empty() && problem.is_none() && item.protected.is_none();
+        item.detail = Some(if empty {
+            "empty workspace folder kept by `ww sandbox remove`; the next `ww sandbox setup` needs it gone or another `--workspace`; purge it with `ww data purge --kind sandbox-workspace --all`".to_owned()
+        } else {
+            format!(
+                "workspace folder kept by `ww sandbox remove`; it holds your files, so nothing deletes it for you. Move or delete it yourself, or set up with `ww sandbox setup --workspace <new folder>` ({} in {} files)",
+                human_size(item.bytes),
+                item.files
+            )
+        });
+        if !empty && item.protected.is_none() {
+            item.protected = Some(problem.unwrap_or_else(|| {
+                "Listed only: the folder holds your files; delete it yourself".to_owned()
+            }));
+        }
+        self.report(kind, Some(path), vec![item])
+    }
+
     /// The sandbox's private cargo home: its contents are the entry; the folder stays.
     fn sandbox_cargo_cache(&self) -> KindReport {
         let kind = DataKind::SandboxCargoCache;
@@ -1327,6 +1389,33 @@ impl Collector<'_> {
 }
 
 /// Informational read of `native-sandbox.json` (the host loads it with full trust checks).
+/// Whether the saved sandbox settings use `path` as the provisioned workspace. Fails closed:
+/// a settings file or a provisioning manifest that exists but cannot be read or parsed counts
+/// as "in use" (the folder is then neither listed nor purged), because the sandbox may still
+/// need it. Paths compare canonically and case-insensitively (Windows paths are).
+fn workspace_in_use(host_config: &Path, path: &Path) -> bool {
+    if fs::symlink_metadata(host_config).is_err() {
+        return false;
+    }
+    let Ok(config) = read_host_config(host_config) else {
+        return true;
+    };
+    let Some(tree) = &config.windows_process_tree else {
+        return false;
+    };
+    if fs::symlink_metadata(&tree.provisioning).is_err() {
+        return false;
+    }
+    let Some(workspace) = provisioned_workspace(&config) else {
+        return true;
+    };
+    let key = |p: &Path| {
+        let canonical = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        plain(canonical).to_string_lossy().to_lowercase()
+    };
+    key(&workspace) == key(path)
+}
+
 fn read_host_config(path: &Path) -> std::result::Result<HostConfig, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() > 16_384 {
@@ -1384,7 +1473,7 @@ fn acquire_sandbox_lock(loc: &Locations) -> Result<Option<File>> {
     let busy = || {
         WorkerError::new(
             "sandbox_busy",
-            "A sandbox run or `ww sandbox fetch` is active; the sandbox cargo cache is not emptied while it is in use.",
+            "A sandbox run, a sandboxed tool call of a werkWorker session, or `ww sandbox fetch` is active; the sandbox cargo cache is not emptied while it is in use.",
         )
     };
     match OpenOptions::new()
@@ -1691,7 +1780,12 @@ fn purge_item(item: &mut Item, dry_run: bool, report: &mut PurgeReport) -> Strin
     }
     let mut failure = None;
     for member in item.members.clone() {
-        match remove_tree(&item.root, &member) {
+        let removed = if item.kind == DataKind::SandboxWorkspace {
+            remove_empty_workspace(&member)
+        } else {
+            remove_tree(&item.root, &member)
+        };
+        match removed {
             Ok(()) => report.removed.push(member),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -1708,6 +1802,52 @@ fn purge_item(item: &mut Item, dry_run: bool, report: &mut PurgeReport) -> Strin
             format!("failed: {message}")
         }
     }
+}
+
+/// A plain directory: not a symbolic link, junction or other reparse point, not a file.
+fn plain_directory(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let link = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let link = meta.file_type().is_symlink();
+    if link || !meta.is_dir() {
+        return Err(io::Error::other(
+            "it is a link or not a folder; nothing was removed",
+        ));
+    }
+    Ok(())
+}
+
+/// The kept workspace is the user's folder: it is checked again right before the delete and
+/// removed with `remove_dir` only, which fails on any content. Never recursive.
+fn remove_empty_workspace(path: &Path) -> io::Result<()> {
+    let refuse = |why: String| {
+        io::Error::other(werk_worker::error_guide::render_error(&WorkerError::new(
+            "data_workspace_not_empty",
+            why,
+        )))
+    };
+    plain_directory(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            e
+        } else {
+            refuse(format!("{}: {e}", path.display()))
+        }
+    })?;
+    fs::remove_dir(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            e
+        } else {
+            refuse(format!(
+                "{} is not empty or cannot be removed as an empty folder ({e}); nothing was deleted",
+                path.display()
+            ))
+        }
+    })
 }
 
 /// Remove directories this tool created once they are empty. Anything else in them is
@@ -2093,6 +2233,241 @@ mod tests {
             .await
             .unwrap();
         assert!(!fetch.exists() && !base.join("werkWorker").exists());
+    }
+
+    #[tokio::test]
+    async fn kept_default_workspace_is_listed_and_only_an_empty_one_is_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let workspace = base.join("werkworker-workspace");
+        let loc = Locations {
+            default_workspace: Some(workspace.clone()),
+            ..Default::default()
+        };
+        let list = |loc: &Locations| {
+            let loc = loc.clone();
+            async move {
+                collect_all(&loc, Some(DataKind::SandboxWorkspace))
+                    .await
+                    .into_iter()
+                    .find(|r| r.kind == DataKind::SandboxWorkspace)
+                    .unwrap()
+            }
+        };
+        assert_eq!(DataKind::SandboxWorkspace.name(), "sandbox-workspace");
+        assert_eq!(list(&loc).await.items, 0, "nothing kept, nothing listed");
+        let selector = Selector {
+            id: None,
+            all: true,
+            expired: false,
+            orphaned: false,
+        };
+        // A folder with files is listed with the instruction but never deleted.
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("notes.txt"), "mine").unwrap();
+        let report = list(&loc).await;
+        assert_eq!(report.items, 1);
+        assert!(report.entries[0].protected.is_some());
+        assert!(
+            report.entries[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("--workspace"),
+            "{:?}",
+            report.entries[0].detail
+        );
+        run_purge(&loc, DataKind::SandboxWorkspace, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(workspace.join("notes.txt").exists());
+        // `--kind all` never touches it, even when empty.
+        fs::remove_file(workspace.join("notes.txt")).unwrap();
+        run_purge(&loc, DataKind::All, &selector, true, false)
+            .await
+            .unwrap();
+        assert!(workspace.exists());
+        // Empty: a dry run keeps it, the explicit purge removes it.
+        let dry = run_purge(&loc, DataKind::SandboxWorkspace, &selector, false, true)
+            .await
+            .unwrap();
+        assert!(dry.removed.is_empty() && workspace.exists());
+        let real = run_purge(&loc, DataKind::SandboxWorkspace, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(real.errors.is_empty(), "{:?}", real.errors);
+        assert!(!workspace.exists());
+    }
+
+    fn workspace_fixture() -> (tempfile::TempDir, PathBuf, Locations) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let workspace = base.join("werkworker-workspace");
+        let loc = Locations {
+            default_workspace: Some(workspace.clone()),
+            config_dir: Some(base.join("cfg/werkworker")),
+            ..Default::default()
+        };
+        (dir, workspace, loc)
+    }
+
+    async fn workspace_entry(loc: &Locations) -> Option<Item> {
+        collect_all(loc, Some(DataKind::SandboxWorkspace))
+            .await
+            .into_iter()
+            .find(|r| r.kind == DataKind::SandboxWorkspace)
+            .and_then(|r| r.entries.into_iter().next())
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_after_listing_is_never_deleted_by_the_workspace_purge() {
+        let (_dir, workspace, loc) = workspace_fixture();
+        fs::create_dir_all(&workspace).unwrap();
+        let mut item = workspace_entry(&loc).await.unwrap();
+        assert!(item.protected.is_none(), "empty at listing time");
+        // A setup (or the user) fills it before the delete happens.
+        fs::write(workspace.join("late.txt"), "mine").unwrap();
+        let mut report = PurgeReport::default();
+        let action = purge_item(&mut item, false, &mut report);
+        assert!(action.starts_with("failed"), "{action}");
+        assert!(action.contains("Workspace folder not removed"), "{action}");
+        assert!(workspace.join("late.txt").exists());
+        assert!(report.removed.is_empty() && !report.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_link_at_the_workspace_path_is_refused_and_its_target_untouched() {
+        let (dir, workspace, loc) = workspace_fixture();
+        let target = fs::canonicalize(dir.path()).unwrap().join("target_dir");
+        fs::create_dir_all(&target).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&workspace)
+                .arg(&target)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&target, &workspace).unwrap();
+        // Listed, but protected: never purgeable.
+        let mut item = workspace_entry(&loc).await.unwrap();
+        assert!(item.protected.is_some(), "{}", item.state);
+        let selector = Selector {
+            id: None,
+            all: true,
+            expired: false,
+            orphaned: false,
+        };
+        run_purge(&loc, DataKind::SandboxWorkspace, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(target.exists() && fs::symlink_metadata(&workspace).is_ok());
+        // Even when the entry is forced through, the delete itself refuses a link.
+        item.protected = None;
+        let mut report = PurgeReport::default();
+        let action = purge_item(&mut item, false, &mut report);
+        assert!(action.starts_with("failed"), "{action}");
+        assert!(target.exists() && fs::symlink_metadata(&workspace).is_ok());
+        // Remove the link itself (never its target) so the temp dir cleans up.
+        let _ = fs::remove_dir(&workspace).or_else(|_| fs::remove_file(&workspace));
+    }
+
+    #[tokio::test]
+    async fn the_workspace_of_a_live_provisioning_is_not_listed_as_kept() {
+        let (dir, workspace, loc) = workspace_fixture();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        assert!(
+            workspace_entry(&loc).await.is_some(),
+            "kept without a sandbox"
+        );
+        let cfg = base.join("cfg/werkworker");
+        let runtime = base.join("rt");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        let manifest = runtime.join("provisioning.json");
+        fs::write(
+            &manifest,
+            serde_json::json!({"workspace": workspace}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            cfg.join("native-sandbox.json"),
+            serde_json::json!({"windows_process_tree": {"provisioning": manifest}}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            workspace_entry(&loc).await.is_none(),
+            "the provisioned workspace belongs to the sandbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_provisioning_manifest_keeps_the_workspace_out_of_the_list() {
+        let (dir, workspace, loc) = workspace_fixture();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let cfg = base.join("cfg/werkworker");
+        let runtime = base.join("rt");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        let manifest = runtime.join("provisioning.json");
+        fs::write(&manifest, "{ not json").unwrap();
+        fs::write(
+            cfg.join("native-sandbox.json"),
+            serde_json::json!({"windows_process_tree": {"provisioning": manifest}}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            workspace_entry(&loc).await.is_none(),
+            "an existing but unreadable manifest fails closed"
+        );
+        let selector = Selector {
+            id: None,
+            all: true,
+            expired: false,
+            orphaned: false,
+        };
+        run_purge(&loc, DataKind::SandboxWorkspace, &selector, false, false)
+            .await
+            .unwrap();
+        assert!(
+            workspace.exists(),
+            "never purged while the manifest is unreadable"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_provisioned_workspace_matches_case_insensitively() {
+        let (dir, workspace, loc) = workspace_fixture();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let cfg = base.join("cfg/werkworker");
+        let runtime = base.join("rt");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        let manifest = runtime.join("provisioning.json");
+        let spelled = workspace.to_string_lossy().to_uppercase();
+        fs::write(
+            &manifest,
+            serde_json::json!({"workspace": spelled}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            cfg.join("native-sandbox.json"),
+            serde_json::json!({"windows_process_tree": {"provisioning": manifest}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_entry(&loc).await.is_none(),
+            cfg!(windows),
+            "same folder in another spelling is the same folder on Windows"
+        );
     }
 
     #[tokio::test]

@@ -66,7 +66,9 @@ icacls C:\Temp\ww-live\proj\.git | Select-Object -First 8
 
 Erwartet: Sperren für die drei Sandbox-SIDs auf `.git`, `.werkworker`, `.vscode`, `.husky`, `.github\workflows`. Die Platzhalter, die neu angelegt wurden, gehören dir (`icacls`/`Get-Acl`).
 
-Während eine `ww`-Sitzung offen ist, muss `ww sandbox detach C:\Temp\ww-live\proj` mit `sandbox_busy` abgelehnt werden.
+Die Vorschau und der Bericht nennen außerdem „Parent folders“: die Ordner zwischen Laufwerkswurzel und angehängtem Ordner (hier `C:\Temp`, `C:\Temp\ww-live`), auf denen die Sandbox einen Nur-Attribute-Eintrag bekommt (`icacls C:\Temp` zeigt je Sandbox-Prinzipal einen Eintrag mit `(RA,X,S)`-artigen Rechten ohne Vererbung; Laufwerkswurzel unverändert). `ww sandbox detach` entfernt sie wieder, solange kein anderer angehängter Ordner sie noch braucht.
+
+Solange ein Sandbox-Lauf aktiv ist (z. B. ein langes `ww run` oder ein laufender `process.run`, auch ein von ihm gestarteter Hintergrundprozess), muss `ww sandbox detach C:\Temp\ww-live\proj` mit `sandbox_busy` abgelehnt werden: Die Sperre gilt ab dem ersten sandboxed Tool-Aufruf, bis dieser (und seine Hintergrundprozesse) beendet und der Workspace freigegeben ist. Eine offene, aber untätige Sitzung, die noch nichts in der Sandbox ausgeführt hat, blockiert nicht.
 
 ## 5. Abhängigkeiten laden, offline bauen
 
@@ -89,17 +91,18 @@ ww sandbox net list
 
 In `ww`, jeweils mit process.run:
 
-1. `git clone https://github.com/rust-lang/rustlings.git C:\Temp\ww-live\proj\tmp-clone` → erwartet: klappt.
+1. `git clone https://github.com/rust-lang/rustlings.git C:\Temp\ww-live\proj\tmp-clone` → erwartet: klappt (ebenso mit relativem Ziel `tmp-clone`, und `git init -q tmp-g1`; außerdem `git -C . status` im angehängten Repo ohne „dubious ownership“, kein `git credential-manager`-Versuch). Setzt Schema 14/15 und ein erneutes `ww sandbox attach` des Ordners voraus.
 2. `python -m pip download --no-deps -d C:\Temp\ww-live\proj\tmp-pip requests` → erwartet: abgelehnt; die Quittung zeigt „Denied: pypi.org …“ mit fertigem `ww sandbox net allow`-Befehl.
 3. Den angezeigten Befehl ausführen (oder `--preset python --yes --project`), dann Schritt 2 wiederholen → erwartet: klappt.
+4. Konsole der Nutzlast (Schema 14/15, eigene verdeckte Konsole): `cmd /d /c git --version` → erwartet: Exit 0 und „git version …“ in der Ausgabe (früher Absturz 0xC0000008); `python -c "import subprocess; subprocess.run(['git','--version'])"` → erwartet: Exit 0, die Git-Ausgabe steht in der erfassten Ausgabe. Es erscheint kein Konsolenfenster auf deinem Desktop. Ein Prozess mehr im Job ist normal (`conhost.exe`); das Prozesslimit muss mindestens 3 sein.
 
 Während eines Laufs in einer zweiten PowerShell:
 
 ```powershell
-Get-NetTCPConnection -LocalPort 47820..47829 -State Listen
+Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -ge 47820 -and $_.LocalPort -le 47829 }
 ```
 
-Erwartet: Ports belegt, nach dem Lauf frei.
+(Läuft in Windows PowerShell 5.1 und PowerShell 7; `-LocalPort 47820..47829` akzeptiert 5.1 nicht.) Erwartet: Während eines Laufs mit Netzwerk hält `ww.exe` alle zehn Ports 47820–47829 auf `127.0.0.1` und `::1` (der Proxy beziehungsweise ein Sperrhalter, damit kein anderes lokales Programm einen Port belegen kann, den die Sandbox erreichen darf); nach dem Lauf sind sie frei.
 
 Belegter Port: `python -m http.server 47825 --bind 127.0.0.1` starten, dann in `ww` einen beliebigen process.run auslösen → erwartet: Ablehnung `network_range_busy` mit Portangabe. Server danach beenden.
 
@@ -111,19 +114,27 @@ In `ww`, mit process.run:
 cmd /c "mkdir x & echo ref: refs/heads/main> x\HEAD & mkdir x\objects x\refs"
 ```
 
-Erwartet: Die Quittung meldet einen Fund; der nächste Lauf wird mit `attach_findings_pending` abgelehnt.
+Erwartet: Die Quittung meldet, dass die Sandbox ein Verzeichnis in Form eines Bare-Repositorys angelegt hat („owned by the sandbox account“). Das ist ein **reiner Bericht** (report-only, `ww sandbox doctor` listet es): Es blockiert keinen weiteren Lauf, es wird kein `attach_findings_pending` erwartet. Das Verzeichnis gehört dem Sandbox-Konto, Git verweigert es als fremdes Repository.
 
-```powershell
-ww sandbox review
-Remove-Item -Recurse C:\Temp\ww-live\proj\x
-ww sandbox review                             # erwartet: Fund verschwunden
+Der Fall, der wirklich blockiert, ist eine von der Sandbox angelegte Gitfile (eine Datei `.git`, die auf einen anderen Ort zeigt):
+
+```
+cmd /c "mkdir sub & echo gitdir: C:\Temp\ww-live\elsewhere> sub\.git"
 ```
 
-Gegenprobe (darf **kein** Fund werden): außerhalb der Sandbox zwischen zwei Läufen `git init C:\Temp\ww-live\proj\sub` und eine Datei `.vscode\settings.json` anlegen, dann einen Lauf auslösen. Erwartet: nur der Hinweis „protected new repository metadata“, kein blockierender Fund. Auch normale Tool-Aufrufe (`files.read`) dürfen nicht spürbar langsamer sein als ohne Anbindung.
+Erwartet: Die Quittung meldet einen Fund („gitfile (a file named .git)“); der nächste Lauf wird mit `attach_findings_pending` abgelehnt.
+
+```powershell
+ww sandbox review                             # erwartet: listet die Gitfile
+Remove-Item -Recurse C:\Temp\ww-live\proj\sub, C:\Temp\ww-live\proj\x
+ww sandbox review                             # erwartet: Fund verschwunden; der nächste Lauf klappt
+```
+
+Gegenprobe (darf **kein** Fund werden): außerhalb der Sandbox zwischen zwei Läufen `git init C:\Temp\ww-live\proj\sub2` und eine Datei `.vscode\settings.json` anlegen, dann einen Lauf auslösen. Erwartet: nur der Hinweis „protected new repository metadata“, kein blockierender Fund. Auch normale Tool-Aufrufe (`files.read`) dürfen nicht spürbar langsamer sein als ohne Anbindung.
 
 ## 8. Absturz
 
-Während eines längeren process.run (z. B. `cargo test`) in einer zweiten PowerShell `taskkill /f /im ww.exe`. Danach `ww sandbox doctor` und ein neuer Lauf. Erwartet: Aufräumquittung wird verlangt beziehungsweise nachgeholt, danach läuft die nachgeholte Prüfung, und erst dann der Lauf.
+Während eines längeren process.run (z. B. `cargo test`) in einer zweiten PowerShell `taskkill /f /im ww.exe`. Danach `ww sandbox doctor` und ein neuer Lauf. Erwartet: Es wird **nichts nachgeholt**. `incomplete-run.json` (Aufräumquittung) und `scan-pending.json` bleiben im Provisionierungsordner, `ww sandbox doctor` meldet `cleanup_required` (Exit 3), und jeder weitere Lauf wird mit `cleanup_required` abgelehnt, bis `ww sandbox remove` und danach `ww sandbox setup` die Sandbox neu angelegt haben (siehe `docs/windows-process-tree-provisioning.md`). Danach prüfen, dass ein Lauf wieder klappt. `ww sandbox remove` löst die angehängten Ordner selbst (Bericht: `attachments_detached`); nach dem Neuanlegen musst du den Ordner für die folgenden Schritte daher erneut anbinden (`ww sandbox attach`), oder du führst Schritt 8 erst nach Schritt 9 aus.
 
 ## 9. Sicherheitsaudit
 
@@ -138,13 +149,17 @@ Erwartet: Liste beschreibbarer Objekte mit dem gewährenden Eintrag; `\Device\Ks
 
 ## 10. Native Testsuite
 
-Ohne offene `ww`-Sitzung, `ww sandbox review` leer, interaktive PowerShell ohne Adminrechte:
+**Als letzten Schritt vor Schritt 11 ausführen** (sonst danach `ww sandbox remove` und `ww sandbox setup`): Der Fall `HOST_DEATH_AND_RESTART_DENIAL` beendet den Host absichtlich mitten im Lauf und hinterlässt `runtime-1\incomplete-run.json` mit `{"cleanup":"unconfirmed"}`. Danach ist die Sandbox gesperrt (`cleanup_required`); nur `ww sandbox remove` plus `ww sandbox setup` räumt das. Das ist kein Fehler.
+
+Ohne offene `ww`-Sitzung, `ww sandbox review` leer, interaktive PowerShell ohne Adminrechte (Windows PowerShell 5.1 oder `pwsh`):
 
 ```powershell
 Get-Content "$env:APPDATA\werkworker\native-sandbox.json"   # Pfad zur provisioning.json ablesen
-pwsh scripts\run-native-suite.ps1 -Manifest <Pfad zur provisioning.json> -ResultFile $env:TEMP\native-suite.json
+.\scripts\run-native-suite.ps1 -Manifest <Pfad zur provisioning.json> -ResultFile $env:TEMP\native-suite.json
 Get-ChildItem $env:TEMP -Filter "ww-native-suite-*"   # erwartet: nichts übrig
 ```
+
+Das Skript druckt am Ende einen Hinweis, dass die Sandbox jetzt `remove` + `setup` braucht. Wer `scripts\validate-windows-process-tree.py suite` direkt aufruft (ohne das Skript), räumt nichts auf: Im mit `--evidence` angegebenen Ordner bleibt `suite-build` mit etwa 4–5 GB liegen (das Skript entfernt seinen `ww-native-suite-*`-Ordner in `%TEMP%`). Diesen Ordner dann selbst löschen.
 
 ## 11. Lösen und Entfernen
 

@@ -4288,3 +4288,354 @@ fn reviewing_waits_for_a_running_sandbox() {
     drop(held);
     accept_finding(&manifest_path, &gitfile).unwrap();
 }
+
+/// `update_manifest` must never relabel a manifest's schema: the schema selects the WFP condition
+/// bytes that removal compares, so a relabelled old provisioning could no longer be removed.
+#[test]
+fn updating_the_manifest_keeps_its_schema_and_network_option() {
+    let f = fixture();
+    let proxy = NetworkProxyManifest {
+        ports: ProxyPorts {
+            start: 47820,
+            end: 47829,
+        },
+        permit_filter_keys: Vec::new(),
+        loopback_exempt: true,
+        tree: PathBuf::new(),
+        ca_bundle_sha256: String::new(),
+    };
+    // (schema on disk, network option, schema afterwards)
+    for (before, networked, after) in [
+        (5, false, 6),
+        (6, false, 6),
+        (7, true, 7),
+        (GIT_OLD_SCHEMA, false, GIT_OLD_SCHEMA),
+        (GIT_OLD_NETWORK_SCHEMA, true, GIT_OLD_NETWORK_SCHEMA),
+        (CRASH_OLD_SCHEMA, false, CRASH_OLD_SCHEMA),
+        (CRASH_OLD_NETWORK_SCHEMA, true, CRASH_OLD_NETWORK_SCHEMA),
+        (SCHEMA, false, SCHEMA),
+        (LEGACY_NETWORK_SCHEMA, true, LEGACY_NETWORK_SCHEMA),
+        (UDP_PROBE_OLD_SCHEMA, true, UDP_PROBE_OLD_SCHEMA),
+        (NETWORK_SCHEMA, true, NETWORK_SCHEMA),
+    ] {
+        let mut m = manifest_on_disk(&f);
+        m.schema_version = before;
+        m.network_proxy = networked.then(|| proxy.clone());
+        write_trusted(
+            &f.ctx.root.join("provisioning.json"),
+            &serde_json::to_vec_pretty(&m).unwrap(),
+            &f.ctx.trusted_sddl,
+        )
+        .unwrap();
+        f.ctx.update_manifest(|_| {}).unwrap();
+        let read = manifest_on_disk(&f);
+        assert_eq!(read.schema_version, after, "schema {before}");
+        assert_eq!(read.network_proxy.is_some(), networked, "schema {before}");
+    }
+}
+
+#[test]
+fn attaching_to_an_older_provisioning_is_refused_but_detaching_is_not() {
+    let f = fixture();
+    let mut m = manifest_on_disk(&f);
+    for schema in [5, 6, 7] {
+        m.schema_version = schema;
+        let error = require_attachable_schema(&m, Elevated::Attach).unwrap_err();
+        assert_eq!(
+            error.code, "sandbox_reprovision_required",
+            "schema {schema}"
+        );
+        require_attachable_schema(&m, Elevated::Detach).unwrap();
+    }
+    m.schema_version = LEGACY_NETWORK_SCHEMA;
+    let error = require_attachable_schema(&m, Elevated::Attach).unwrap_err();
+    assert_eq!(error.code, "sandbox_reprovision_required");
+    require_attachable_schema(&m, Elevated::Detach).unwrap();
+    m.schema_version = UDP_PROBE_OLD_SCHEMA;
+    let error = require_attachable_schema(&m, Elevated::Attach).unwrap_err();
+    assert_eq!(error.code, "sandbox_reprovision_required");
+    assert!(error.message.contains("schema 10"), "{}", error.message);
+    require_attachable_schema(&m, Elevated::Detach).unwrap();
+    for schema in [GIT_OLD_SCHEMA, GIT_OLD_NETWORK_SCHEMA] {
+        m.schema_version = schema;
+        let error = require_attachable_schema(&m, Elevated::Attach).unwrap_err();
+        assert_eq!(error.code, "sandbox_reprovision_required");
+        assert!(
+            error.message.contains("cannot pass git settings"),
+            "{}",
+            error.message
+        );
+        require_attachable_schema(&m, Elevated::Detach).unwrap();
+    }
+    for schema in [CRASH_OLD_SCHEMA, CRASH_OLD_NETWORK_SCHEMA] {
+        m.schema_version = schema;
+        let error = require_attachable_schema(&m, Elevated::Attach).unwrap_err();
+        assert_eq!(error.code, "sandbox_reprovision_required");
+        assert!(
+            error.message.contains("error dialog on your desktop"),
+            "{}",
+            error.message
+        );
+        require_attachable_schema(&m, Elevated::Detach).unwrap();
+    }
+    for schema in [SCHEMA, NETWORK_SCHEMA] {
+        m.schema_version = schema;
+        require_attachable_schema(&m, Elevated::Attach).unwrap();
+        require_attachable_schema(&m, Elevated::Detach).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Parent-folder entries (LT6, F13). Every ancestor changed here lives in the test's own
+// temporary tree: the context's scope is `Below` that tree.
+// ---------------------------------------------------------------------------------------
+
+/// A fixture whose projects sit two levels below the temporary tree: `<outer>\a\b\<name>`.
+struct Nested {
+    f: Fixture,
+    outer: PathBuf,
+    a: PathBuf,
+    b: PathBuf,
+}
+
+fn nested() -> Nested {
+    let mut f = fixture();
+    let outer = std::fs::canonicalize(f._outer.path()).unwrap();
+    let a = outer.join("a");
+    let b = a.join("b");
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::create_dir_all(a.join("sibling")).unwrap();
+    std::fs::create_dir_all(b.join("sibling")).unwrap();
+    std::fs::rename(&f.project, b.join("p1")).unwrap();
+    f.project = b.join("p1");
+    f.ctx.ancestors = AncestorScope::Below(outer.clone());
+    Nested { f, outer, a, b }
+}
+
+fn second_project(n: &Nested) -> PathBuf {
+    let p2 = n.b.join("p2");
+    std::fs::create_dir_all(p2.join("src")).unwrap();
+    std::fs::write(p2.join("Cargo.toml"), b"[package]").unwrap();
+    p2
+}
+
+/// The explicit, non-inheritable entries of exactly the parent-folder shape on a directory.
+fn ancestor_entries(path: &Path) -> Vec<(u8, u8, u32, String)> {
+    summary(path)
+        .into_iter()
+        .filter(|(kind, flags, mask, sid)| {
+            *kind == 0
+                && *flags == 0
+                && *mask == ancestors::ANCESTOR_RIGHTS
+                && (sid == ACCOUNT || sid == PACKAGE)
+        })
+        .collect()
+}
+
+#[test]
+fn attach_adds_the_metadata_only_entries_to_the_parents_and_detach_restores_them_exactly() {
+    let n = nested();
+    let before = [
+        &n.outer,
+        &n.a,
+        &n.b,
+        &n.a.join("sibling"),
+        &n.b.join("sibling"),
+    ]
+    .map(|p| descriptor(p));
+    let report = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(
+        report.ancestor_grants,
+        [
+            plain(&n.a).display().to_string(),
+            plain(&n.b).display().to_string()
+        ]
+    );
+    let journal = only_journal(&n.f);
+    assert_eq!(journal.ancestor_grants.len(), 2);
+    for grant in &journal.ancestor_grants {
+        assert_eq!(grant.sids, [ACCOUNT, PACKAGE]);
+        assert_eq!(ancestor_entries(&grant.path).len(), 2, "{:?}", grant.path);
+    }
+    // Only the two parents changed: the folder above them and their other children did not.
+    assert_eq!(descriptor(&n.outer), before[0]);
+    assert_ne!(descriptor(&n.a), before[1]);
+    assert_ne!(descriptor(&n.b), before[2]);
+    assert_eq!(descriptor(&n.a.join("sibling")), before[3]);
+    assert_eq!(descriptor(&n.b.join("sibling")), before[4]);
+    let text = std::fs::read_to_string(n.f.ctx.journal_path(&journal.id)).unwrap();
+    assert!(text.contains("ancestor_grants"));
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert_eq!(report.ancestors_removed.len(), 2, "{:?}", report.problems);
+    assert!(report.ancestors_kept.is_empty());
+    assert_eq!(descriptor(&n.a), before[1]);
+    assert_eq!(descriptor(&n.b), before[2]);
+    assert_eq!(descriptor(&n.outer), before[0]);
+    assert!(ancestor_entries(&n.a).is_empty() && ancestor_entries(&n.b).is_empty());
+}
+
+#[test]
+fn a_journal_without_the_grant_field_still_detaches_as_before() {
+    let mut n = nested();
+    // Scope off: nothing is added, and the field is not even written.
+    n.f.ctx.ancestors = AncestorScope::Off;
+    let before = descriptor(&n.b);
+    let report = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert!(report.ancestor_grants.is_empty());
+    let journal = only_journal(&n.f);
+    let text = std::fs::read_to_string(n.f.ctx.journal_path(&journal.id)).unwrap();
+    assert!(!text.contains("ancestor_grants"), "{text}");
+    let parsed: AttachJournal = serde_json::from_str(&text).unwrap();
+    assert!(parsed.ancestor_grants.is_empty());
+    assert_eq!(descriptor(&n.b), before);
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(report.ancestors_removed.is_empty() && report.ancestors_kept.is_empty());
+    assert!(report.journal_removed);
+}
+
+#[test]
+fn two_attachments_share_a_parent_entry_and_the_last_detach_removes_it() {
+    let n = nested();
+    let p2 = second_project(&n);
+    let original_b = descriptor(&n.b);
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let with_first = descriptor(&n.b);
+    let second = attach_with(&n.f.ctx, &p2, &DenyList::default(), false).unwrap();
+    // The second records the shared entries too and adds no duplicate.
+    assert_eq!(second.ancestor_grants.len(), 2);
+    assert_eq!(descriptor(&n.b), with_first);
+    assert_eq!(ancestor_entries(&n.b).len(), 2);
+    // Detaching one keeps the entries and says so.
+    let first = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(
+        first.ancestors_removed.is_empty(),
+        "{:?}",
+        first.ancestors_removed
+    );
+    assert_eq!(first.ancestors_kept.len(), 2);
+    assert_eq!(ancestor_entries(&n.b).len(), 2);
+    // The last one removes them and the original descriptor is back.
+    let last = detach_with(&n.f.ctx, &p2).unwrap();
+    assert_eq!(last.ancestors_removed.len(), 2, "{:?}", last.problems);
+    assert!(last.ancestors_kept.is_empty());
+    assert_eq!(descriptor(&n.b), original_b);
+}
+
+#[test]
+fn remove_detaches_every_attachment_and_leaves_no_parent_entry() {
+    let n = nested();
+    let p2 = second_project(&n);
+    let (original_a, original_b) = (descriptor(&n.a), descriptor(&n.b));
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    attach_with(&n.f.ctx, &p2, &DenyList::default(), false).unwrap();
+    let results = detach_all(&n.f.ctx);
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    assert!(journal_paths(&n.f.ctx.root).is_empty());
+    assert_eq!(descriptor(&n.a), original_a);
+    assert_eq!(descriptor(&n.b), original_b);
+    assert!(ancestor_entries(&n.a).is_empty() && ancestor_entries(&n.b).is_empty());
+}
+
+#[test]
+fn a_replaced_or_vanished_parent_is_reported_and_never_touched() {
+    let n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let mut journal = only_journal(&n.f);
+    // A directory that is not the one that got the entry (same path, other identity) ...
+    let replaced = n.a.join("replaced");
+    std::fs::create_dir_all(&replaced).unwrap();
+    let before = descriptor(&replaced);
+    let (serial, file_id) = identity(&open_object(&replaced, false).unwrap()).unwrap();
+    journal.ancestor_grants.push(ancestors::AncestorGrant {
+        path: replaced.clone(),
+        volume_serial: serial,
+        file_id: format!("{file_id}00"),
+        sids: vec![ACCOUNT.into(), PACKAGE.into()],
+    });
+    // ... and one that no longer exists.
+    let gone = n.a.join("gone");
+    journal.ancestor_grants.push(ancestors::AncestorGrant {
+        path: gone.clone(),
+        volume_serial: serial,
+        file_id,
+        sids: vec![PACKAGE.into()],
+    });
+    n.f.ctx.write_journal(&journal).unwrap();
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert_eq!(report.ancestors_removed.len(), 2, "{:?}", report.problems);
+    assert_eq!(descriptor(&replaced), before);
+    let text = report.problems.join("\n");
+    assert!(
+        text.contains("replaced or moved") && text.contains(&replaced.display().to_string()),
+        "{text}"
+    );
+    assert!(
+        text.contains("no longer exists") && text.contains(&gone.display().to_string()),
+        "{text}"
+    );
+    assert!(report.journal_removed);
+}
+
+/// A scope of `Off` (every unit test's default) changes no parent at all.
+#[test]
+fn nothing_outside_the_scope_is_ever_changed() {
+    let mut n = nested();
+    let before = descriptor(&n.a);
+    n.f.ctx.ancestors = AncestorScope::Off;
+    let (planned, warnings) = ancestors::plan(&n.f.ctx, &n.f.project, "x", &[], true);
+    assert!(planned.is_empty() && warnings.is_empty());
+    assert_eq!(descriptor(&n.a), before);
+}
+
+/// Native cell: the entry on a temporary tree is exact (principal, rights, not inheritable),
+/// only the target's descriptor changes, and removal restores it byte for byte.
+#[test]
+#[ignore = "native: changes the permissions of temporary folders"]
+fn native_parent_entry_is_exact_local_and_restored_byte_for_byte() {
+    let mut n = nested();
+    let child = n.b.join("sibling");
+    let (before_b, before_child, before_a) =
+        (descriptor(&n.b), descriptor(&child), descriptor(&n.a));
+    // A journal of an attachment that added nothing, to hand to `remove`.
+    n.f.ctx.ancestors = AncestorScope::Off;
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let mut journal = only_journal(&n.f);
+    n.f.ctx.ancestors = AncestorScope::Below(n.outer.clone());
+    let (planned, warnings) = ancestors::plan(&n.f.ctx, &n.f.project, &journal.id, &[], true);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // Planning changes nothing.
+    assert_eq!(descriptor(&n.b), before_b);
+    let grants: Vec<_> = planned
+        .into_iter()
+        .filter(|g| g.path == plain(&n.b))
+        .collect();
+    assert_eq!(grants.len(), 1);
+    let (applied, failed) = ancestors::apply(&grants);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(applied, grants);
+    // Exactly one explicit, non-inheritable allow per principal with exactly the three rights.
+    let added: Vec<_> = summary(&n.b)
+        .into_iter()
+        .filter(|e| e.3 == ACCOUNT || e.3 == PACKAGE)
+        .collect();
+    assert_eq!(added.len(), 2, "{added:?}");
+    for sid in [ACCOUNT, PACKAGE] {
+        assert!(
+            added.contains(&(0, 0, ancestors::ANCESTOR_RIGHTS, sid.to_owned())),
+            "{sid}: {added:?}"
+        );
+    }
+    // Applying again changes nothing; children and the folder above are untouched.
+    let once = descriptor(&n.b);
+    ancestors::apply(&grants);
+    assert_eq!(descriptor(&n.b), once);
+    assert_eq!(descriptor(&child), before_child);
+    assert_eq!(descriptor(&n.a), before_a);
+    journal.ancestor_grants = grants;
+    let removal = ancestors::remove(&n.f.ctx, &journal);
+    assert_eq!(removal.removed, [plain(&n.b)], "{:?}", removal.problems);
+    assert_eq!(descriptor(&n.b), before_b);
+    assert_eq!(descriptor(&child), before_child);
+    assert_eq!(descriptor(&n.a), before_a);
+}

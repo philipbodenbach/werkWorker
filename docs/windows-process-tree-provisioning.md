@@ -262,7 +262,7 @@ not modified.
 | Empty writer group | `wwrite_<same 12 hex>` |
 | User profile with AppContainer registration | `C:\Users\wwbox_…`; the private temp is the package's `AC\Temp` |
 | WFP sublayer and seven filters | Keys recorded in `provisioning.json` |
-| Optional: four proxy permit filters, two listen blocks, loopback exemption, network tree | Only with `--network` (see "Network for approved hosts"); keys and tree recorded in `provisioning.json` (schema 7) |
+| Optional: four proxy permit filters, two listen blocks, loopback exemption, network tree | Only with `--network` (see "Network for approved hosts"); keys and tree recorded in `provisioning.json` (schema 15) |
 | Provisioning root | Runner copy, toolchain copies, credential, manifest, lock |
 | Workspace | Modify access for account, package and writer; inheritable Low label |
 | Attached project folders | Optional; Modify entries added to the existing DACL, hard denies, journal (see "Attaching an existing project folder") |
@@ -274,6 +274,57 @@ networking is unchanged. Setup records the effective sublayer weight and every
 filter identity. On failure the helper disables the account and rolls back the
 new profile and writer group; the retained root keeps `provisioning.pending`
 so `--deprovision` can remove the rest.
+
+### What the filters match
+
+Every filter (the seven blocks and, with the network option, the permits and the two listen
+blocks) carries an account condition: a security descriptor that WFP evaluates with an access
+check against the token of the socket's process. The connect permits carry further conditions
+(protocol, address, port) next to it; the resource-assignment permits (schema 10 and later) carry none. The descriptor grants `0x1` to the account and to more SIDs, because
+the payload token is a lowbox (AppContainer) token and write-restricted:
+
+| Filters | Descriptor |
+| --- | --- |
+| the seven blocks and the two listen blocks | `D:(A;;0x1;;;<account>)(A;;0x1;;;AC)(A;;0x1;;;S-1-15-2-2)(A;;0x1;;;<writer group>)` |
+| the four proxy permits | `D:(A;;0x1;;;<account>)(A;;0x1;;;<package>)(A;;0x1;;;<writer group>)` |
+
+A lowbox token passes an access check only when a package SID (or ALL APPLICATION PACKAGES) is
+granted too; with the account SID alone the condition never matches the payload, so all filters
+are inert for it and only the zero-capability AppContainer stands between the payload and the
+network. That alone blocked the network without the option, but the option's loopback exemption
+then opened every loopback port, TCP and UDP (live test 2026-11-24: the payload reached host
+listeners outside the proxy range over TCP v4/v6 and UDP v4/v6; DNS was refused by something
+other than these filters, since none of them matched). The blocks therefore grant ALL
+APPLICATION PACKAGES and ALL RESTRICTED APPLICATION PACKAGES, so every token of the account
+matches them whatever its package (also an LPAC token). The permits stay bound to exactly the
+manifest's package: another package of the account matches the blocks but no permit. The writer
+group ACE covers the restricted-SID pass of the write-restricted token, in case WFP's generic
+mapping counts `0x1` as a write right (it does in `FWPM_GENERIC_WRITE`).
+
+Scope: the normal access-check pass always needs the account ACE. The writer group has no members;
+it only appears as a restricting SID in sandbox tokens, so a token of another user matches
+neither descriptor. The unit test `production_conditions_match_exactly_the_intended_tokens`
+records the full AccessCheck matrix (plain, lowbox, other package, production payload shape,
+other-package payload; zero and WFP generic mapping; old, deny and permit descriptor; plus
+descriptors naming another user): the old account-only descriptor matches only the plain token,
+the deny descriptor every token of the account, the permit descriptor the plain, lowbox and
+payload tokens of the manifest's package only, and nothing matches a descriptor of another user.
+`a_lowbox_token_needs_the_package_grant_in_the_wfp_condition` is the original proof.
+
+The manifest schema carries the condition: schemas 8 and later (14 without, 15 with the network
+option; 8 to 13 are the older spellings and are refused, see below) use the descriptors above; schemas 5 to
+7 carry the old account-only descriptor. A provisioning of an
+older schema installed filters that did not match the payload: a launch and `ww sandbox doctor`
+refuse it with `sandbox_reprovision_required`, `ww sandbox attach` refuses it too, and the next
+step is `ww sandbox remove` (it detaches attached folders itself), then `ww sandbox setup` (with
+`--network` if used) and attach the folders again. Such a provisioning must be re-created; it is never upgraded in place.
+Removal (`ww sandbox remove`, `--deprovision`) and detaching keep working for old manifests: each
+schema is compared with exactly its own condition bytes, never "either".
+
+The RPC block (`RPC_UM`) now applies to the payload for the first time (it was inert before, like
+the others): every RPC call the payload makes to an RPC-filtered service is refused. Qualify a
+re-provisioned sandbox again with the native suite, an offline cargo build and, with the network
+option, a git/pip run through the proxy.
 
 ## Removing a provisioning
 
@@ -293,6 +344,10 @@ enumerates local accounts named `wwbox_<12 hex>` with the werkWorker comment, th
 SID, whether the writer group and profile exist, and says that the provisioning root is
 unknown, because only the manifest records it.
 
+Remove a provisioning with the version of werkWorker that set it up (or a newer one): an older
+`ww-windows-provision` rewrites the manifest's schema number when attaching or detaching and
+would make newer filters look foreign, so removal stops with "not ours; nothing removed".
+
 The command reads `provisioning.json` (or `provisioning.pending`, which setup
 writes as soon as the account and writer group exist, so even a setup that failed
 or died early can be removed). The manifest and root are writable by the host
@@ -302,8 +357,13 @@ user, so nothing in them is taken on trust. Before anything is changed it checks
   "not mapped" counts as absent; other lookup errors abort);
 - every WFP filter and the sublayer is fetched and matched by display name
   (`werkWorker {account} network deny`), sublayer key and, for filters, the single
-  condition granting exactly the manifest account SID; a mismatch aborts before
-  any deletion;
+  account condition, compared as exact bytes of the manifest's schema (schemas 5 to 7:
+  the account SID only; schemas 8 and later: the deny descriptor for the seven blocks and the two
+  listen blocks, the permit descriptor for the four proxy permits, see "What the filters
+  match"; a filter carrying the other kind's descriptor is a mismatch). The resource-assignment
+  permits are compared in the shape of the schema too: with protocol and local-port conditions for
+  every networked schema below 10 (7, and 9), with the account condition alone for 10 and later
+  (a permit of the other shape is a mismatch); a mismatch aborts before any deletion;
 - the root and (with `--remove-workspace`) the workspace have no reparse point in
   the path or at the target, are owned by Administrators or SYSTEM, are not a
   system location or a user profile folder, and the workspace ACL names the
@@ -633,9 +693,10 @@ the first ACL change:
 | `prelabelled` | Sub-folders that already had the user's own inheritable Low label; detach keeps labels below them. Default empty |
 | `ancestors_denied` | The directories above protected paths carry the delete/DAC/owner deny. Default `false` (older journals; they do not verify at launch) |
 | `dirs_delete_denied` | Every pre-existing folder (the root included, except below `node_modules`) carries the non-inheritable delete deny. A flag only, never one entry per folder. Default `false` (older journals; they do not verify at launch) |
+| `ancestor_grants` | Per parent folder that got the metadata-only entry git needs (`path`, `volume_serial`, `file_id`, `sids`); detach removes exactly these (see "Git in an attached folder"). Default empty and not written when empty (older journals detach as before) |
 | `phase`, `objects_total`, `objects_done` | Progress |
 
-The manifest (schema 6; schema 5 without attachments still loads) lists `attachments: [{id,
+The manifest (schema 6 introduced attachments; the current schemas are 14 and 15) lists `attachments: [{id,
 path, volume_serial, file_id, deny_paths, state}]`. Both files are writable by the host user,
 so neither is trusted by itself.
 
@@ -812,9 +873,11 @@ read-only downgrade.
 
 The process ceiling counts every live Job member, including the trusted runner
 and console hosts (`conhost.exe`) that Windows starts for console children.
-Leave headroom for Cargo, which runs rustc and the linker in parallel; 64 is a
-reasonable start. At exactly two the payload root gets the
-child-process restriction at creation (one runner plus one single process).
+The payload tree's own hidden console takes one slot for its console host (next
+to the runner), so the smallest valid limit is three. Leave headroom for Cargo,
+which runs rustc and the linker in parallel; 64 is a reasonable start. At exactly
+three the payload root gets the child-process restriction at creation (one
+runner, one single process and its console host).
 Memory and user CPU time are aggregate Job limits. The full backend descriptor,
 manifest digest, account, runtime roots, environment and effective limits are
 part of the approval hash and are rechecked before dispatch. `process.run`,
@@ -1026,8 +1089,8 @@ The payload stays a zero-capability AppContainer; nothing grants it `internetCli
 not use this path (it stays offline, see above); the proxy is for tools with their own TLS stack
 (Git for Windows with the OpenSSL backend, `pip`).
 
-Existing provisionings are not changed: without the option they keep exactly the seven blocks and
-no network. Turning the option on needs a new provisioning (`ww sandbox remove`, then
+Existing provisionings are not changed in place: without the option they keep exactly the seven blocks and
+no network (provisionings of versions before schema 8 must be re-created, see "What the filters match"). Turning the option on needs a new provisioning (`ww sandbox remove`, then
 `ww sandbox setup --network`; one administrator prompt each).
 
 ### Request fields
@@ -1056,7 +1119,7 @@ blocks (`FWP_UINT8` 15):
 | Layer | Action | Conditions (all for the sandbox account) | Why |
 | --- | --- | --- | --- |
 | `ALE_AUTH_CONNECT_V4` / `_V6` | PERMIT | TCP, remote address `127.0.0.1` / `::1`, remote port in the range | the connect to the proxy |
-| `ALE_RESOURCE_ASSIGNMENT_V4` / `_V6` | PERMIT | TCP, requested local port 0 | connecting binds an implicit local port, which the existing block would deny; an explicit bind to a port stays blocked |
+| `ALE_RESOURCE_ASSIGNMENT_V4` / `_V6` | PERMIT | the account alone (no protocol, no local port) | connecting binds an implicit local port, which the existing block would deny; the bind is classified with the already chosen port, so no narrower condition matches (see below) |
 | `ALE_AUTH_LISTEN_V4` / `_V6` | **BLOCK** (weight 15, like the other blocks) | the account | nothing else blocks listening; with this the sandbox cannot accept connections at all |
 
 There is **no `ALE_AUTH_RECV_ACCEPT` permit**: the replies of an outbound TCP connection belong
@@ -1065,9 +1128,19 @@ permit nothing can reach a socket of the account, whoever sources from a range p
 default range is outside the dynamic range, but another account with the same range could still
 try). The startup probe confirms that the proxy is reachable without it; if it is not, the probe
 fails and the run goes without network rather than widening the filters. The resource assignment
-permit is narrowed to TCP and local port 0 on the reading that an implicit bind requests port 0
-at that layer; if a real system classifies differently, connecting fails, the probe reports the
-proxy as unreachable, and nothing is opened. The listen blocks are recorded in the manifest like
+permit matches the account alone: schema 9 narrowed it to TCP and local port 0, and the live test
+showed that such a permit never matches (every bind, hence every connect, failed with 10013), so
+schema 10 drops both conditions. Accepted residual: during a run the payload can bind TCP/UDP
+sockets to local ports; it still cannot listen, accept inbound or connect anywhere but loopback
+inside the proxy range, and the range ports are held by the run before launch, so the worst
+effect is occupying a free host port for at most the run's lifetime. Provisionings of schema 9
+are refused at launch, doctor, status, audit and attach with `sandbox_reprovision_required`
+(`ww sandbox remove`, detach folders first, then `ww sandbox setup --network`); removal still
+recognises their old permit definition by exact match. Schema 11 has exactly the filters of
+schema 10; it exists because the probe copy in the network tree changed (UDP decoys with a
+per-run token, DNS-answer check for external UDP; the old probe reads blocked UDP as a leak and
+cannot parse the new arguments). Provisionings of schema 10 are therefore refused the same way
+and must be re-created; removal and detaching accept them (account-only assign permits, like 11). The listen blocks are recorded in the manifest like
 the permits (`permit_filter_keys` lists all six filters), verified at launch and removed by
 `--deprovision`; they belong to provisionings with the network option only, so older manifests
 keep verifying with the filters they recorded.
@@ -1080,13 +1153,34 @@ the call fails if anything else changed. The SID goes in only after the filters 
 failure in between leaves a recoverable state (`--deprovision` removes the exemption only if it
 is listed).
 
-The layer choice (in particular the resource assignment permit and whether the exemption is
-enough without `internetClient`) follows from the documentation and is confirmed by the startup
-probe and the live test, not by this document.
+The layer choice (in particular whether the exemption is enough without `internetClient`)
+follows from the documentation and is confirmed by the startup probe and the live test, not by
+this document. The resource assignment permit was corrected by the live test (see above).
 
-The manifest becomes schema 7 and gains `network_proxy` (ports, the six filter keys (four permits, two listen blocks),
+The manifest becomes schema 15 and gains `network_proxy` (ports, the six filter keys (four permits, two listen blocks),
 `loopback_exempt`, the network tree, the CA bundle hash). Without the option the manifest is
-schema 6 and byte for byte what it was; schema 5 and 6 manifests load unchanged.
+schema 14. Schemas 5 to 7 belong to filters that did not match the AppContainer payload; they are
+refused at launch (`sandbox_reprovision_required`) and only readable for removal and detaching.
+
+Schemas 12 to 15 have exactly the filters of schemas 8 and 11 (13 and 15: those of 10 and 11, account-only
+assign permits). They exist because the sandbox runner (copied into the provisioning at setup)
+learned to pass the payload's git settings (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
+`GIT_CONFIG_VALUE_n`: no credential helper, `safe.directory` for the attached folder, OpenSSL for
+the network option, see "Git in an attached folder" below): a runner of schema 8 or 11 rejects
+those keys. Provisionings of schema 8 and 11 are therefore refused at launch, doctor, status,
+audit and attach with `sandbox_reprovision_required` ("set up by an older version whose sandbox
+runner cannot pass git settings (git in attached folders fails)"); the next step is
+`ww sandbox remove` (it detaches attached folders itself), then `ww sandbox setup` (with `--network` if
+it had the network option) and attach the folders again. Schemas 12 and 13 were the first with the git settings; schemas 14 and
+15 add a runner that sets `SEM_NOGPFAULTERRORBOX` for the payload (a crash opens no error dialog
+on the user's desktop, see [security](security.md)) and gives the payload tree its own hidden
+console on the private desktop (console programs started without redirection work and their
+output is captured; the console host takes one Job slot, see "Payload console" in
+[security](security.md)). Provisionings of schema 12 and 13 are refused
+the same way ("whose sandbox runner lets a crashing program open an error dialog on your
+desktop") and must be re-created. Removal and detaching accept 8, 11, 12, 13, 14 and 15 (and the
+older removable schemas) with exact filter matching; cross combinations are rejected as before. A
+provisioning is never upgraded in place.
 
 The **network tree** is `toolchains\net\` inside the runtime folder: `ca-bundle.crt` (the copied
 bundle) and `ww-net-probe.exe` (a copy of the runner, used as the network probe). It is listed
@@ -1169,7 +1263,8 @@ least one approved host (`net.proxy` grants). It then:
 | `NO_PROXY` | empty: no host bypasses the proxy (the only variable allowed to be empty) |
 | `GIT_SSL_CAINFO`, `PIP_CERT`, `SSL_CERT_FILE` | the CA bundle in the read-only network tree |
 | `GIT_CEILING_DIRECTORIES` | the parent of the workspace (git never probes folders the account cannot read) |
-| `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=http.sslBackend`, `GIT_CONFIG_VALUE_0=openssl` | no prompts; OpenSSL, because Schannel fails under the restricted token |
+| `GIT_TERMINAL_PROMPT=0` | no prompts |
+| `GIT_CONFIG_*` | the git settings list every run gets (below); with the network option it ends in `http.sslBackend=openssl`, because Schannel fails under the restricted token |
 | `PIP_DISABLE_PIP_VERSION_CHECK=1` | no self-check traffic |
 
    The CA bundle lives in the read-only network tree rather than in the private temp (which the
@@ -1199,6 +1294,39 @@ leave it out. Git is looked for in `Program Files\Git`, Python as `Python3*` in
 
 The payload token's default DACL already grants the account, the package and the write group
 (a restricting SID), which anonymous pipes need (finding of N0a); nothing was changed there.
+
+### Git in an attached folder
+
+Two things made git unusable inside an attached folder (live test of the schema 11 sandbox):
+
+- **Parent folders (F13).** Git's `safe_create_leading_directories` stats every component of the
+  absolute path it is about to create, so `git init` and `git clone` fail with "unable to create
+  directory" when one component is unreadable. The sandbox could stat the attached folder but not
+  its parents (`C:\Temp` has no entry for the AppContainer package; `C:\Users\<host>` has none for
+  the sandbox account). `ww sandbox attach` therefore adds, to every directory strictly between the
+  volume root and the attached folder, one explicit, non-inheritable entry with exactly
+  `FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE` (read attributes and pass through: no listing,
+  no file content, no permission reading), only for the sandbox principal that lacks it there (the
+  package, and the account where its real group memberships give it nothing). The volume root is
+  never touched. The entries are shown in the attach preview before the administrator prompt
+  ("Parent folders"), recorded in the attach journal (`ancestor_grants`: path, file identity, SIDs)
+  before they are written, and removed by `ww sandbox detach` (and by `ww sandbox remove`)
+  unless another attachment of the same provisioning still records the same parent and SID. A
+  parent that vanished or was replaced is reported, and a replaced one is never changed. Journals
+  written before this change have no such field and detach as before; re-attach the folder to get
+  the entries.
+- **Dubious ownership and the credential helper (F14, F15).** The host builds one
+  `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` list for every tree run:
+  `credential.helper` = empty (resets the helper list; the copied Git's system config would
+  otherwise start `git credential-manager`, an msys shell that cannot run in the sandbox), for an
+  attached workspace `safe.directory` = the folder (forward slashes, no trailing slash) and the
+  same with `/*` (repositories below it), and with the network option `http.sslBackend=openssl`.
+  Never `*`, never another folder, never a config file. The runner (schema 12 and later) accepts
+  exactly this shape and nothing else. `.git` stays write-denied for the sandbox; `safe.directory`
+  only lets git read it.
+
+msys shells (`sh`, `bash`) still do not run in the sandbox (an AppContainer may not create objects
+in the global namespace); that is a limit of the sandbox, not something these settings change.
 
 ### Receipt, approvals, doctor
 
@@ -1230,5 +1358,5 @@ settings (see [cleanup](cleanup.md)) and are not removed with the sandbox.
 - Approved general-purpose hosts (for example github.com) remain possible exfiltration channels.
 - Another process of the same user can connect to a range port while a run is active; the token
   protects the proxy, and the reservation prevents impersonating it.
-- The exact behaviour of the filters on a real machine (resource assignment permit, exemption
+- The exact behaviour of the filters on a real machine (exemption
   without `internetClient`, weights) is what the startup probe and the live test confirm.

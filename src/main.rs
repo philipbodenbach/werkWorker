@@ -1090,6 +1090,11 @@ fn failed_tool_line(result: &ToolResult) -> Option<String> {
         Some(code) => format!("Tool failed: {}", error_guide::render_tool_error(code)),
         None => String::new(),
     };
+    if result.error_code.is_some()
+        && let Some(detail) = cli_sandbox::tool_error_detail(&result.data)
+    {
+        line.push_str(&format!(" Detail: {detail}"));
+    }
     if let Some(note) = error_guide::process_exit_note(result) {
         if !line.is_empty() {
             line.push(' ');
@@ -1139,5 +1144,142 @@ mod tests {
             "Process: exit code 0xC0000005: The program crashed with an access violation."
         );
         assert!(failed_tool_line(&ToolResult::ok(serde_json::json!({"exit_code": 0}))).is_none());
+    }
+
+    /// A background job's finished status (what `process.wait`/`process.status` return) carries
+    /// the receipt and the opaque ids of the local notes. The real `ww run` path is engine event
+    /// then `receipt_line`: the engine must hand them through (also when the result is so large
+    /// that it is cut down to an excerpt) and the console line must show the local text.
+    struct JobStatusProbe(serde_json::Value);
+    #[async_trait::async_trait]
+    impl werk_worker::tools::Tool for JobStatusProbe {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "fixture.job_status".into(),
+                version: "1".into(),
+                description: "A finished job status".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+                effect: Effect::Internal,
+                timeout_ms: 1000,
+                output_limit: 2048,
+                concurrency_safe: true,
+            }
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &werk_worker::tools::ToolContext,
+        ) -> Result<ToolResult> {
+            Ok(ToolResult::ok(self.0.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_status_reaches_the_console_receipt_line_through_the_engine() {
+        let id_hosts =
+            werk_worker::runtime::network_notes::stash(&["other.example:443".into()]).unwrap();
+        let id_scan = werk_worker::runtime::attach_notes::stash(&[
+            "protected new repository metadata: C:/p/sub/.git".into(),
+        ])
+        .unwrap();
+        let base = serde_json::json!({"job_id":"job_1","status":"finished",
+            "output":{"exit_code":0},
+            "sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
+                "exit_class":"zero","network":{"allowed_connections":1,"denied_connections":1}},
+            "net_note":id_hosts,"attach_note":id_scan,
+            "net_unavailable":"The proxy could not start."});
+        let mut huge = base.clone();
+        huge["output"]["stdout"] = serde_json::json!("x".repeat(20_000));
+        for (label, data) in [("small", base), ("oversized", huge)] {
+            let mut tools = tools::ToolRegistry::default();
+            tools.register(Arc::new(JobStatusProbe(data))).unwrap();
+            let engine = WorkerEngine::builder(Arc::new(ScriptedProvider::new(vec![
+                ScriptedTurn::calls(
+                    "",
+                    vec![ToolCall {
+                        id: id("call"),
+                        name: "fixture.job_status".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+                ScriptedTurn::text("done"),
+            ])))
+            .tools(tools)
+            .build()
+            .await
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let session = engine
+                .create_session(
+                    AgentProfile {
+                        schema_version: 1,
+                        name: "fixture".into(),
+                        prompt: "fixture".into(),
+                        tools: vec!["fixture.job_status".into()],
+                        skills: vec![],
+                    },
+                    dir.path(),
+                    werk_worker::policy::HostPolicy::default(),
+                    serde_json::Value::Null,
+                )
+                .await
+                .unwrap();
+            let run = session
+                .submit("go", "c", Limits::default(), None)
+                .await
+                .unwrap();
+            let mut events = run.events(0);
+            let mut line = None;
+            while let Some(event) = events.next().await {
+                if let EventKind::ToolCompleted { result, .. } = event.unwrap().event {
+                    line = cli_sandbox::receipt_line(&result.data);
+                    break;
+                }
+            }
+            let line = line.unwrap_or_else(|| panic!("{label}: no receipt line"));
+            for part in [
+                "network: 1 allowed",
+                "1 denied host",
+                "denied hosts (requested by the sandbox, not verified): other.example:443",
+                "ww sandbox net allow other.example:443",
+                "network not available: The proxy could not start.",
+                "protected new repository metadata: C:/p/sub/.git",
+            ] {
+                assert!(line.contains(part), "{label}: {part}\n{line}");
+            }
+            engine.close().await.unwrap();
+        }
+    }
+
+    /// The guide says "the port is in the message": the console line must carry that message.
+    #[test]
+    fn a_failed_tool_line_carries_the_tool_message_cleaned_and_bounded() {
+        let mut busy = ToolResult::error(Outcome::Failed, "network_range_busy");
+        busy.data = serde_json::json!({"message":
+            "Port 47825 of the sandbox proxy range 47820-47830 is used by another program (found on 127.0.0.1 / IPv4: x)"});
+        let line = failed_tool_line(&busy).unwrap();
+        assert!(
+            line.starts_with("Tool failed: Sandbox proxy port is in use"),
+            "{line}"
+        );
+        assert!(line.ends_with("[network_range_busy] Detail: Port 47825 of the sandbox proxy range 47820-47830 is used by another program (found on 127.0.0.1 / IPv4: x)"), "{line}");
+        // Escape sequences, line breaks and bidi controls cannot reach the console; length is bounded.
+        busy.data = serde_json::json!({"message": format!("a\u{1b}[31mred\nnext\u{202e}b {}", "z".repeat(900))});
+        let line = failed_tool_line(&busy).unwrap();
+        assert!(
+            !line.contains('\u{1b}') && !line.contains('\u{202e}') && !line.contains('\n'),
+            "{line:?}"
+        );
+        assert!(line.contains("Detail: a [31mred nextb zzz"), "{line}");
+        assert!(
+            line.split("Detail: ").nth(1).unwrap().chars().count() <= 403,
+            "{line}"
+        );
+        // No message, or a message on a result that did not fail: nothing is added.
+        let plain = ToolResult::error(Outcome::Failed, "path_denied");
+        assert!(!failed_tool_line(&plain).unwrap().contains("Detail"));
+        let mut ok = ToolResult::ok(serde_json::json!({"message": "hello", "exit_code": 0}));
+        ok.status = Outcome::Succeeded;
+        assert!(failed_tool_line(&ok).is_none());
     }
 }

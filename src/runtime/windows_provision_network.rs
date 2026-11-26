@@ -9,18 +9,35 @@
 //! ([`FilterStore`], [`LoopbackExemptions`]); only [`WfpStore`] and [`SystemExemptions`]
 //! touch the operating system.
 //!
-//! Why these layers (research notes, to be confirmed by the live test):
+//! Why these layers (research notes; only what is marked "confirmed live" was observed):
 //! - `ALE_AUTH_CONNECT_V4/V6`: the outbound connect to the proxy. Remote address and port are
-//!   known here, so the permit is as narrow as possible.
+//!   known here, so the permit is as narrow as possible. Confirmed live (schema 15, 2026-11-26): TCP
+//!   passes this permit (git and pip reached the proxy from inside the sandbox).
 //! - There is deliberately no `ALE_AUTH_RECV_ACCEPT` permit (an earlier design had one): the
 //!   replies of an outbound TCP connection belong to its ALE flow, and the proxy's accept is
-//!   the host's, not the account's.
+//!   the host's, not the account's. Confirmed live (schema 15): the replies need no permit,
+//!   the proxied connections complete without one.
 //! - `ALE_RESOURCE_ASSIGNMENT_V4/V6`: connecting implicitly binds a local port, and the existing
 //!   block at this layer matches on the account only. Remote conditions do not exist at this
-//!   layer, so this permit matches the account alone. It opens nothing by itself: connect and
-//!   receive stay blocked outside the proxy range, and the zero-capability AppContainer still
-//!   has no network capability.
+//!   layer, so this permit matches the account alone (schema 10). Confirmed live (schema 9):
+//!   the earlier permit with `IP_PROTOCOL == 6` and `IP_LOCAL_PORT == 0` never matched, so every
+//!   bind and therefore every connect was denied (WSAEACCES 10013), while the account blocks,
+//!   the payload token and the condition descriptors did match. The likely reason is that the
+//!   bind is classified with the already chosen local port (a hypothesis; the fix does not
+//!   depend on it). Confirmed live (schema 15): the account-only permit matches in a
+//!   real WFP engine. The old-shape filters are only still recognised, by exact match for every
+//!   networked schema below 10, so `ww sandbox remove` can delete them.
+//!   Accepted residual: during a run the payload may bind TCP/UDP sockets to local ports; it
+//!   still cannot listen, accept inbound or connect anywhere but the proxy range (held by the
+//!   run before launch), so the worst effect is occupying a free host port for the run's
+//!   lifetime. The permit opens nothing else: connect and receive stay blocked outside the proxy
+//!   range, and the zero-capability AppContainer still has no network capability.
 //! - Not permitted: the RPC layer (mediated DNS stays blocked; the host resolves names).
+//!
+//! The network probe copy that lives in the network tree (`PROBE_FILE`) is part of schema 14 and 15 (and 11 and 13 before them):
+//! it sends token datagrams to host UDP decoys and counts external UDP as open only on a DNS
+//! answer (see `windows_net_probe`). Schema 10 had identical filters but a probe that read
+//! blocked UDP as a leak, so it is refused at launch; its filters stay removable.
 //!
 //! Weight: the block filters use the weight range 15 (`FWP_UINT8`). A PERMIT with an explicit
 //! 64-bit weight in the top of that range is evaluated first inside the same sublayer.
@@ -67,7 +84,7 @@ impl ProxyPorts {
     }
 }
 
-/// Recorded in the manifest (schema 7). Every member is re-verified at launch.
+/// Recorded in the manifest (schema 15; 13, 11, 10, 9 before). Every member is re-verified at launch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkProxyManifest {
@@ -198,17 +215,28 @@ impl FilterView {
     }
 }
 
+/// The two condition descriptors of one provisioning: `deny` for the block filters (including the
+/// listen blocks), `permit` for the proxy permits. Compared as exact bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Conditions<'a> {
+    pub deny: &'a [u8],
+    pub permit: &'a [u8],
+}
+
 /// The filters a provisioning with this option must contain, for one account.
 pub fn expected_filters(
     manifest: &ProvisionManifest,
     proxy: &NetworkProxyManifest,
-    user_sd: &[u8],
+    conditions: &Conditions,
 ) -> Result<Vec<FilterView>> {
     proxy.ports.validate()?;
     if proxy.permit_filter_keys.len() != PermitLayer::ALL.len() {
         return Err(fail("Incomplete network permit filter receipt"));
     }
     let sublayer = guid_u128(guid(&manifest.network_sublayer_key)?);
+    // Every networked provisioning below schema 10 (5-7 before LT2, 9) carries the
+    // old assign-permit shape; its SD bytes are chosen per schema by the caller.
+    let legacy = manifest.schema_version < ACCOUNT_ONLY_ASSIGN_SCHEMA;
     let permit_name = permit_object_name(&manifest.username);
     let block_name = network_object_name(&manifest.username);
     let mut views = Vec::new();
@@ -216,10 +244,14 @@ pub fn expected_filters(
         let mut conditions = vec![Cond {
             field: guid_u128(FWPM_CONDITION_ALE_USER_ID),
             range: false,
-            value: CondValue::Descriptor(user_sd.to_vec()),
+            value: CondValue::Descriptor(if layer.is_block() {
+                conditions.deny.to_vec()
+            } else {
+                conditions.permit.to_vec()
+            }),
         }];
-        if !layer.is_block() {
-            // TCP only: no UDP or raw traffic is permitted anywhere.
+        if layer.is_connect() || (legacy && !layer.is_block()) {
+            // TCP only: no UDP or raw traffic is permitted to connect.
             conditions.push(Cond {
                 field: guid_u128(FWPM_CONDITION_IP_PROTOCOL),
                 range: false,
@@ -243,10 +275,9 @@ pub fn expected_filters(
                 range: true,
                 value: CondValue::PortRange(proxy.ports.start, proxy.ports.end),
             });
-        } else if !layer.is_block() {
-            // Resource assignment has no remote address or port. Only the implicit bind of an
-            // outgoing connect (requested local port 0) is permitted; an explicit bind to any
-            // port stays blocked, and listening is blocked by the listen filters below.
+        } else if legacy && !layer.is_block() {
+            // Every networked schema below 10: the old assign permit (never matched, see the module
+            // header); kept only so such filters can still be recognised and removed.
             conditions.push(Cond {
                 field: guid_u128(FWPM_CONDITION_IP_LOCAL_PORT),
                 range: false,
@@ -361,9 +392,9 @@ pub fn add_permits(
     store: &mut dyn FilterStore,
     manifest: &ProvisionManifest,
     proxy: &NetworkProxyManifest,
-    user_sd: &[u8],
+    conditions: &Conditions,
 ) -> Result<()> {
-    let views = expected_filters(manifest, proxy, user_sd)?;
+    let views = expected_filters(manifest, proxy, conditions)?;
     store.add(&views, &manifest.host_sid)
 }
 
@@ -415,12 +446,12 @@ pub fn verify_policy(
     ex: &mut dyn LoopbackExemptions,
     manifest: &ProvisionManifest,
     proxy: &NetworkProxyManifest,
-    user_sd: &[u8],
+    conditions: &Conditions,
 ) -> Result<()> {
     // Every recorded key is examined: a present-but-differing filter (it stays active) must not
     // be hidden by an earlier missing one.
     let (mut changed, mut other) = (None, None);
-    for expected in expected_filters(manifest, proxy, user_sd)? {
+    for expected in expected_filters(manifest, proxy, conditions)? {
         match store.get(expected.key) {
             Ok(None) => {
                 other.get_or_insert_with(|| fail("Required WFP proxy permit filter is missing"));
@@ -468,10 +499,10 @@ pub fn plan_removal(
     ex: &mut dyn LoopbackExemptions,
     manifest: &ProvisionManifest,
     proxy: &NetworkProxyManifest,
-    user_sd: &[u8],
+    conditions: &Conditions,
 ) -> Result<RemovalPlan> {
     let mut filters = Vec::new();
-    for expected in expected_filters(manifest, proxy, user_sd)? {
+    for expected in expected_filters(manifest, proxy, conditions)? {
         if let Some(actual) = store.get(expected.key)? {
             check_permit(&actual, &expected).map_err(|e| {
                 fail(format!(
@@ -927,7 +958,7 @@ fn verify_launch_inner(
     guards: &mut Vec<File>,
 ) -> Result<NetworkAccess> {
     if manifest.schema_version < NETWORK_SCHEMA {
-        return Err(fail("The proxy option needs manifest schema 7"));
+        return Err(fail("The proxy option needs manifest schema 15"));
     }
     // The permit filters come first and win over every other finding: a changed filter stays
     // active in the system, whatever else is wrong.
@@ -955,13 +986,17 @@ fn prefer_changed<T>(policy: Result<()>, rest: Result<T>) -> Result<T> {
 
 fn verify_permits(manifest: &ProvisionManifest, proxy: &NetworkProxyManifest) -> Result<()> {
     let engine = Engine::open()?;
-    let user_sd = expected_condition_bytes(&manifest.user_sid)?;
+    let deny = expected_condition_bytes(manifest, ConditionKind::Deny)?;
+    let permit = expected_condition_bytes(manifest, ConditionKind::Permit)?;
     verify_policy(
         &mut WfpStore(&engine),
         &mut SystemExemptions,
         manifest,
         proxy,
-        &user_sd,
+        &Conditions {
+            deny: &deny,
+            permit: &permit,
+        },
     )
 }
 
@@ -1046,7 +1081,10 @@ mod tests {
 
     type Mutation = Box<dyn Fn(&mut FilterView)>;
 
-    const SD: &[u8] = b"synthetic descriptor bytes";
+    const SD: &Conditions = &Conditions {
+        deny: b"synthetic deny descriptor",
+        permit: b"synthetic permit descriptor",
+    };
 
     #[derive(Default)]
     struct FakeStore {
@@ -1175,9 +1213,9 @@ mod tests {
             assert!(f.permit);
             assert_eq!(f.weight, WeightView::U64(PERMIT_WEIGHT));
             assert_eq!(f.name, "werkWorker wwbox_0123456789ab network proxy permit");
-            // Every permit is TCP only.
-            assert_eq!(has(protocol).unwrap().value, CondValue::U8(6));
             if layer.is_connect() {
+                // The connect permits are TCP only.
+                assert_eq!(has(protocol).unwrap().value, CondValue::U8(6));
                 assert_eq!(f.conditions.len(), 4);
                 assert_eq!(has(port).unwrap().value, CondValue::PortRange(60080, 60089));
                 assert!(has(port).unwrap().range);
@@ -1187,10 +1225,128 @@ mod tests {
                     other => panic!("{other:?}"),
                 }
             } else {
-                // Resource assignment: only the implicit bind of a connect (local port 0).
-                assert_eq!(f.conditions.len(), 3);
-                assert_eq!(has(local).unwrap().value, CondValue::U16(0));
+                // Resource assignment matches the account alone: the bind is classified with the
+                // already chosen local port, so no protocol or port condition can be added.
+                assert_eq!(f.conditions.len(), 1, "{layer:?}");
+                assert!(has(protocol).is_none() && has(local).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn schema_10_assign_permits_are_account_only_and_schema_9_keeps_its_old_definition() {
+        let (mut m, p) = (manifest(), proxy());
+        m.network_proxy = Some(p.clone());
+        let mut assign = |schema: u32| {
+            m.schema_version = schema;
+            expected_filters(&m, &p, SD)
+                .unwrap()
+                .into_iter()
+                .zip(PermitLayer::ALL)
+                .filter(|(_, l)| matches!(l, PermitLayer::AssignV4 | PermitLayer::AssignV6))
+                .map(|(v, _)| v)
+                .collect::<Vec<_>>()
+        };
+        let (new, old) = (assign(10), assign(LEGACY_NETWORK_SCHEMA));
+        // Schemas 11 and 13 have the very same filter definitions as schema 10.
+        assert_eq!(assign(NETWORK_SCHEMA), new);
+        assert_eq!(assign(GIT_OLD_NETWORK_SCHEMA), new);
+        assert_eq!(assign(CRASH_OLD_NETWORK_SCHEMA), new);
+        assert_eq!((new.len(), old.len()), (2, 2));
+        let user = Cond {
+            field: guid_u128(FWPM_CONDITION_ALE_USER_ID),
+            range: false,
+            value: CondValue::Descriptor(SD.permit.to_vec()),
+        };
+        let protocol = Cond {
+            field: guid_u128(FWPM_CONDITION_IP_PROTOCOL),
+            range: false,
+            value: CondValue::U8(6),
+        };
+        let local_port = Cond {
+            field: guid_u128(FWPM_CONDITION_IP_LOCAL_PORT),
+            range: false,
+            value: CondValue::U16(0),
+        };
+        for v in &new {
+            assert_eq!(v.conditions, vec![user.clone()]);
+        }
+        let mut legacy_shape = vec![user, protocol, local_port];
+        legacy_shape.sort();
+        for v in &old {
+            assert_eq!(v.normalized(), legacy_shape);
+        }
+        // Connect permits and listen blocks are identical in both schemas.
+        m.schema_version = NETWORK_SCHEMA;
+        let a = expected_filters(&m, &p, SD).unwrap();
+        m.schema_version = 10;
+        assert_eq!(expected_filters(&m, &p, SD).unwrap(), a);
+        let a = expected_filters(&m, &p, SD).unwrap();
+        m.schema_version = LEGACY_NETWORK_SCHEMA;
+        let b = expected_filters(&m, &p, SD).unwrap();
+        for (i, layer) in PermitLayer::ALL.iter().enumerate() {
+            if !matches!(layer, PermitLayer::AssignV4 | PermitLayer::AssignV6) {
+                assert_eq!(a[i], b[i], "{layer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn removal_accepts_the_assign_permit_of_its_own_schema_only() {
+        let (mut m, p) = (manifest(), proxy());
+        m.network_proxy = Some(p.clone());
+        // Old shape (protocol + local port) for every networked schema below 10 (7 is the
+        // pre-LT2 network schema, 9 the one of the first LT2 build); account-only for 10.
+        let pairs = [
+            (5, 10),
+            (6, 10),
+            (7, 10),
+            (LEGACY_NETWORK_SCHEMA, 10),
+            (LEGACY_NETWORK_SCHEMA, NETWORK_SCHEMA),
+            (LEGACY_NETWORK_SCHEMA, CRASH_OLD_NETWORK_SCHEMA),
+            (CRASH_OLD_NETWORK_SCHEMA, LEGACY_NETWORK_SCHEMA),
+            (CRASH_OLD_NETWORK_SCHEMA, 7),
+            (10, 7),
+            (10, LEGACY_NETWORK_SCHEMA),
+            (NETWORK_SCHEMA, 7),
+            (NETWORK_SCHEMA, LEGACY_NETWORK_SCHEMA),
+        ];
+        // Schemas 10, 11 and 13 share the account-only definition: each removes the others'.
+        for (installed, other) in [
+            (10, NETWORK_SCHEMA),
+            (NETWORK_SCHEMA, 10),
+            (GIT_OLD_NETWORK_SCHEMA, NETWORK_SCHEMA),
+            (NETWORK_SCHEMA, GIT_OLD_NETWORK_SCHEMA),
+            (10, GIT_OLD_NETWORK_SCHEMA),
+            (CRASH_OLD_NETWORK_SCHEMA, NETWORK_SCHEMA),
+            (NETWORK_SCHEMA, CRASH_OLD_NETWORK_SCHEMA),
+            (CRASH_OLD_NETWORK_SCHEMA, GIT_OLD_NETWORK_SCHEMA),
+        ] {
+            m.schema_version = installed;
+            let mut store = FakeStore::default();
+            add_permits(&mut store, &m, &p, SD).unwrap();
+            let mut ex = FakeExemptions::with(&[PACKAGE]);
+            m.schema_version = other;
+            let plan = plan_removal(&mut store, &mut ex, &m, &p, SD).unwrap();
+            assert_eq!(plan.filters.len(), 6, "{installed} as {other}");
+        }
+        for (installed, other) in pairs {
+            m.schema_version = installed;
+            let mut store = FakeStore::default();
+            add_permits(&mut store, &m, &p, SD).unwrap();
+            let mut ex = FakeExemptions::with(&[PACKAGE]);
+            let plan = plan_removal(&mut store, &mut ex, &m, &p, SD).unwrap();
+            assert_eq!(plan.filters.len(), 6, "schema {installed}");
+            let before = store.filters.clone();
+            m.schema_version = other;
+            let error = plan_removal(&mut store, &mut ex, &m, &p, SD).unwrap_err();
+            assert!(
+                error.message.contains("nothing removed"),
+                "{installed} under {other}: {}",
+                error.message
+            );
+            assert_eq!(store.filters, before);
+            assert!(store.deletes.is_empty());
         }
     }
 
@@ -1261,24 +1417,25 @@ mod tests {
             let error = mutate(first, change.as_ref()).unwrap_or_else(|| panic!("{what} accepted"));
             assert!(error.contains(what), "{what}: {error}");
         }
-        // Resource assignment: dropping the TCP condition or the local-port narrowing, or
-        // turning a listen block into a permit, is drift as well.
+        // Resource assignment matches the account alone: adding the old TCP or local-port
+        // narrowing back, or dropping the account condition, is drift (and the permit would
+        // never match again).
         for change in [
             (&|f: &mut FilterView| {
-                f.conditions
-                    .retain(|c| !matches!(c.value, CondValue::U8(_)))
+                f.conditions.push(Cond {
+                    field: guid_u128(FWPM_CONDITION_IP_PROTOCOL),
+                    range: false,
+                    value: CondValue::U8(6),
+                })
             }) as &dyn Fn(&mut FilterView),
             &|f: &mut FilterView| {
-                f.conditions
-                    .retain(|c| !matches!(c.value, CondValue::U16(_)))
+                f.conditions.push(Cond {
+                    field: guid_u128(FWPM_CONDITION_IP_LOCAL_PORT),
+                    range: false,
+                    value: CondValue::U16(0),
+                })
             },
-            &|f: &mut FilterView| {
-                for c in &mut f.conditions {
-                    if let CondValue::U16(port) = &mut c.value {
-                        *port = 8080;
-                    }
-                }
-            },
+            &|f: &mut FilterView| f.conditions.clear(),
         ] {
             assert!(mutate(assign, change).is_some());
         }
@@ -1317,7 +1474,19 @@ mod tests {
         assert!(verify_policy(&mut s, &mut ex, &m, &unrecorded, SD).is_err());
         // Wrong account descriptor expectation.
         let mut ex = FakeExemptions::with(&[PACKAGE]);
-        assert!(verify_policy(&mut s, &mut ex, &m, &p, b"another account").is_err());
+        assert!(
+            verify_policy(
+                &mut s,
+                &mut ex,
+                &m,
+                &p,
+                &Conditions {
+                    deny: b"another account",
+                    permit: b"another account"
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1496,11 +1665,32 @@ mod tests {
     }
 
     #[test]
+    fn listen_blocks_carry_the_deny_descriptor_and_permits_the_permit_descriptor() {
+        let (mut m, p) = (manifest(), proxy());
+        m.network_proxy = Some(p.clone());
+        let views = expected_filters(&m, &p, SD).unwrap();
+        assert_eq!(views.len(), PermitLayer::ALL.len());
+        for (view, layer) in views.iter().zip(PermitLayer::ALL) {
+            let descriptor = view
+                .conditions
+                .iter()
+                .find_map(|c| match &c.value {
+                    CondValue::Descriptor(bytes) => Some(bytes.as_slice()),
+                    _ => None,
+                })
+                .unwrap();
+            let want = if layer.is_block() { SD.deny } else { SD.permit };
+            assert_eq!(descriptor, want, "{layer:?}");
+            assert_eq!(view.permit, !layer.is_block());
+        }
+    }
+
+    #[test]
     fn manifest_stays_backward_compatible() {
-        // A schema 6 manifest has no `network_proxy`; serialising one without the option
+        // A plain-schema manifest has no `network_proxy`; serialising one without the option
         // writes no such key either, so older and newer files read each other.
         let mut m = manifest();
-        m.schema_version = 6;
+        m.schema_version = SCHEMA;
         let json = serde_json::to_value(&m).unwrap();
         assert!(json.get("network_proxy").is_none());
         let back: ProvisionManifest = serde_json::from_value(json).unwrap();
@@ -1517,17 +1707,17 @@ mod tests {
     }
 
     #[test]
-    fn manifest_without_proxy_is_off_and_schema_6_cannot_carry_it() {
+    fn manifest_without_proxy_is_off_and_the_plain_schema_cannot_carry_it() {
         let mut guards = Vec::new();
         assert_eq!(
             verify_launch(&manifest(), &mut guards).unwrap(),
             NetworkAccess::Off
         );
         let mut m = manifest();
-        m.schema_version = 6;
+        m.schema_version = SCHEMA;
         m.network_proxy = Some(proxy());
         match verify_launch(&m, &mut guards).unwrap() {
-            NetworkAccess::Unavailable(message) => assert!(message.contains("schema 7")),
+            NetworkAccess::Unavailable(message) => assert!(message.contains("schema 15")),
             other => panic!("{other:?}"),
         }
     }

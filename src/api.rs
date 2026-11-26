@@ -3121,6 +3121,18 @@ impl SessionHandle {
             .get("workspace_changes")
             .filter(|v| v.as_object().is_some_and(|v| !v.is_empty()))
             .cloned();
+        // Small, content-free fields the local console renders next to the result (the sandbox
+        // receipt and the opaque ids of the local denied-host and launch-scan notes). A bounded
+        // excerpt of an oversized result must not drop them.
+        let local_keys: Vec<(&str, Value)> = [
+            "sandbox_receipt",
+            "net_note",
+            "attach_note",
+            "net_unavailable",
+        ]
+        .into_iter()
+        .filter_map(|key| result.data.get(key).map(|value| (key, value.clone())))
+        .collect();
         let bytes = serde_json::to_vec(&result.data)?;
         if bytes.len() > limit {
             if let Some(store) = &self.engine.inner.artifacts
@@ -3258,6 +3270,9 @@ impl SessionHandle {
                     "repair_protection":result.data["repair_protection"],
                     "truncated":true
                 });
+                for (key, value) in &local_keys {
+                    excerpt[*key] = value.clone();
+                }
                 if let Some(verification) = &verification {
                     excerpt["verification"] =
                         json!({"passed":verification["passed"],"receipt_retained":true});
@@ -3278,6 +3293,9 @@ impl SessionHandle {
                     }
                     excerpt[field] = json!(crate::completion::excerpt(value, value.len() / 2));
                 }
+            }
+            for (key, value) in &local_keys {
+                excerpt[*key] = value.clone();
             }
             result.data = excerpt;
             result.truncated = true;

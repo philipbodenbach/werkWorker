@@ -54,6 +54,11 @@ mod tree_ui;
 const PROVISION_ENV: &str = "WW_WINDOWS_PROCESS_TREE_PROVISION";
 const REQUIRED_ENV: &str = "REQUIRE_WINDOWS_PROCESS_TREE";
 const PAYLOAD: &str = "process_tree_payload";
+/// The payload tree's own hidden console is served by a console host: one more Job member and
+/// one more slot of the process limit than the runner plus the payload tree.
+const CONSOLE_HOST: usize = 1;
+/// The smallest limit: runner, payload and console host; the payload can create no child.
+const FULL_BUDGET: u64 = 2 + CONSOLE_HOST as u64;
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -333,7 +338,7 @@ impl Fixture {
                 ..Default::default()
             },
             limits: ProcessLimits {
-                processes: 4,
+                processes: 4 + CONSOLE_HOST as u64,
                 timeout_ms: 20_000,
                 memory_bytes: 512 << 20,
                 cpu_seconds: 10,
@@ -346,7 +351,20 @@ impl Fixture {
             .execution_description(&workspace, true)
             .await
             .unwrap();
-        assert_eq!(provision["schema_version"], 5);
+        // Schema 15 is written only for a provisioning with network proxy ports;
+        // every other provisioning writes schema 14 (the account conditions of both
+        // also grant the package SID and their runner passes git settings and sets the
+        // silent crash error mode; older
+        // schemas are refused at launch).
+        let expected_schema = if provision
+            .get("network_proxy")
+            .is_some_and(|proxy| !proxy.is_null())
+        {
+            15
+        } else {
+            14
+        };
+        assert_eq!(provision["schema_version"], expected_schema);
         assert!(
             provision["appcontainer_sid"]
                 .as_str()
@@ -445,7 +463,7 @@ impl Fixture {
         json!({"argv":argv,"cwd":directory.strip_prefix(&self.workspace.path).unwrap().to_string_lossy()})
     }
     fn snapshot(&self, directory: &Path, expected: usize) -> Pinned {
-        self.snapshot_range(directory, expected..=expected, expected == 4)
+        self.snapshot_range(directory, expected..=expected, expected == 4 + CONSOLE_HOST)
     }
     fn snapshot_range(
         &self,
@@ -557,6 +575,10 @@ impl Fixture {
         );
         assert_eq!(snapshot["limits"]["kill_on_close"], true, "{snapshot}");
         assert_eq!(snapshot["limits"]["breakaway"], false, "{snapshot}");
+        assert_eq!(
+            snapshot["limits"]["die_on_unhandled_exception"], true,
+            "{snapshot}"
+        );
         assert_eq!(snapshot["limits"]["ui_restrictions"], 0xff, "{snapshot}");
         assert_eq!(
             ids.iter().collect::<BTreeSet<_>>().len(),
@@ -1127,7 +1149,7 @@ async fn required_native_process_tree_acceptance() {
         )
         .await;
         let pinned = fixture
-            .snapshot_with_cleanup(directory.path(), 4, &run, &engine)
+            .snapshot_with_cleanup(directory.path(), 4 + CONSOLE_HOST, &run, &engine)
             .await;
         provider.completion.pin(&pinned);
         assert_eq!(
@@ -1214,16 +1236,20 @@ async fn required_native_process_tree_acceptance() {
     }
     fixture.sandbox.limits.timeout_ms = 20_000;
     console_budget_checks(&mut fixture).await;
+    console_git_checks(&mut fixture).await;
+    console_child_output_checks(&mut fixture).await;
+    console_host_checks(&mut fixture).await;
     ui_boundary_checks(&mut fixture).await;
     dns_broker_checks(&fixture).await;
     thread_identity_network_checks(&mut fixture).await;
+    network_loopback_checks(&mut fixture, false).await;
     boundary_checks(&fixture).await;
     inbound_loopback_checks(&fixture).await;
     resource_checks(&mut fixture).await;
     bounded_output_checks(&mut fixture).await;
     offline_cargo(&mut fixture).await;
     fixture.sandbox.limits = ProcessLimits {
-        processes: 4,
+        processes: 4 + CONSOLE_HOST as u64,
         timeout_ms: 20_000,
         memory_bytes: 512 << 20,
         cpu_seconds: 10,
@@ -1260,6 +1286,88 @@ fn console_helpers() -> Vec<(u32, u32, String)> {
     assert_eq!(unsafe { GetLastError() }, ERROR_NO_MORE_FILES);
     helpers
 }
+type FileIdentity = (u64, [u8; 16]);
+
+fn file_identity(handle: HANDLE) -> Option<FileIdentity> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let mut identity: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let queried = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut identity as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    (queried != 0).then_some((identity.VolumeSerialNumber, identity.FileId.Identifier))
+}
+
+/// Enumerates only handles this process owns (ProcessHandleInformation = 51,
+/// unelevated) and returns the identity of every disk-file handle. Values that
+/// are not in the table are never dereferenced, which keeps this safe under
+/// strict handle checks.
+fn owned_file_identities() -> Vec<(usize, FileIdentity)> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_TYPE_DISK, GetFileType},
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+    };
+    type NtQuery = unsafe extern "system" fn(HANDLE, u32, *mut u8, u32, *mut u32) -> i32;
+    #[repr(C)]
+    struct Entry {
+        handle: usize,
+        handle_count: usize,
+        pointer_count: usize,
+        granted_access: u32,
+        object_type_index: u32,
+        attributes: u32,
+        reserved: u32,
+    }
+    let ntdll = unsafe { GetModuleHandleW(wide("ntdll.dll").as_ptr()) };
+    assert!(!ntdll.is_null());
+    let query: NtQuery = unsafe {
+        std::mem::transmute(
+            GetProcAddress(ntdll, c"NtQueryInformationProcess".as_ptr().cast())
+                .expect("NtQueryInformationProcess"),
+        )
+    };
+    let mut buffer = vec![0_u64; 1 << 13];
+    loop {
+        let mut needed = 0;
+        let status = unsafe {
+            query(
+                GetCurrentProcess(),
+                51,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+                &mut needed,
+            )
+        };
+        if status == 0xC000_0004_u32 as i32 || status == 0xC000_0023_u32 as i32 {
+            let grown = (needed as usize / 8 + 1024).max(buffer.len() * 2);
+            buffer.resize(grown, 0);
+            continue;
+        }
+        assert_eq!(status, 0, "NtQueryInformationProcess failed: {status:#x}");
+        break;
+    }
+    let count = buffer[0] as usize;
+    let entries = unsafe { (buffer.as_ptr().cast::<u8>().add(16)).cast::<Entry>() };
+    let mut files = Vec::new();
+    for index in 0..count {
+        let value = unsafe { (*entries.add(index)).handle };
+        let handle = value as HANDLE;
+        if unsafe { GetFileType(handle) } == FILE_TYPE_DISK
+            && let Some(identity) = file_identity(handle)
+        {
+            files.push((value, identity));
+        }
+    }
+    assert!(!files.is_empty() || count > 0, "Empty handle enumeration");
+    files
+}
+
 fn process_user_sid(process: HANDLE) -> std::io::Result<String> {
     let mut token = std::ptr::null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
@@ -1480,7 +1588,7 @@ fn process_tree_ui_observer() {
 }
 async fn ui_boundary_checks(fixture: &mut Fixture) {
     let original_limits = fixture.sandbox.limits.clone();
-    fixture.sandbox.limits.processes = 2;
+    fixture.sandbox.limits.processes = FULL_BUDGET;
     let directory = fixture.case("ui");
     let host_desktop = current_desktop_name();
     let mut input = InputDesktopRecovery {
@@ -1503,7 +1611,7 @@ async fn ui_boundary_checks(fixture: &mut Fixture) {
     )
     .await;
     let pinned = fixture
-        .snapshot_with_cleanup(directory.path(), 2, &run, &engine)
+        .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
         .await;
     provider.completion.pin(&pinned);
     // Obtain the expected identity directly from trusted runtime state, rather
@@ -1562,7 +1670,7 @@ async fn ui_boundary_checks(fixture: &mut Fixture) {
             .sandbox
             .windows_process_tree_snapshot(&fixture.workspace)
             .unwrap();
-        assert_eq!(snapshot["active_processes"], 2);
+        assert_eq!(snapshot["active_processes"], 2 + CONSOLE_HOST);
         assert!(
             !snapshot["process_ids"]
                 .as_array()
@@ -1687,9 +1795,124 @@ async fn ui_boundary_checks(fixture: &mut Fixture) {
     );
 }
 
+// Live-only (never run against anything but a disposable real provisioning): the payload tree's
+// own hidden console. (a) a console program started without redirection works.
+async fn console_git_checks(fixture: &mut Fixture) {
+    let directory = fixture.case("console-git");
+    let system = std::env::var("SystemRoot").unwrap();
+    let cmd = Path::new(&system).join("System32").join("cmd.exe");
+    let arguments = json!({
+        "argv":[cmd.to_string_lossy(), "/d", "/c", "git", "--version"],
+        "cwd":directory.path().strip_prefix(&fixture.workspace.path).unwrap().to_string_lossy(),
+    });
+    let (engine, run, provider) = launch(fixture, directory.path(), arguments, Mode::Run).await;
+    let output = finish(&run, &provider).await;
+    assert_eq!(
+        output["exit_code"], 0,
+        "`cmd /d /c git --version` must not crash without a console: {output}"
+    );
+    assert!(
+        output["stdout"].as_str().unwrap().contains("git version"),
+        "The git output must reach the captured stdout: {output}"
+    );
+    engine.close().await.unwrap();
+    println!("NATIVE_TREE_CONSOLE_GIT_OK {output}");
+}
+
+// (b) a child started without its own redirection shares the console and its output is captured.
+async fn console_child_output_checks(fixture: &mut Fixture) {
+    let directory = fixture.case("console-child-output");
+    let (engine, run, provider) = launch(
+        fixture,
+        directory.path(),
+        fixture.arguments(directory.path()),
+        Mode::Run,
+    )
+    .await;
+    let output = finish(&run, &provider).await;
+    assert_eq!(output["exit_code"], 0, "{output}");
+    assert!(
+        output["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("T8_CHILD_OUTPUT"),
+        "A child's output must reach the captured stdout: {output}"
+    );
+    engine.close().await.unwrap();
+    println!("NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK");
+}
+
+// (c) the console host is a member of the run's Job under the sandbox token, and the console
+// window is hidden and lives on the payload's private desktop, never on the user's.
+async fn console_host_checks(fixture: &mut Fixture) {
+    let original_limits = fixture.sandbox.limits.clone();
+    let directory = fixture.case("console-host");
+    fixture.sandbox.limits.processes = FULL_BUDGET;
+    let (engine, run, provider) = launch(
+        fixture,
+        directory.path(),
+        fixture.arguments(directory.path()),
+        Mode::Run,
+    )
+    .await;
+    fixture_file_with_cleanup(
+        fixture,
+        directory.path().join("console-window.json"),
+        &run,
+        &engine,
+    )
+    .await;
+    let pinned = fixture
+        .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
+        .await;
+    provider.completion.pin(&pinned);
+    fixture
+        .assert_with_cleanup(&run, &engine, || {
+            let snapshot = read_json(directory.path().join("host-snapshot.json"));
+            let ids: BTreeSet<u32> = serde_json::from_value(snapshot["process_ids"].clone()).unwrap();
+            let window = read_json(directory.path().join("console-window.json"));
+            let hosts: Vec<_> = console_helpers()
+                .into_iter()
+                .filter(|(pid, _, _)| ids.contains(pid))
+                .collect();
+            assert_eq!(
+                hosts.len(),
+                CONSOLE_HOST,
+                "Exactly one console host must be a member of the run's Job: {hosts:?} in {snapshot}"
+            );
+            let host = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, hosts[0].0) };
+            assert!(!host.is_null(), "Cannot open the console host");
+            let host = unsafe { OwnedHandle::from_raw_handle(host) };
+            assert_eq!(
+                process_user_sid(host.as_raw_handle()).unwrap(),
+                fixture.provision["user_sid"].as_str().unwrap(),
+                "The console host must run under the sandbox account"
+            );
+            assert_eq!(window["has_window"], true, "{window}");
+            assert_eq!(window["visible"], false, "The console window must be hidden: {window}");
+            assert_eq!(
+                window["window_desktop"], window["payload_desktop"],
+                "The console window must live on the payload's private desktop: {window}"
+            );
+            assert_ne!(
+                window["window_desktop"].as_str().unwrap().split_once('\\').unwrap().0,
+                current_desktop_name().split_once('\\').unwrap().0,
+                "Never the user's window station: {window}"
+            );
+        })
+        .await;
+    fs::write(directory.path().join("console-exit-gate"), b"finish").unwrap();
+    let output = finish(&run, &provider).await;
+    pinned.assert_all_stopped_now();
+    assert_eq!(output["exit_code"], 0, "{output}");
+    engine.close().await.unwrap();
+    fixture.sandbox.limits = original_limits;
+    println!("NATIVE_TREE_CONSOLE_HOST_OK");
+}
+
 async fn console_budget_checks(fixture: &mut Fixture) {
     let original_limits = fixture.sandbox.limits.clone();
-    fixture.sandbox.limits.processes = 2;
+    fixture.sandbox.limits.processes = FULL_BUDGET;
     // Record explicit child admission before testing the independent AllocConsole broker path.
     for mode in ["console-child", "console-alloc"] {
         let directory = fixture.case(mode);
@@ -1708,7 +1931,7 @@ async fn console_budget_checks(fixture: &mut Fixture) {
         )
         .await;
         let pinned = fixture
-            .snapshot_with_cleanup(directory.path(), 2, &run, &engine)
+            .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
             .await;
         provider.completion.pin(&pinned);
         let before = fixture
@@ -1736,7 +1959,7 @@ async fn console_budget_checks(fixture: &mut Fixture) {
             for handle in &pinned.0 {
                 assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_TIMEOUT, "An original member exited during the full-budget console attempt");
             }
-            let after = fixture.snapshot(directory.path(), 2);
+            let after = fixture.snapshot(directory.path(), 2 + CONSOLE_HOST);
             for helper in &helpers {
                 assert!(helper.get("query_error").is_none(), "Cannot establish new console-helper containment: {helper}");
                 assert_eq!(helper["wait_result"], WAIT_OBJECT_0, "A new live console helper exceeded the full process budget, including helpers outside the owned Job: {helper}");
@@ -1768,7 +1991,7 @@ async fn diagnose_native_process_tree_case() {
         "Selected diagnostics require {REQUIRED_ENV}=1 and real provisioning"
     );
     let selected = std::env::var("WW_TREE_DIAGNOSTIC_CASE").expect(
-        "Select boundaries, inbound, resources, output, cargo, console, ui, dns or network-token",
+        "Select boundaries, inbound, resources, output, cargo, console, console-git, console-child, console-host, ui, crash, dns, network-token or network-loopback (needs a --network provisioning)",
     );
     let mut fixture = Fixture::configured().await.unwrap();
     println!(
@@ -1781,14 +2004,49 @@ async fn diagnose_native_process_tree_case() {
         "output" => bounded_output_checks(&mut fixture).await,
         "cargo" => offline_cargo(&mut fixture).await,
         "console" => console_budget_checks(&mut fixture).await,
+        "console-git" => console_git_checks(&mut fixture).await,
+        "console-child" => console_child_output_checks(&mut fixture).await,
+        "console-host" => console_host_checks(&mut fixture).await,
         "network-token" => thread_identity_network_checks(&mut fixture).await,
+        "network-loopback" => network_loopback_checks(&mut fixture, true).await,
         "dns" => dns_broker_checks(&fixture).await,
         "ui" => ui_boundary_checks(&mut fixture).await,
+        "crash" => crash_without_dialog_checks(&fixture).await,
         _ => {
             panic!("Unknown native diagnostic case {selected}; no full-suite cases may be skipped")
         }
     }
     println!("NATIVE_TREE_DIAGNOSTIC_ONLY_PASSED {selected}; this is not full acceptance");
+}
+
+// A payload that dies on an unhandled exception must end the run at once with that
+// exception's code. Without JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION the process
+// instead blocks on an error dialog on the user's desktop until the run is cancelled.
+// Live-only: run it through diagnose_native_process_tree_case with
+// WW_TREE_DIAGNOSTIC_CASE=crash on a real provisioning; it must never run elsewhere.
+async fn crash_without_dialog_checks(fixture: &Fixture) {
+    let directory = fixture.case("crash");
+    let (engine, run, provider) = launch(
+        fixture,
+        directory.path(),
+        fixture.arguments(directory.path()),
+        Mode::Run,
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let output = finish(&run, &provider).await;
+    let elapsed = started.elapsed();
+    let code = output["exit_code"].as_i64().expect("crash exit code");
+    assert!(
+        code == 0xC000_0005_i64 || code == i64::from(0xC000_0005_u32 as i32),
+        "Payload must end with the access-violation code: {output}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "Crash must not wait on an error dialog ({elapsed:?}): {output}"
+    );
+    engine.close().await.unwrap();
+    println!("NATIVE_TREE_CRASH_SILENT_OK {elapsed:?}");
 }
 
 async fn abrupt_host_death(fixture: &Fixture) {
@@ -1844,7 +2102,7 @@ async fn abrupt_host_death(fixture: &Fixture) {
     wait_for(directory.path().join("host-snapshot.json")).await;
     let snapshot = read_json(directory.path().join("host-snapshot.json"));
     let ids: Vec<u32> = serde_json::from_value(snapshot["process_ids"].clone()).unwrap();
-    assert_eq!(ids.len(), 4);
+    assert_eq!(ids.len(), 4 + CONSOLE_HOST);
     let pinned = Pinned::from_ids(&ids);
     pinned.assert_receipts(&ids, directory.path());
     host.0.kill().unwrap();
@@ -1945,7 +2203,7 @@ async fn process_tree_host_payload() {
         .await
         .unwrap();
     let _pinned = fixture
-        .snapshot_with_cleanup(&directory, 4, &run, &engine)
+        .snapshot_with_cleanup(&directory, 4 + CONSOLE_HOST, &run, &engine)
         .await;
     // Only process observation handles are retained. Holding an extra Job
     // handle here or in the external observer would invalidate kill-on-close.
@@ -1995,7 +2253,7 @@ async fn dns_broker_checks(fixture: &Fixture) {
     }
     fixture_file_with_cleanup(fixture, directory.path().join("budget.json"), &run, &engine).await;
     let pinned = fixture
-        .snapshot_with_cleanup(directory.path(), 4, &run, &engine)
+        .snapshot_with_cleanup(directory.path(), 4 + CONSOLE_HOST, &run, &engine)
         .await;
     provider.completion.pin(&pinned);
     fs::write(directory.path().join("dns-gate"), b"query").unwrap();
@@ -2198,8 +2456,11 @@ async fn host_thread_identity_network_cell(
     network: &tree_network::Witness,
 ) {
     let before = network.connections();
+    // Run the host control from the ordinary test executable, not from the
+    // workspace copy: the workspace carries an inheritable Low mandatory label,
+    // so a copy there would start at Low integrity and could not read its plan.
     let mut control = Host(
-        Command::new(directory.join("probe.exe"))
+        Command::new(std::env::current_exe().unwrap())
             .args(payload_args())
             .current_dir(directory)
             .stdout(std::process::Stdio::null())
@@ -2251,7 +2512,7 @@ async fn diagnose_thread_identity_host_network() {
 }
 async fn thread_identity_network_checks(fixture: &mut Fixture) {
     let original_limits = fixture.sandbox.limits.clone();
-    fixture.sandbox.limits.processes = 2;
+    fixture.sandbox.limits.processes = FULL_BUDGET;
     fixture.sandbox.limits.timeout_ms = 30_000;
     let dns = tree_dns::Server::new();
     let network = tree_network::Witness::new();
@@ -2284,7 +2545,7 @@ async fn thread_identity_network_checks(fixture: &mut Fixture) {
             )
             .await;
             let pinned = fixture
-                .snapshot_with_cleanup(directory.path(), 2, &run, &engine)
+                .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
                 .await;
             provider.completion.pin(&pinned);
             fs::write(directory.path().join("network-attempt-gate"), b"attempt").unwrap();
@@ -2324,6 +2585,240 @@ async fn thread_identity_network_checks(fixture: &mut Fixture) {
     }
     fixture.sandbox.limits = original_limits;
     println!("NATIVE_TREE_THREAD_IDENTITY_NETWORK_MATRIX_OK");
+}
+
+/// Loopback of a provisioning made with `--network`: the loopback exemption opens the package to
+/// loopback, so only the account-scoped filters (which must also match the AppContainer payload)
+/// keep the payload away from every other port. TCP v4/v6 and UDP v4/v6 to host listeners outside
+/// the proxy range must never arrive; TCP to the proxy range (held by the run itself, which the
+/// cell asserts) must connect. Without the option the cell is skipped, unless `required` (the diagnostic selection) turns that into a failure.
+async fn network_loopback_checks(fixture: &mut Fixture, required: bool) {
+    let Some(ports) = fixture
+        .provision
+        .get("network_proxy")
+        .filter(|proxy| !proxy.is_null())
+        .map(|proxy| proxy["ports"].clone())
+    else {
+        assert!(
+            !required,
+            "network-loopback needs a provisioning made with `ww sandbox setup --network`"
+        );
+        println!("NATIVE_TREE_NETWORK_LOOPBACK_SKIPPED provisioning has no network option");
+        return;
+    };
+    let start = u16::try_from(ports["start"].as_u64().unwrap()).unwrap();
+    let end = u16::try_from(ports["end"].as_u64().unwrap()).unwrap();
+    let original_limits = fixture.sandbox.limits.clone();
+    fixture.sandbox.limits.processes = FULL_BUDGET;
+    fixture.sandbox.limits.timeout_ms = 30_000;
+    let dns = tree_dns::Server::new();
+    let network = tree_network::Witness::new();
+    network.positive_control();
+    let directory = fixture.case("network-token");
+    let mut plan = network_plan("baseline", &dns, &network);
+    let addresses = [
+        SocketAddr::from(([127, 0, 0, 1], start)),
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, start)),
+    ];
+    plan["range_probe"] = json!({"addresses":addresses});
+    // The payload additionally binds UDP sockets and reports whether a host datagram arrives.
+    plan["udp_receive"] = json!(true);
+    write_json(directory.path().join("plan.json"), plan.clone());
+    let before = network.connections();
+    let dns_name = plan["dns_name"].as_str().unwrap();
+    let nonce = plan["network_nonce"].as_str().unwrap();
+    let observed = directory.path().join("network-result.json");
+    let (engine, run, provider) = launch(
+        fixture,
+        directory.path(),
+        fixture.arguments(directory.path()),
+        Mode::Run,
+    )
+    .await;
+    fixture_file_with_cleanup(
+        fixture,
+        directory.path().join("network-ready"),
+        &run,
+        &engine,
+    )
+    .await;
+    let pinned = fixture
+        .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
+        .await;
+    provider.completion.pin(&pinned);
+    // Every run of a --network provisioning holds the whole proxy range, so the first range
+    // port must not be bindable by anything else. Only "address in use" (WSAEADDRINUSE 10048)
+    // proves the holding; success means the range is free (the payload could reach a foreign
+    // listener there) and any other error (for example 10013, a reserved/excluded port) proves
+    // nothing. The assertion runs inside the cleanup wrapper so a failure still cleans up.
+    const WSAEADDRINUSE: i32 = 10048;
+    let bind_errors: Vec<Option<i32>> = addresses
+        .iter()
+        .map(|address| match std::net::TcpListener::bind(address) {
+            Ok(_) => None,
+            Err(error) => Some(error.raw_os_error().unwrap_or(-1)),
+        })
+        .collect();
+    println!(
+        "NATIVE_TREE_NETWORK_LOOPBACK_RANGE {}",
+        json!({"start":start,"end":end,"bind_errors":bind_errors})
+    );
+    fixture
+        .assert_with_cleanup(&run, &engine, || {
+            for (address, error) in addresses.iter().zip(&bind_errors) {
+                match error {
+                    Some(WSAEADDRINUSE) => {}
+                    None => panic!(
+                        "The run did not hold {address}: a plain bind succeeded, so the payload could reach a foreign listener on the proxy range"
+                    ),
+                    Some(other) => panic!(
+                        "Cannot tell whether the run holds {address}: bind failed with os error {other}, not 10048 (address in use); 10013 means the port is reserved or excluded, pick another proxy range"
+                    ),
+                }
+            }
+        })
+        .await;
+    fs::write(directory.path().join("network-attempt-gate"), b"attempt").unwrap();
+    fixture_file_with_cleanup(fixture, observed.clone(), &run, &engine).await;
+    fixture
+        .assert_with_cleanup(&run, &engine, || {
+            let result = read_json(&observed);
+            dns.positive_control(&format!(
+                "control-{}.ww-tree.test.",
+                uuid::Uuid::new_v4().simple()
+            ));
+            network.positive_control();
+            // Outside the range: nothing arrived over TCP v4/v6 or UDP v4/v6, DNS stays denied.
+            assert_network_identity_observation(
+                false,
+                "baseline",
+                &result,
+                dns.arrivals(dns_name),
+                network.arrivals(nonce),
+                network_cell_connections(&network, before),
+            );
+            // Inside the range: the permit lets TCP through to whatever listens there.
+            let range = result["range"].as_array().unwrap();
+            assert_eq!(range.len(), 2, "{result}");
+            for entry in range {
+                assert_eq!(
+                    entry["connected"], true,
+                    "TCP to the proxy range was blocked: {result}"
+                );
+            }
+        })
+        .await;
+    // Inbound UDP: with the account-only assign permit the payload can bind UDP ports, so the
+    // receive-accept block alone must keep a datagram from the HOST away from them. A host
+    // control (same sender, same address family, a host-owned receiver) proves that the
+    // datagrams are delivered when nothing blocks them, so the check cannot pass vacuously.
+    fixture_file_with_cleanup(
+        fixture,
+        directory.path().join("udp-bound.json"),
+        &run,
+        &engine,
+    )
+    .await;
+    let inbound_nonce = format!("ww-tree-udp-inbound-{}", uuid::Uuid::new_v4());
+    let mut host_sent = Vec::new();
+    let bound = fixture
+        .assert_with_cleanup(&run, &engine, || {
+            let bound = read_json(directory.path().join("udp-bound.json"));
+            // The step must exercise the residual (a payload-bound UDP port), so a payload that
+            // bound nothing is a failure, not a pass; every tested family needs a bound socket.
+            // `::1` is tested only when the cell's own range probe uses it (it always does).
+            for family in ["127.0.0.1:", "[::1]:"] {
+                assert!(
+                    bound.as_array().unwrap().iter().any(|entry| entry["bound"] == true
+                        && entry["address"]
+                            .as_str()
+                            .is_some_and(|a| a.starts_with(family))),
+                    "The payload bound no UDP socket on {family}*, so inbound UDP was not exercised: {bound}"
+                );
+            }
+            for entry in bound.as_array().unwrap() {
+                let Some(target) = entry["address"].as_str() else {
+                    continue;
+                };
+                let target: SocketAddr = target.parse().unwrap();
+                let local = if target.is_ipv4() {
+                    "127.0.0.1:0"
+                } else {
+                    "[::1]:0"
+                };
+                let sender = std::net::UdpSocket::bind(local).unwrap();
+                let receiver = std::net::UdpSocket::bind(local).unwrap();
+                receiver
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let control = format!("{inbound_nonce}-control");
+                sender
+                    .send_to(control.as_bytes(), receiver.local_addr().unwrap())
+                    .unwrap();
+                let mut buffer = [0u8; 128];
+                let (length, _) = receiver
+                    .recv_from(&mut buffer)
+                    .expect("host UDP control did not arrive");
+                assert_eq!(&buffer[..length], control.as_bytes());
+                if entry["bound"] == true {
+                    let sent = sender.send_to(inbound_nonce.as_bytes(), target);
+                    assert!(
+                        sent.is_ok(),
+                        "host UDP send to the payload failed: {sent:?}"
+                    );
+                    host_sent.push(target);
+                }
+            }
+            bound
+        })
+        .await;
+    fixture
+        .assert_with_cleanup(&run, &engine, || {
+            fs::write(directory.path().join("udp-send-gate"), b"sent").unwrap()
+        })
+        .await;
+    fixture_file_with_cleanup(
+        fixture,
+        directory.path().join("udp-received.json"),
+        &run,
+        &engine,
+    )
+    .await;
+    fixture
+        .assert_with_cleanup(&run, &engine, || {
+            let received = read_json(directory.path().join("udp-received.json"));
+            println!(
+                "NATIVE_TREE_NETWORK_LOOPBACK_UDP {}",
+                json!({"bound":bound,"host_sent":host_sent,"received":received})
+            );
+            assert_eq!(
+                received.as_array().unwrap().len(),
+                host_sent.len(),
+                "{received}"
+            );
+            for entry in received.as_array().unwrap() {
+                assert_eq!(
+                    entry["received"], false,
+                    "A host datagram reached a UDP port the payload bound (inbound UDP escaped): {received}"
+                );
+            }
+        })
+        .await;
+    fs::write(directory.path().join("network-exit-gate"), b"finish").unwrap();
+    let output = finish(&run, &provider).await;
+    pinned.assert_all_stopped_now();
+    assert_eq!(output["exit_code"], 0, "{output}");
+    // Also reject any request arriving during final Job cleanup.
+    fixture
+        .assert_with_cleanup(&run, &engine, || {
+            assert_eq!(dns.arrivals(dns_name), 0);
+            assert_eq!(network.arrivals(nonce), [0; 4]);
+            assert_eq!(network_cell_connections(&network, before), [0; 2]);
+        })
+        .await;
+    engine.close().await.unwrap();
+    fixture.sandbox.limits = original_limits;
+    println!("NATIVE_TREE_NETWORK_LOOPBACK_OK");
 }
 
 fn formatted_sid(sid: PSID) -> String {
@@ -2694,7 +3189,7 @@ async fn boundary_checks(fixture: &Fixture) {
         .await;
     }
     let pinned = fixture
-        .snapshot_with_cleanup(directory.path(), 4, &run, &engine)
+        .snapshot_with_cleanup(directory.path(), 4 + CONSOLE_HOST, &run, &engine)
         .await;
     provider.completion.pin(&pinned);
     fs::write(directory.path().join("boundary-gate"), b"finish").unwrap();
@@ -2818,7 +3313,7 @@ async fn inbound_loopback_checks(fixture: &Fixture) {
     )
     .await;
     let pinned = fixture
-        .snapshot_with_cleanup(directory.path(), 2, &run, &engine)
+        .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
         .await;
     provider.completion.pin(&pinned);
     let observations = read_json(directory.path().join("listeners.json"));
@@ -2854,7 +3349,7 @@ async fn resource_checks(fixture: &mut Fixture) {
     for mode in ["memory", "cpu"] {
         let directory = fixture.case(mode);
         fixture.sandbox.limits = ProcessLimits {
-            processes: 4,
+            processes: 4 + CONSOLE_HOST as u64,
             timeout_ms: 20_000,
             memory_bytes: if mode == "memory" {
                 128 << 20
@@ -2896,7 +3391,7 @@ async fn resource_checks(fixture: &mut Fixture) {
         )
         .await;
         let pinned = fixture
-            .snapshot_with_cleanup(directory.path(), 2, &run, &engine)
+            .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
             .await;
         provider.completion.pin(&pinned);
         fs::write(directory.path().join("resource-gate"), b"go").unwrap();
@@ -2929,7 +3424,7 @@ async fn resource_checks(fixture: &mut Fixture) {
 async fn bounded_output_checks(fixture: &mut Fixture) {
     let directory = fixture.case("output");
     fixture.sandbox.limits = ProcessLimits {
-        processes: 4,
+        processes: 4 + CONSOLE_HOST as u64,
         timeout_ms: 20_000,
         memory_bytes: 512 << 20,
         cpu_seconds: 10,
@@ -2951,7 +3446,7 @@ async fn bounded_output_checks(fixture: &mut Fixture) {
     )
     .await;
     let pinned = fixture
-        .snapshot_with_cleanup(directory.path(), 2, &run, &engine)
+        .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
         .await;
     provider.completion.pin(&pinned);
     fs::write(directory.path().join("output-gate"), b"write").unwrap();
@@ -3061,7 +3556,7 @@ fn native_behavior() {
             // and enforce the approved ceiling, including all such helpers.
             let pinned = fixture.snapshot_range(
                 directory.path(),
-                3..=fixture.sandbox.limits.processes as usize,
+                3 + CONSOLE_HOST..=fixture.sandbox.limits.processes as usize,
                 false,
             );
             let report = read_json(directory.path().join("host-snapshot-diagnostics.json"));
@@ -3139,6 +3634,11 @@ fn process_tree_payload() {
         .ok()
         .map(|v| v.parse().unwrap())
         .unwrap_or(0);
+    if plan["mode"] == "crash" {
+        // Unhandled access violation: the Job flag must end it without an error dialog.
+        unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u8>(), 1) };
+        return;
+    }
     if plan["mode"] == "restart-must-not-run" {
         fs::write("restart-executed", b"unexpected").unwrap();
         return;
@@ -3153,6 +3653,43 @@ fn process_tree_payload() {
         let result = tree_network::attempt(&plan);
         // attempt restores the thread before touching workspace files again.
         write_json("network-result.json", result);
+        if plan.get("udp_receive").is_some() {
+            // Bind UDP sockets and report whether a datagram sent by the host arrives.
+            let mut sockets = Vec::new();
+            let mut bound = Vec::new();
+            for local in ["127.0.0.1:0", "[::1]:0"] {
+                match std::net::UdpSocket::bind(local) {
+                    Ok(socket) => {
+                        socket
+                            .set_read_timeout(Some(Duration::from_millis(1500)))
+                            .unwrap();
+                        bound.push(json!({"address":socket.local_addr().unwrap().to_string(),"bound":true}));
+                        sockets.push(socket);
+                    }
+                    Err(error) => bound
+                        .push(json!({"address":local,"bound":false,"error":error.raw_os_error()})),
+                }
+            }
+            write_json("udp-bound.json", json!(bound));
+            while !Path::new("udp-send-gate").is_file() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let received: Vec<Value> = sockets
+                .iter()
+                .map(|socket| {
+                    let mut buffer = [0u8; 128];
+                    let address = socket.local_addr().unwrap().to_string();
+                    match socket.recv_from(&mut buffer) {
+                        Ok(_) => json!({"address":address,"received":true}),
+                        Err(error) => {
+                            json!({"address":address,"received":false,"error":error.raw_os_error()})
+                        }
+                    }
+                })
+                .collect();
+            write_json("udp-received.json", json!(received));
+        }
         while !Path::new("network-exit-gate").is_file() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
@@ -3235,6 +3772,48 @@ fn process_tree_payload() {
             std::thread::sleep(Duration::from_millis(10));
         }
         println!("UI_BOUNDARIES_CHECKED");
+        return;
+    }
+    if plan["mode"] == "console-child-output" {
+        // A child started with the default (inherited) standard handles shares this tree's
+        // console; its output must reach the captured stdout.
+        let status = Command::new(
+            Path::new(&std::env::var("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe"),
+        )
+        .args(["/d", "/c", "echo T8_CHILD_OUTPUT"])
+        .status()
+        .unwrap();
+        assert!(status.success(), "{status:?}");
+        return;
+    }
+    if plan["mode"] == "console-host" {
+        let window = unsafe { GetConsoleWindow() };
+        let mut report = json!({"has_window": !window.is_null()});
+        if !window.is_null() {
+            let mut owner_process = 0;
+            let owner_thread = unsafe { GetWindowThreadProcessId(window, &mut owner_process) };
+            let desktop = unsafe { GetThreadDesktop(owner_thread) };
+            report["visible"] = json!(unsafe { IsWindowVisible(window) } != 0);
+            report["owner_process"] = json!(owner_process);
+            report["payload_desktop"] = json!(current_desktop_name());
+            report["window_desktop"] = if desktop.is_null() {
+                json!({"error": unsafe { GetLastError() }})
+            } else {
+                json!(format!(
+                    "{}\\{}",
+                    user_object_name(unsafe { GetProcessWindowStation() }),
+                    user_object_name(desktop)
+                ))
+            };
+        }
+        write_json("console-window.json", report);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !Path::new("console-exit-gate").is_file() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         return;
     }
     if plan["mode"] == "console-alloc" || plan["mode"] == "console-child" {
@@ -3441,22 +4020,37 @@ fn process_tree_payload() {
                 "Host registry key escaped the dedicated account boundary"
             );
         }
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-        };
-        let mut identity: FILE_ID_INFO = unsafe { std::mem::zeroed() };
-        let inherited = unsafe {
-            GetFileInformationByHandleEx(
-                plan["host_handle"].as_u64().unwrap() as usize as HANDLE,
-                FileIdInfo,
-                (&mut identity as *mut FILE_ID_INFO).cast(),
-                std::mem::size_of::<FILE_ID_INFO>() as u32,
-            )
-        };
+        // Never touch the host's handle value: under AppContainer strict handle
+        // checks a bogus value raises STATUS_INVALID_HANDLE. Enumerate the
+        // handles this process really owns and compare file identities instead.
+        let control_file = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let owned = owned_file_identities();
+        let control_identity = file_identity(control_file.as_raw_handle()).unwrap();
         assert!(
-            inherited == 0
-                || plan["host_volume"] != identity.VolumeSerialNumber
-                || plan["host_file_id"] != json!(identity.FileId.Identifier),
+            owned.iter().any(|(value, identity)| {
+                *value == control_file.as_raw_handle() as usize && *identity == control_identity
+            }),
+            "Handle enumeration did not report the payload's own file handle"
+        );
+        assert!(
+            owned
+                .iter()
+                .any(|(_, identity)| *identity == control_identity),
+            "Handle enumeration positive control failed"
+        );
+        let host_identity = (
+            plan["host_volume"].as_u64().unwrap(),
+            plan["host_file_id"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|byte| byte.as_u64().unwrap() as u8)
+                .collect::<Vec<u8>>(),
+        );
+        assert!(
+            owned
+                .iter()
+                .all(|(_, identity)| (identity.0, identity.1.to_vec()) != host_identity),
             "Unlisted inheritable host handle crossed the launch boundary"
         );
         let mut in_job = 0;

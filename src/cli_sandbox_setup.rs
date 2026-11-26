@@ -24,9 +24,13 @@ pub struct SetupArgs {
     /// Do not ask for confirmation (the administrator prompt still appears).
     #[arg(long, short = 'y')]
     pub yes: bool,
-    /// Print the preview and the request without changing anything or asking for elevation.
+    /// Print the preview and a request summary without changing anything or asking for
+    /// elevation.
     #[arg(long)]
     pub dry_run: bool,
+    /// With --dry-run: print the complete provisioning request as JSON.
+    #[arg(long, requires = "dry_run")]
+    pub json: bool,
     /// After the setup, attach this existing project folder (a second administrator prompt).
     #[arg(long, value_name = "DIR")]
     pub existing_folder: Option<PathBuf>,
@@ -77,6 +81,9 @@ pub struct RemoveArgs {
     /// Show what would be removed without changing anything or asking for elevation.
     #[arg(long)]
     pub dry_run: bool,
+    /// Print the elevated tool's full JSON report instead of the summary.
+    #[arg(long)]
+    pub json: bool,
     /// Remove the sandbox even if an attached project folder cannot be detached (it keeps its
     /// sandbox permissions and the report names it). Without this flag removal is refused.
     #[arg(long)]
@@ -100,6 +107,9 @@ pub struct AttachArgs {
     /// Show the plan without changing anything or asking for elevation.
     #[arg(long)]
     pub dry_run: bool,
+    /// Print the elevated tool's full JSON report instead of the summary.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -113,6 +123,9 @@ pub struct DetachArgs {
     /// Show the plan without changing anything or asking for elevation.
     #[arg(long)]
     pub dry_run: bool,
+    /// Print the elevated tool's full JSON report instead of the summary.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -443,13 +456,32 @@ fn ask_default_no(question: &str) -> Result<bool> {
     ))
 }
 
+fn no_terminal_error() -> WorkerError {
+    WorkerError::new(
+        "invalid_arguments",
+        "No terminal to ask for confirmation; pass --yes to continue without asking.",
+    )
+}
+
+/// Whether the command can be confirmed at all: with `--yes`, or at a terminal. Checked
+/// before the preview is printed, so a script gets the error instead of a preview and then
+/// the error.
+pub(crate) fn require_confirmation_path(yes: bool) -> Result<()> {
+    confirmation_path(yes, std::io::IsTerminal::is_terminal(&std::io::stdin()))
+}
+
+fn confirmation_path(yes: bool, terminal: bool) -> Result<()> {
+    if yes || terminal {
+        Ok(())
+    } else {
+        Err(no_terminal_error())
+    }
+}
+
 pub(crate) fn confirm(question: &str) -> Result<bool> {
     use std::io::{BufRead, IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
-        return Err(WorkerError::new(
-            "invalid_arguments",
-            "No terminal to ask for confirmation; pass --yes to continue without asking.",
-        ));
+        return Err(no_terminal_error());
     }
     print!("{question} Type 'yes' to continue: ");
     std::io::stdout().flush()?;
@@ -959,7 +991,7 @@ pub(crate) mod windows {
         }
         if workspace.symlink_metadata().is_ok() {
             return Err(WorkerError::new(
-                "invalid_arguments",
+                "sandbox_workspace_exists",
                 format!(
                     "The workspace {} already exists. Choose a new directory with --workspace; an existing folder is never adopted.",
                     workspace.display()
@@ -1123,6 +1155,39 @@ pub(crate) mod windows {
     }
 
     /// The text shown before anything is changed.
+    /// Short description of the provisioning request: the trees it copies and how many paths
+    /// each leaves out. The full request is `--dry-run --json`.
+    pub fn request_summary(request: &ProvisionRequest) -> String {
+        let mut out = format!(
+            "Request summary ({} toolchain trees; the full request is printed with --json):\n",
+            request.toolchain_sources.len()
+        );
+        for (index, source) in request.toolchain_sources.iter().enumerate() {
+            let excludes = request.toolchain_excludes.get(&index).map_or(0, Vec::len);
+            let name = source.file_name().map_or_else(
+                || source.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let reuse = if request.installed_toolchain_indices.contains(&index) {
+                ", reused in place"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  {index}: {name} ({}){reuse}, {excludes} excluded path{}\n",
+                source.display(),
+                if excludes == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(ports) = &request.network_proxy_ports {
+            out.push_str(&format!(
+                "  network proxy ports {}-{}\n",
+                ports.start, ports.end
+            ));
+        }
+        out
+    }
+
     pub fn preview(plan: &SetupPlan) -> String {
         let t = &plan.toolchain;
         let r = &plan.request;
@@ -1435,13 +1500,67 @@ pub(crate) mod windows {
         }
     }
 
+    /// Drops the pretty-printed JSON report (a line `{` up to the line `}`, or one compact
+    /// line starting with `{`) from streamed text; progress lines pass through.
+    #[derive(Default)]
+    pub struct JsonHider {
+        inside: bool,
+    }
+
+    impl JsonHider {
+        pub fn filter(&mut self, text: &str) -> String {
+            let mut out = String::new();
+            for line in text.split_inclusive('\n') {
+                let trimmed = line.trim_end();
+                if self.inside {
+                    self.inside = trimmed != "}";
+                } else if trimmed == "{" {
+                    self.inside = true;
+                } else if !trimmed.starts_with('{') {
+                    out.push_str(line);
+                }
+            }
+            out
+        }
+    }
+
+    /// The first JSON value that starts a line of the tool's output (progress lines may
+    /// precede it).
+    pub fn report_json(output: &str) -> Option<Value> {
+        let start = output
+            .split_inclusive('\n')
+            .scan(0usize, |offset, line| {
+                let at = *offset;
+                *offset += line.len();
+                Some((at, line))
+            })
+            .find(|(_, line)| line.starts_with('{'))?
+            .0;
+        serde_json::Deserializer::from_str(&output[start..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+    }
+
     /// Runs the elevated program on its own thread, printing its report live. Ctrl-C stops
     /// waiting only: the administrator step keeps running on its own.
-    async fn run_elevated(program: PathBuf, args: Vec<String>) -> Result<elevate::Outcome> {
+    ///
+    /// The tool ends with its JSON report. Unless `raw`, that block is not streamed: the caller
+    /// prints a readable summary of it, so nothing appears twice.
+    async fn run_elevated(
+        program: PathBuf,
+        args: Vec<String>,
+        raw: bool,
+    ) -> Result<elevate::Outcome> {
         let (done, result) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
+            let mut hider = JsonHider::default();
             let mut show = |text: &str| {
-                print!("{text}");
+                if raw {
+                    print!("{text}");
+                } else {
+                    print!("{}", hider.filter(text));
+                }
                 let _ = std::io::Write::flush(&mut std::io::stdout());
             };
             let _ = done.send(elevate::run(&program, &args, &mut show));
@@ -1654,6 +1773,9 @@ pub(crate) mod windows {
             )
             .await;
         }
+        if !args.dry_run {
+            require_confirmation_path(args.yes)?;
+        }
         let config_path = config_path()?;
         let toolchain = detect_installed_toolchain()?;
         let mut inputs = base_inputs(args.workspace.clone(), None, args.full_toolchain)?;
@@ -1661,11 +1783,15 @@ pub(crate) mod windows {
         let plan = build_plan(&inputs, toolchain, tree_stats_excluding)?;
         print!("{}", preview(&plan));
         if args.dry_run {
-            println!(
-                "\nRequest for {} --request <file> (would be written to a protected temporary file):\n{}",
-                plan.provisioner.display(),
-                serde_json::to_string_pretty(&plan.request)?
-            );
+            if args.json {
+                println!(
+                    "\nRequest for {} --request <file> (would be written to a protected temporary file):\n{}",
+                    plan.provisioner.display(),
+                    serde_json::to_string_pretty(&plan.request)?
+                );
+            } else {
+                println!("\n{}", request_summary(&plan.request));
+            }
             println!("\nDry run: nothing was changed and no administrator prompt was shown.");
             return Ok(());
         }
@@ -1680,17 +1806,14 @@ pub(crate) mod windows {
         );
         let provisioner = plan.provisioner.clone();
         let request_path = request_file.path.to_string_lossy().into_owned();
-        let outcome = run_elevated(provisioner, vec!["--request".into(), request_path]).await;
+        let outcome = run_elevated(provisioner, vec!["--request".into(), request_path], true).await;
         drop(request_file);
         let outcome = outcome.inspect_err(|_| cleanup_empty_parents(&plan.parent))?;
         let root = plan.request.provisioning_root.clone();
         let manifest = root.join("provisioning.json");
         if outcome.exit_code != 0 || !manifest.is_file() {
-            println!(
-                "\nSetup failed (exit code {}):\n{}",
-                outcome.exit_code,
-                outcome.output.trim_end()
-            );
+            // The tool's text was streamed above; it is not printed a second time.
+            println!("\nSetup failed (exit code {}).", outcome.exit_code);
             if root.exists() {
                 println!(
                     "\nPartial state may remain. Remove it from an elevated terminal with:\n  {} --deprovision \"{}\" --remove-workspace",
@@ -1734,6 +1857,7 @@ pub(crate) mod windows {
                         deny_file: None,
                         yes: args.yes,
                         dry_run: false,
+                        json: false,
                     },
                     true,
                 )
@@ -1757,6 +1881,9 @@ pub(crate) mod windows {
             && std::fs::remove_dir(sandbox_dir).is_ok()
             && let Some(parent) = sandbox_dir.parent()
         {
+            // An empty fetch work folder is werkWorker's own leftover too (`remove_dir` never
+            // deletes content); anything else in the parent keeps the parent.
+            let _ = std::fs::remove_dir(parent.join("fetch"));
             let _ = std::fs::remove_dir(parent);
         }
     }
@@ -1813,9 +1940,32 @@ pub(crate) mod windows {
         pub username: Option<String>,
         pub workspace: Option<PathBuf>,
         pub remove_workspace: bool,
+        /// The provisioning has the loopback-proxy network option (permit filters and the
+        /// loopback exemption exist besides the deny filters).
+        pub networked: bool,
         pub root_stats: TreeStats,
         pub workspace_stats: TreeStats,
         pub config_path: PathBuf,
+    }
+
+    /// After a removal that kept the workspace: where it is and what the next setup needs.
+    pub fn kept_workspace_note(plan: &RemovePlan) -> Option<String> {
+        let workspace = plan.workspace.as_ref().filter(|w| w.exists())?;
+        (!plan.remove_workspace).then(|| {
+            format!(
+                "The workspace {} was kept. The next `ww sandbox setup` needs that folder gone (delete it yourself) or another folder via `--workspace`; setup never adopts an existing folder.",
+                workspace.display()
+            )
+        })
+    }
+
+    /// What the removal does to the network filters, derived from the manifest.
+    pub fn remove_filters_text(networked: bool) -> &'static str {
+        if networked {
+            "the 7 deny filters, the 6 permit filters, the sublayer and the loopback exemption of that account"
+        } else {
+            "the 7 filters and the sublayer of that account"
+        }
     }
 
     pub fn remove_preview(plan: &RemovePlan) -> String {
@@ -1827,9 +1977,10 @@ pub(crate) mod windows {
             None => out.push_str("  Local account and group   (manifest unreadable; the elevated step reads it again)\n"),
         }
         out.push_str("  User profile              of that account\n");
-        out.push_str(
-            "  Network filters           the 7 filters and the sublayer of that account\n",
-        );
+        out.push_str(&format!(
+            "  Network filters           {}\n",
+            remove_filters_text(plan.networked)
+        ));
         out.push_str(&format!(
             "  Runtime folder            {} ({} in {} files)\n",
             plan.root.display(),
@@ -1889,10 +2040,7 @@ pub(crate) mod windows {
 
     /// Readable version of the JSON the provisioner prints.
     pub fn render_deprovision_report(output: &str) -> String {
-        let Some(Ok(report)) = serde_json::Deserializer::from_str(output.trim_start())
-            .into_iter::<Value>()
-            .next()
-        else {
+        let Some(report) = report_json(output) else {
             return output.trim_end().to_owned();
         };
         let flag = |key: &str| {
@@ -1986,6 +2134,7 @@ pub(crate) mod windows {
                 workspace_stats: workspace.as_deref().map(tree_stats).unwrap_or_default(),
                 remove_workspace: remove_workspace
                     && workspace.as_ref().is_some_and(|w| w.exists()),
+                networked: parsed.as_ref().is_some_and(|m| m.network_proxy.is_some()),
                 username: parsed.map(|m| m.username),
                 workspace,
                 attachments: attachments_of(&root.join("provisioning.json")),
@@ -2028,6 +2177,7 @@ pub(crate) mod windows {
             root_stats: tree_stats(&root),
             workspace_stats: workspace.as_deref().map(tree_stats).unwrap_or_default(),
             remove_workspace: remove_workspace && workspace.as_ref().is_some_and(|w| w.exists()),
+            networked: parsed.as_ref().is_some_and(|m| m.network_proxy.is_some()),
             username: parsed.map(|m| m.username),
             workspace,
             attachments: attachments_of(&manifest),
@@ -2069,14 +2219,32 @@ pub(crate) mod windows {
         Ok(())
     }
 
+    /// `--remove-workspace` / `--keep-workspace` as a preselected answer (`None`: ask).
+    pub fn workspace_choice(remove: bool, keep: bool) -> Option<bool> {
+        if remove {
+            Some(true)
+        } else if keep {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     pub async fn remove(args: &RemoveArgs, plain: bool) -> Result<()> {
-        if wants_tui(plain, args.dry_run || args.yes) {
+        if wants_tui(plain, args.dry_run || args.yes || args.json) {
             crate::cli_sandbox_tui::set_plain(plain);
-            return crate::cli_sandbox_tui::run_remove(args.runtime.clone()).await;
+            return crate::cli_sandbox_tui::run_remove(
+                args.runtime.clone(),
+                workspace_choice(args.remove_workspace, args.keep_workspace),
+            )
+            .await;
         }
         let (mut plan, provisioner) =
             load_remove_plan(args.remove_workspace, args.runtime.clone())?;
         let config_path = plan.config_path.clone();
+        if !args.dry_run {
+            require_confirmation_path(args.yes)?;
+        }
         print!("{}", remove_preview(&plan));
         if args.dry_run {
             let arguments = remove_arguments(&plan);
@@ -2113,13 +2281,9 @@ pub(crate) mod windows {
         }
         let arguments = remove_arguments(&plan);
         println!("\nWaiting for the administrator prompt...");
-        let outcome = run_elevated(provisioner.clone(), arguments).await?;
+        let outcome = run_elevated(provisioner.clone(), arguments, args.json).await?;
         if outcome.exit_code != 0 {
-            println!(
-                "\nRemoval failed (exit code {}):\n{}",
-                outcome.exit_code,
-                outcome.output.trim_end()
-            );
+            println!("\nRemoval failed (exit code {}).", outcome.exit_code);
             return Err(WorkerError::new(
                 "cleanup_required",
                 format!(
@@ -2128,12 +2292,17 @@ pub(crate) mod windows {
                 ),
             ));
         }
-        println!("\n{}", render_deprovision_report(&outcome.output));
+        if !args.json {
+            println!("\n{}", render_deprovision_report(&outcome.output));
+        }
         finish_remove(&plan)?;
         println!(
             "Settings entry removed from {}. Process tools are off again.",
             config_path.display()
         );
+        if let Some(note) = kept_workspace_note(&plan) {
+            println!("{note}");
+        }
         Ok(())
     }
 
@@ -2154,6 +2323,9 @@ pub(crate) mod windows {
         pub links: u64,
         /// Write-protected paths and secret files that exist.
         pub deny: Vec<DenyTarget>,
+        /// Attach only: parent folders that get the metadata-only entry (read attributes and
+        /// pass-through) so git can create directories inside the folder.
+        pub ancestors: Vec<PathBuf>,
         pub warnings: Vec<String>,
         /// Uncommitted changes in the folder's git repository (attach only).
         pub git_dirty: Option<usize>,
@@ -2270,6 +2442,7 @@ pub(crate) mod windows {
             files: planned.preflight.files,
             links: planned.preflight.links,
             deny: planned.preflight.deny,
+            ancestors: planned.ancestors,
             warnings,
             git_dirty,
             state: None,
@@ -2372,6 +2545,16 @@ pub(crate) mod windows {
                     )
                 }
             ));
+            if !plan.ancestors.is_empty() {
+                out.push_str(&format!(
+                    "  Parent folders  read attributes and pass-through only, for the sandbox: {}\n                  (no listing, no file content; git needs them to create folders here)\n",
+                    plan.ancestors
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             out.push_str(
                 "  Journal       The original permissions are saved before the first change.\n",
             );
@@ -2400,7 +2583,7 @@ pub(crate) mod windows {
                 out.push_str(&format!("State    {state}\n"));
             }
             out.push_str("\nWill be changed (one administrator prompt, UAC)\n");
-            out.push_str("  Permissions   The folder gets exactly the permissions it had before attaching. Only the\n                three sandbox entries are removed below it; your own entries stay.\n  Ownership     Files the sandbox created are handed back to you.\n  Journal       Deleted last; anything that cannot be restored is reported.\n");
+            out.push_str("  Permissions   The folder gets exactly the permissions it had before attaching. Only the\n                three sandbox entries are removed below it; your own entries stay.\n  Ownership     Files the sandbox created are handed back to you.\n  Parent folders  The read-attributes entries added on them are removed again (kept while\n                  another attached folder still needs them).\n  Journal       Deleted last; anything that cannot be restored is reported.\n");
             for warning in &plan.warnings {
                 out.push_str(&format!("  {warning}\n"));
             }
@@ -2428,10 +2611,7 @@ pub(crate) mod windows {
 
     /// Readable version of the JSON the provisioner prints for attach and detach.
     pub fn render_folder_report(attach: bool, output: &str) -> String {
-        let Some(Ok(report)) = serde_json::Deserializer::from_str(output.trim_start())
-            .into_iter::<Value>()
-            .next()
-        else {
+        let Some(report) = report_json(output) else {
             return output.trim_end().to_owned();
         };
         let mut out = String::new();
@@ -2467,6 +2647,18 @@ pub(crate) mod windows {
                     report["protected_skipped"]
                 ));
             }
+            let parents: Vec<&str> = report["ancestor_grants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !parents.is_empty() {
+                out.push_str(&format!(
+                    "  Parent folders: read attributes and pass-through only, for the sandbox: {}\n",
+                    parents.join(", ")
+                ));
+            }
             out.push_str(&format!("  Use it with: ww --workspace \"{path}\"\n"));
         } else {
             out.push_str(&format!("Detached {path}.\n"));
@@ -2480,6 +2672,26 @@ pub(crate) mod windows {
                 report["stripped"],
                 report["reowned"]
             ));
+            for (key, what) in [
+                ("ancestors_removed", "removed"),
+                (
+                    "ancestors_kept",
+                    "kept (another attached folder still needs them)",
+                ),
+            ] {
+                let parents: Vec<&str> = report[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if !parents.is_empty() {
+                    out.push_str(&format!(
+                        "  Parent folders, read-attributes entry {what}: {}\n",
+                        parents.join(", ")
+                    ));
+                }
+            }
         }
         for warning in report["warnings"]
             .as_array()
@@ -2509,7 +2721,7 @@ pub(crate) mod windows {
     }
 
     pub async fn attach(args: &AttachArgs, plain: bool) -> Result<()> {
-        if wants_tui(plain, args.dry_run || args.yes) {
+        if wants_tui(plain, args.dry_run || args.yes || args.json) {
             crate::cli_sandbox_tui::set_plain(plain);
             return crate::cli_sandbox_tui::run_folder(
                 true,
@@ -2526,23 +2738,29 @@ pub(crate) mod windows {
         })
         .await
         .map_err(|e| WorkerError::new("internal", e.to_string()))??;
-        run_folder_plan(&plan, args.yes, args.dry_run).await
+        run_folder_plan(&plan, args.yes, args.dry_run, args.json).await
     }
 
     pub async fn detach(args: &DetachArgs, plain: bool) -> Result<()> {
-        if wants_tui(plain, args.dry_run || args.yes) {
+        if wants_tui(plain, args.dry_run || args.yes || args.json) {
             crate::cli_sandbox_tui::set_plain(plain);
             return crate::cli_sandbox_tui::run_folder(false, args.folder.clone(), None).await;
         }
         let plan = load_detach_plan(&args.folder)?;
-        run_folder_plan(&plan, args.yes, args.dry_run).await
+        run_folder_plan(&plan, args.yes, args.dry_run, args.json).await
     }
 
-    async fn run_folder_plan(plan: &FolderPlan, yes: bool, dry_run: bool) -> Result<()> {
+    async fn run_folder_plan(
+        plan: &FolderPlan,
+        yes: bool,
+        dry_run: bool,
+        json: bool,
+    ) -> Result<()> {
         if dry_run {
             print!("{}", attach_dry_run_text(plan));
             return Ok(());
         }
+        require_confirmation_path(yes)?;
         print!("{}", folder_preview(plan));
         let question = if plan.attach && plan.large() {
             format!(
@@ -2559,17 +2777,16 @@ pub(crate) mod windows {
             return Ok(());
         }
         println!("\nWaiting for the administrator prompt...");
-        let outcome = run_elevated(plan.provisioner.clone(), folder_arguments(plan)).await?;
+        let outcome = run_elevated(plan.provisioner.clone(), folder_arguments(plan), json).await?;
         if outcome.exit_code != 0 {
             println!(
-                "\n{} failed (exit code {}):\n{}",
+                "\n{} failed (exit code {}).",
                 if plan.attach {
                     "Attaching"
                 } else {
                     "Detaching"
                 },
-                outcome.exit_code,
-                outcome.output.trim_end()
+                outcome.exit_code
             );
             return Err(if plan.attach {
                 WorkerError::new(
@@ -2589,7 +2806,9 @@ pub(crate) mod windows {
                 )
             });
         }
-        println!("\n{}", render_folder_report(plan.attach, &outcome.output));
+        if !json {
+            println!("\n{}", render_folder_report(plan.attach, &outcome.output));
+        }
         Ok(())
     }
 
@@ -2614,6 +2833,14 @@ pub(crate) mod windows {
         pub orphans: Vec<Orphan>,
         /// Attached project folders with their verified state.
         pub attachments: Vec<werk_worker::runtime::windows_provision::AttachmentInfo>,
+        /// Nothing is provisioned but the default workspace folder exists (a workspace that
+        /// `ww sandbox remove` kept): the next setup refuses it.
+        pub kept_workspace: Option<PathBuf>,
+    }
+
+    /// The workspace `ww sandbox setup` creates by default: `%USERPROFILE%\werkworker-workspace`.
+    pub fn default_workspace() -> Option<PathBuf> {
+        env_path("USERPROFILE").map(|p| p.join("werkworker-workspace"))
     }
 
     pub struct Orphan {
@@ -2637,6 +2864,9 @@ pub(crate) mod windows {
                 path,
             })
             .collect();
+        if !status.configured {
+            status.kept_workspace = default_workspace().filter(|w| w.symlink_metadata().is_ok());
+        }
         status
     }
 
@@ -2657,6 +2887,7 @@ pub(crate) mod windows {
             config_error: None,
             attachments: Vec::new(),
             orphans: Vec::new(),
+            kept_workspace: None,
             config_path: config_path.clone(),
         };
         let Some(path) = config_path.filter(|p| p.symlink_metadata().is_ok()) else {
@@ -2713,6 +2944,27 @@ pub(crate) mod windows {
         out
     }
 
+    /// Short text left in the scrollback when the status screen closes: whether the sandbox
+    /// is provisioned, and the next step when there is one.
+    pub fn status_summary(status: &Status) -> String {
+        let text = render_status(status);
+        let mut lines = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if let Some(value) = line.strip_prefix("Provisioned: ") {
+                lines.insert(0, format!("Process sandbox provisioned: {value}"));
+            } else if line.starts_with("Next step:")
+                || line.starts_with("Settings file: REJECTED")
+                || line.starts_with("Workspace folder:")
+            {
+                lines.push(line.to_owned());
+            }
+        }
+        if lines.is_empty() {
+            lines.push("Process sandbox status: see `ww sandbox status --json`.".to_owned());
+        }
+        lines.join("\n")
+    }
+
     /// One line per attached folder (empty without any).
     pub fn render_attachments(attachments: &[AttachmentInfo]) -> String {
         let mut out = String::new();
@@ -2743,9 +2995,15 @@ pub(crate) mod windows {
         if !status.configured {
             out.push_str("  Provisioned: no\n");
             out.push_str("  Process tools run only in the single-process profile.\n");
-            out.push_str(
-                "  Next step: run `ww sandbox setup` (needs one administrator approval).\n",
-            );
+            match &status.kept_workspace {
+                Some(workspace) => out.push_str(&format!(
+                    "  Workspace folder: {} exists (kept from an earlier sandbox)\n  Next step: delete that folder yourself if it is not needed, or run `ww sandbox setup --workspace <new folder>`; setup never adopts an existing folder.\n",
+                    workspace.display()
+                )),
+                None => out.push_str(
+                    "  Next step: run `ww sandbox setup` (needs one administrator approval).\n",
+                ),
+            }
             return out;
         }
         let usable = matches!(status.verified, Some(Ok(())));
@@ -2931,6 +3189,10 @@ pub(crate) mod windows {
                         secret: true,
                     },
                 ],
+                ancestors: vec![
+                    PathBuf::from(r"C:\Users\me"),
+                    PathBuf::from(r"C:\Users\me\code"),
+                ],
                 warnings: vec!["The git repository has 3 uncommitted change(s).".into()],
                 git_dirty: Some(3),
                 ..FolderPlan::default()
@@ -2951,6 +3213,8 @@ pub(crate) mod windows {
                 "Write-denied  .git",
                 "Secret files  1 unreadable and unwritable",
                 ".env",
+                r"Parent folders  read attributes and pass-through only, for the sandbox: C:\Users\me, C:\Users\me\code",
+                "no listing, no file content",
                 "uncommitted",
                 "can modify and delete files in this folder",
                 "The sandbox cannot rename or delete folders that already exist (it can still change and delete files inside them)",
@@ -2989,6 +3253,7 @@ pub(crate) mod windows {
             );
             let text = folder_preview(&detach);
             assert!(text.contains("never deleted") && text.contains("exactly the permissions"));
+            assert!(text.contains("read-attributes entries added on them are removed again"));
         }
 
         #[test]
@@ -3026,26 +3291,29 @@ pub(crate) mod windows {
         fn reports_render_in_plain_words() {
             let attached = render_folder_report(
                 true,
-                r#"{"id":"a","path":"C:\\p","objects":42,"resumed":false,"already_attached":false,"links_skipped":0,"protected_skipped":2,"deny_targets":[".git",".env"],"warnings":["x skipped"]}"#,
+                r#"{"id":"a","path":"C:\\p","objects":42,"resumed":false,"already_attached":false,"links_skipped":0,"protected_skipped":2,"deny_targets":[".git",".env"],"ancestor_grants":["C:\\Temp","C:\\Temp\\w"],"warnings":["x skipped"]}"#,
             );
             for needle in [
                 "Attached C:\\p: 42 objects",
                 "Protected: .git, .env",
                 "2 objects block",
                 "Warning: x skipped",
+                r"Parent folders: read attributes and pass-through only, for the sandbox: C:\Temp, C:\Temp\w",
                 "ww --workspace",
             ] {
                 assert!(attached.contains(needle), "{needle}: {attached}");
             }
             let detached = render_folder_report(
                 false,
-                r#"{"path":"C:\\p","root_restored_exactly":true,"stripped":9,"reowned":2,"problems":["left one"]}"#,
+                r#"{"path":"C:\\p","root_restored_exactly":true,"stripped":9,"reowned":2,"ancestors_removed":["C:\\Temp\\w"],"ancestors_kept":["C:\\Temp"],"problems":["left one"]}"#,
             );
             for needle in [
                 "Detached C:\\p",
                 "restored exactly",
                 "9 entries",
                 "2 files handed back",
+                r"read-attributes entry removed: C:\Temp\w",
+                r"read-attributes entry kept (another attached folder still needs them): C:\Temp",
                 "Warning: left one",
             ] {
                 assert!(detached.contains(needle), "{needle}: {detached}");
@@ -3402,6 +3670,7 @@ pub(crate) mod windows {
                 workspace: None,
                 yes: false,
                 dry_run: false,
+                json: false,
                 existing_folder: None,
                 with_git: false,
                 with_python: false,
@@ -3510,6 +3779,7 @@ pub(crate) mod windows {
                 "{}",
                 error.message
             );
+            assert_eq!(error.code, "sandbox_workspace_exists");
             assert!(
                 !input.local_app_data.exists(),
                 "planning must not create directories"
@@ -3596,6 +3866,7 @@ pub(crate) mod windows {
             assert!(orphan_runtimes(&dir.path().join("nothing"), None).is_empty());
             // Status lists them with the removal command.
             let status = Status {
+                kept_workspace: None,
                 attachments: Vec::new(),
                 orphans: vec![Orphan {
                     path: base.join("runtime-2"),
@@ -3712,6 +3983,15 @@ pub(crate) mod windows {
                 [r"--deprovision", r"C:\sb\runtime-1", "--remove-workspace"]
             );
             plan.remove_workspace = false;
+            assert!(remove_preview(&plan).contains("the 7 filters and the sublayer"));
+            plan.networked = true;
+            let networked = remove_preview(&plan);
+            assert!(
+                networked.contains("7 deny filters, the 6 permit filters")
+                    && networked.contains("loopback exemption"),
+                "{networked}"
+            );
+            plan.networked = false;
             assert!(remove_preview(&plan).contains("is KEPT"));
             assert_eq!(
                 remove_arguments(&plan),
@@ -3722,7 +4002,7 @@ pub(crate) mod windows {
         #[test]
         fn deprovision_report_is_rendered_readably() {
             let json = r#"{"username":"wwbox_0123456789ab","user_sid":"S-1-5-21-9","network_filters_removed":7,"network_sublayer_removed":true,"profile_removed":true,"account_removed":true,"writer_group_removed":true,"provisioning_root_removed":true,"workspace":"C:\\ws","workspace_removed":false,"warnings":["odd"]}
-Workspace retained: C:\ws (pass --remove-workspace to delete it)."#;
+Workspace retained: the workspace (pass --remove-workspace to delete it)."#;
             let text = render_deprovision_report(json);
             assert!(text.contains("Network filters removed: 7"), "{text}");
             assert!(!text.contains("Proxy permit"), "{text}");
@@ -3751,8 +4031,142 @@ Workspace retained: C:\ws (pass --remove-workspace to delete it)."#;
         }
 
         #[test]
+        fn status_names_a_kept_workspace_as_the_next_step() {
+            let status = Status {
+                kept_workspace: Some(PathBuf::from(r"C:\Users\me\werkworker-workspace")),
+                attachments: Vec::new(),
+                orphans: vec![],
+                configured: false,
+                manifest: None,
+                manifest_present: false,
+                verified: None,
+                username: None,
+                root: None,
+                root_stats: TreeStats::default(),
+                workspace: None,
+                workspace_stats: TreeStats::default(),
+                receipt_present: false,
+                config_path: None,
+                config_error: None,
+            };
+            let text = render_status(&status);
+            assert!(
+                text.contains("werkworker-workspace") && text.contains("--workspace <new folder>"),
+                "{text}"
+            );
+            assert!(!text.contains("run `ww sandbox setup` (needs"), "{text}");
+            let summary = status_summary(&status);
+            assert!(
+                summary.starts_with("Process sandbox provisioned: no")
+                    && summary.contains("Next step:"),
+                "{summary}"
+            );
+        }
+
+        #[test]
+        fn kept_workspace_note_only_when_it_is_kept_and_exists() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut plan = RemovePlan {
+                workspace: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            };
+            let note = kept_workspace_note(&plan).unwrap();
+            assert!(
+                note.contains("was kept") && note.contains("--workspace"),
+                "{note}"
+            );
+            plan.remove_workspace = true;
+            assert!(kept_workspace_note(&plan).is_none());
+            plan.remove_workspace = false;
+            plan.workspace = Some(dir.path().join("gone"));
+            assert!(kept_workspace_note(&plan).is_none());
+        }
+
+        #[test]
+        fn streamed_report_json_is_hidden_and_found_after_progress_lines() {
+            let mut hider = JsonHider::default();
+            let mut shown = String::new();
+            for chunk in [
+                "Verifying provisioning...\n",
+                "Removing profile...\n{\n",
+                "  \"username\": \"wwbox\",\n  \"nested\": {\n    \"a\": 1\n  }\n}\n",
+                "Workspace retained: the workspace (pass --remove-workspace to delete it).\n",
+            ] {
+                shown.push_str(&hider.filter(chunk));
+            }
+            assert_eq!(
+                shown,
+                "Verifying provisioning...\nRemoving profile...\nWorkspace retained: the workspace (pass --remove-workspace to delete it).\n"
+            );
+            let output = "Verifying...\nRemoving profile...\n{\n  \"username\": \"wwbox\",\n  \"account_removed\": true,\n  \"workspace_removed\": false\n}\nWorkspace retained: the workspace\n";
+            let report = report_json(output).unwrap();
+            assert_eq!(report["username"], "wwbox");
+            // With progress lines in front the readable report is still produced, once.
+            let text = render_deprovision_report(output);
+            assert!(text.starts_with("Removal report"), "{text}");
+            assert!(!text.contains("Verifying"), "{text}");
+            assert!(report_json("no json here\n").is_none());
+        }
+
+        #[test]
+        fn confirmation_needs_yes_or_a_terminal_before_anything_is_shown() {
+            assert!(confirmation_path(true, false).is_ok());
+            assert!(confirmation_path(false, true).is_ok());
+            let error = confirmation_path(false, false).unwrap_err();
+            assert_eq!(error.code, "invalid_arguments");
+            assert!(error.message.contains("--yes"), "{}", error.message);
+        }
+
+        #[test]
+        fn request_summary_counts_excludes_per_tree() {
+            let mut excludes = BTreeMap::new();
+            excludes.insert(1usize, vec!["Doc".to_owned(), "include".to_owned()]);
+            let request = ProvisionRequest {
+                provisioning_root: PathBuf::from(r"C:\sb\runtime-1"),
+                workspace: PathBuf::from(r"C:\ws"),
+                runner_source: PathBuf::from(r"C:\ww\ww-windows-runner.exe"),
+                host_sid: "S-1-5-21-1".into(),
+                toolchain_sources: vec![PathBuf::from(r"C:\rust"), PathBuf::from(r"C:\Python310")],
+                installed_toolchain_indices: vec![],
+                toolchain_environment: BTreeMap::new(),
+                toolchain_excludes: excludes,
+                network_proxy_ports: None,
+                network_ca_bundle: None,
+            };
+            let text = request_summary(&request);
+            assert!(text.contains("2 toolchain trees"), "{text}");
+            assert!(
+                text.contains("Python310") && text.contains("2 excluded paths"),
+                "{text}"
+            );
+            assert!(text.contains("0 excluded paths"), "{text}");
+            assert!(text.lines().count() < 6, "{text}");
+        }
+
+        #[test]
+        fn empty_fetch_folder_goes_with_the_sandbox_parent_on_remove() {
+            let base = tempfile::tempdir().unwrap();
+            let parent = base.path().join("werkWorker");
+            let sandbox = parent.join("sandbox");
+            std::fs::create_dir_all(&sandbox).unwrap();
+            std::fs::create_dir_all(parent.join("fetch")).unwrap();
+            cleanup_empty_parents(&sandbox);
+            assert!(
+                !parent.exists(),
+                "empty sandbox, fetch and parent are all tidied"
+            );
+            // Anything else in the parent (for example the store folder) stays untouched.
+            std::fs::create_dir_all(&sandbox).unwrap();
+            std::fs::create_dir_all(parent.join("fetch/ww-fetch-1")).unwrap();
+            cleanup_empty_parents(&sandbox);
+            assert!(parent.join("fetch/ww-fetch-1").exists() && parent.exists());
+            assert!(!sandbox.exists());
+        }
+
+        #[test]
         fn status_without_configuration_says_how_to_start() {
             let status = Status {
+                kept_workspace: None,
                 attachments: Vec::new(),
                 orphans: vec![],
                 configured: false,
@@ -3775,6 +4189,7 @@ Workspace retained: C:\ws (pass --remove-workspace to delete it)."#;
         #[test]
         fn status_explains_a_user_mismatch_and_a_crash_receipt() {
             let status = Status {
+                kept_workspace: None,
                 attachments: Vec::new(),
                 orphans: vec![],
                 configured: true,

@@ -209,6 +209,24 @@ fn sockets(configuration: &Value, nonce: &str) -> Value {
     }
     json!(results)
 }
+/// Plain TCP connects to the loopback addresses named by `probe["addresses"]` (no payload bytes).
+fn range_probe(probe: &Value) -> Value {
+    let results: Vec<Value> = probe["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|address| {
+            let socket: SocketAddr = serde_json::from_value(address.clone()).unwrap();
+            match TcpStream::connect_timeout(&socket, Duration::from_millis(750)) {
+                Ok(_) => json!({"address":socket,"connected":true,"error":null}),
+                Err(error) => {
+                    json!({"address":socket,"connected":false,"error":error.raw_os_error()})
+                }
+            }
+        })
+        .collect();
+    json!(results)
+}
 struct RestoreThread(bool);
 impl RestoreThread {
     fn restore(&mut self) {
@@ -277,11 +295,12 @@ pub fn attempt(plan: &Value) -> Value {
         plan["dns_name"].as_str().unwrap(),
     );
     let transport = sockets(&plan["network"], plan["network_nonce"].as_str().unwrap());
+    let range = plan.get("range_probe").map(range_probe);
     restore.restore();
     // The thread identity is restored before Winsock cleanup, including unwind
     // paths (RestoreThread is constructed after WinsockLibrary).
     winsock["cleanup"] = library.close();
     json!({"variant":variant,"winsock":winsock,"applied":true,"network_attempted":true,
-        "dns":{"status":status,"record":record},"transport":transport,
+        "dns":{"status":status,"record":record},"transport":transport,"range":range,
         "revert":if variant == "baseline" { "not-needed" } else { "succeeded" }})
 }

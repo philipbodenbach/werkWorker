@@ -935,6 +935,269 @@ mod tests {
         assert!(token_groups(&capabilities).unwrap().is_empty());
     }
 
+    /// Whether `AccessCheck` grants `mask` to `token` under the DACL `sddl` (owner and group are
+    /// added because `AccessCheck` needs a complete descriptor; WFP evaluates the same way).
+    fn grants(token: HANDLE, dacl: &str, mask: u32) -> bool {
+        grants_mapped(token, dacl, mask, ZERO_MAPPING)
+    }
+    const ZERO_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
+        GenericRead: 0,
+        GenericWrite: 0,
+        GenericExecute: 0,
+        GenericAll: 0,
+    };
+    /// The WFP object generic mapping (fwpmu.h, SDK 10.0.26100.0): FWPM_GENERIC_WRITE contains FWPM_ACTRL_ADD
+    /// (0x1), so a write-restricted token may be checked in its restricted pass as well.
+    const FWPM_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
+        GenericRead: 0x2_01D4,
+        GenericWrite: 0x3_040B,
+        GenericExecute: 0x2_0220,
+        GenericAll: 0xF_07FF,
+    };
+    fn grants_mapped(token: HANDLE, dacl: &str, mask: u32, mapping: GENERIC_MAPPING) -> bool {
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide(format!("O:SYG:SY{dacl}")).as_ptr(),
+                    1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0,
+            "SDDL {dacl}"
+        );
+        let descriptor = Local(descriptor);
+        let mut set: PRIVILEGE_SET = unsafe { zeroed() };
+        let mut set_length = size_of::<PRIVILEGE_SET>() as u32;
+        let (mut granted, mut status) = (0u32, 0i32);
+        assert_ne!(
+            unsafe {
+                AccessCheck(
+                    descriptor.0,
+                    token,
+                    mask,
+                    &mapping,
+                    &mut set,
+                    &mut set_length,
+                    &mut granted,
+                    &mut status,
+                )
+            },
+            0,
+            "AccessCheck failed: {:#x}",
+            unsafe { GetLastError() }
+        );
+        status != 0 && granted == mask
+    }
+
+    /// The evidence behind the network-filter condition: WFP matches an account condition with
+    /// an access check against the socket's token. A lowbox (AppContainer) token passes such a
+    /// check only when the package SID is granted as well, so a condition naming only the
+    /// account never matches the payload.
+    #[test]
+    fn a_lowbox_token_needs_the_package_grant_in_the_wfp_condition() {
+        let own = own_payload();
+        let payload = own.token.as_raw_handle();
+        // The payload's own account, as the sandbox account is for a real payload.
+        let user = own.account[0].clone();
+        let mut base = null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE,
+                    &mut base,
+                )
+            },
+            0
+        );
+        let base = owned(base).unwrap();
+        let mut plain = null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateTokenEx(
+                    base.as_raw_handle(),
+                    MAXIMUM_ALLOWED_ACCESS,
+                    null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut plain,
+                )
+            },
+            0
+        );
+        let plain = owned(plain).unwrap();
+        let lowbox = lowbox_token(base.as_raw_handle(), PACKAGE).unwrap();
+        let account_only = format!("D:(A;;0x1;;;{user})");
+        let with_package = format!("D:(A;;0x1;;;{user})(A;;0x1;;;{PACKAGE})");
+        let seen = [
+            ("plain", plain.as_raw_handle()),
+            ("lowbox", lowbox.as_raw_handle()),
+            ("payload", payload),
+        ]
+        .map(|(name, token)| {
+            (
+                name,
+                grants(token, &account_only, 1),
+                grants(token, &with_package, 1),
+            )
+        });
+        eprintln!("(token, account-only SD, account+package SD): {seen:?}");
+        assert!(seen[0].1 && seen[0].2, "plain token: {seen:?}");
+        assert!(!seen[1].1 && seen[1].2, "lowbox token: {seen:?}");
+        assert!(!seen[2].1 && seen[2].2, "payload token: {seen:?}");
+    }
+
+    /// The full matrix behind the production conditions (old account-only SD, deny SD, permit SD)
+    /// for every token kind this account can hold, under a zero mapping and the WFP generic
+    /// mapping. Negative controls: another package's lowbox token matches the deny SD but not
+    /// the permit SD; descriptors naming another user match no token of this user (the same
+    /// property as a token of another user failing the descriptor of this account).
+    /// An LPAC token cannot be built unelevated; it is covered by the S-1-15-2-2 ACE of the deny SD.
+    #[test]
+    fn production_conditions_match_exactly_the_intended_tokens() {
+        const OTHER_PACKAGE: &str = "S-1-15-2-9-9-9-9-9-9-9";
+        let mut base = null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY
+                        | TOKEN_DUPLICATE
+                        | TOKEN_ASSIGN_PRIMARY
+                        | TOKEN_ADJUST_DEFAULT
+                        | TOKEN_ADJUST_PRIVILEGES,
+                    &mut base,
+                )
+            },
+            0
+        );
+        let base = owned(base).unwrap();
+        let user = enabled_groups(base.as_raw_handle()).unwrap()[0].clone();
+        let restricted =
+            runner::restricted_token_from(base.as_raw_handle(), &user, PACKAGE, WRITER).unwrap();
+        let mut plain = null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateTokenEx(
+                    base.as_raw_handle(),
+                    MAXIMUM_ALLOWED_ACCESS,
+                    null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut plain,
+                )
+            },
+            0
+        );
+        let plain = owned(plain).unwrap();
+        let tokens = [
+            ("plain", plain),
+            (
+                "lowbox",
+                lowbox_token(base.as_raw_handle(), PACKAGE).unwrap(),
+            ),
+            (
+                "other-package lowbox",
+                lowbox_token(base.as_raw_handle(), OTHER_PACKAGE).unwrap(),
+            ),
+            (
+                "payload",
+                payload_from(restricted.as_raw_handle(), PACKAGE, WRITER)
+                    .unwrap()
+                    .token,
+            ),
+            (
+                "other-package payload",
+                payload_from(restricted.as_raw_handle(), OTHER_PACKAGE, WRITER)
+                    .unwrap()
+                    .token,
+            ),
+        ];
+        let stranger = "S-1-5-21-1-2-3-4001";
+        let descriptors = |user: &str| {
+            [
+                ("old", format!("D:(A;;0x1;;;{user})")),
+                (
+                    "deny",
+                    format!(
+                        "D:(A;;0x1;;;{user})(A;;0x1;;;AC)(A;;0x1;;;S-1-15-2-2)(A;;0x1;;;{WRITER})"
+                    ),
+                ),
+                (
+                    "permit",
+                    format!("D:(A;;0x1;;;{user})(A;;0x1;;;{PACKAGE})(A;;0x1;;;{WRITER})"),
+                ),
+            ]
+        };
+        // Expected per token (rows) and descriptor (old, deny, permit).
+        let expected = [
+            [true, true, true],   // plain
+            [false, true, true],  // lowbox of the manifest package
+            [false, true, false], // lowbox of another package
+            [false, true, true],  // production payload token
+            [false, true, false], // payload shape in another package
+        ];
+        let mut matrix = Vec::new();
+        for (mapping_name, mapping) in [("zero", ZERO_MAPPING), ("fwpm", FWPM_MAPPING)] {
+            for (row, (name, token)) in tokens.iter().enumerate() {
+                for (column, (kind, sddl)) in descriptors(&user).iter().enumerate() {
+                    let granted = grants_mapped(token.as_raw_handle(), sddl, 1, mapping);
+                    matrix.push(format!("{mapping_name:4} {name:22} {kind:7} -> {granted}"));
+                    assert_eq!(
+                        granted, expected[row][column],
+                        "{mapping_name} {name} vs {kind}"
+                    );
+                }
+                for (kind, sddl) in descriptors(stranger) {
+                    let granted = grants_mapped(token.as_raw_handle(), &sddl, 1, mapping);
+                    matrix.push(format!(
+                        "{mapping_name:4} {name:22} {kind:7} (other user) -> {granted}"
+                    ));
+                    assert!(!granted, "{mapping_name} {name} vs other-user {kind}");
+                }
+            }
+        }
+        // The mapping matters: a write-restricted, non-AppContainer token (restricting SIDs like
+        // the payload's) against a descriptor without the writer ACE. Under the WFP mapping 0x1
+        // is a write right, so the restricted pass runs and fails; with the writer ACE it passes.
+        let mut write_restricted = null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateTokenEx(
+                    restricted.as_raw_handle(),
+                    MAXIMUM_ALLOWED_ACCESS,
+                    null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut write_restricted,
+                )
+            },
+            0
+        );
+        let write_restricted = owned(write_restricted).unwrap();
+        let without_writer = format!("D:(A;;0x1;;;{user})");
+        let with_writer = format!("D:(A;;0x1;;;{user})(A;;0x1;;;{WRITER})");
+        for (mapping_name, mapping, without_expected) in
+            [("zero", ZERO_MAPPING, true), ("fwpm", FWPM_MAPPING, false)]
+        {
+            let token = write_restricted.as_raw_handle();
+            let without = grants_mapped(token, &without_writer, 1, mapping);
+            let with = grants_mapped(token, &with_writer, 1, mapping);
+            matrix.push(format!(
+                "{mapping_name:4} write-restricted non-AC  no writer ACE -> {without}, with writer ACE -> {with}"
+            ));
+            assert_eq!(
+                without, without_expected,
+                "{mapping_name} without writer ACE"
+            );
+            assert!(with, "{mapping_name} with writer ACE");
+        }
+        eprintln!("ACCESS CHECK MATRIX\n{}", matrix.join("\n"));
+    }
+
     /// The table a real lowbox + write-restricted token produces (verified against real writes):
     /// Windows applies the integrity rule differently to AppContainer tokens, so a model that
     /// treated it as "Low token + extra SID check" under-reported.

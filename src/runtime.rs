@@ -833,6 +833,8 @@ mod windows;
 #[cfg(windows)]
 pub mod windows_audit;
 #[cfg(windows)]
+mod windows_git_env;
+#[cfg(windows)]
 mod windows_net_env;
 #[cfg(windows)]
 mod windows_net_probe;
@@ -912,6 +914,28 @@ pub struct ProcessOutput {
     /// note id only (see `attach_notes`).
     #[serde(skip)]
     pub attachment_notes: Vec<String>,
+}
+impl ProcessOutput {
+    /// The local-only notes of a finished sandbox run as tool-result fields: `attach_note`
+    /// (launch scan of an attached folder), `net_note` (hosts the proxy refused) and
+    /// `net_unavailable` (why an approved network was not offered). The host names and folder
+    /// names come from the sandbox, so only opaque ids of the in-memory stores are returned;
+    /// the local console looks the text up. Used by a foreground run and by a managed job alike.
+    pub fn local_notes(&self) -> serde_json::Map<String, Value> {
+        let mut notes = serde_json::Map::new();
+        if let Some(id) = attach_notes::stash(&self.attachment_notes) {
+            notes.insert("attach_note".into(), json!(id));
+        }
+        if let Some(net) = &self.network {
+            if let Some(id) = network_notes::stash(&net.denied_hosts) {
+                notes.insert("net_note".into(), json!(id));
+            }
+            if let Some(reason) = &net.unavailable {
+                notes.insert("net_unavailable".into(), json!(reason));
+            }
+        }
+        notes
+    }
 }
 /// What the allowlist proxy saw during one run. Counts feed the content-free receipt. The
 /// refused host names are untrusted text from the sandbox: they stay in this process (see
@@ -1518,6 +1542,8 @@ struct Job {
     notified: bool,
     /// Content-free sandbox receipt, set when the job finished.
     receipt: Arc<std::sync::Mutex<Option<Value>>>,
+    /// Opaque ids of the local-only notes of the finished job (see `ProcessOutput::local_notes`).
+    notes: Arc<std::sync::Mutex<serde_json::Map<String, Value>>>,
 }
 #[derive(Default)]
 struct LogBuffer {
@@ -1686,6 +1712,8 @@ impl JobManager {
         let cleanup_failure = self.cleanup_failure.clone();
         let receipt = Arc::new(std::sync::Mutex::new(None));
         let receipt_sink = receipt.clone();
+        let notes = Arc::new(std::sync::Mutex::new(serde_json::Map::new()));
+        let notes_sink = notes.clone();
         let task = tokio::spawn(async move {
             let _lease = lease;
             let started = std::time::Instant::now();
@@ -1708,6 +1736,9 @@ impl JobManager {
                 Ok(output) => crate::observability::receipt_for_output(backend, elapsed, output),
                 Err(error) => crate::observability::receipt_for_error(backend, elapsed, error),
             });
+            if let Ok(output) = &result {
+                *notes_sink.lock().unwrap() = output.local_notes();
+            }
             if let Err(error) = &result {
                 note_cleanup_failure(&cleanup_failure, error);
             }
@@ -1728,6 +1759,7 @@ impl JobManager {
                 finished,
                 notified: false,
                 receipt,
+                notes,
             },
         );
         drop(cleanup);
@@ -1753,6 +1785,11 @@ impl JobManager {
             && let Some(receipt) = receipt
         {
             status["sandbox_receipt"] = receipt;
+            // The local console resolves these ids next to the receipt (denied hosts, launch
+            // scan notes); a job's result carries them just like a foreground run's.
+            for (key, value) in job.notes.lock().unwrap().iter() {
+                status[key] = value.clone();
+            }
         }
         Ok(status)
     }
@@ -1990,6 +2027,7 @@ mod job_cleanup_tests {
                     finished: Arc::new(tokio::sync::Notify::new()),
                     notified: false,
                     receipt: Default::default(),
+                    notes: Default::default(),
                 },
             );
         }
@@ -2014,6 +2052,93 @@ mod job_cleanup_tests {
         let error = manager.verify_cleanup().unwrap_err();
         assert_eq!(error.code, "cleanup_failed");
         assert_eq!(error.message, "Job query failed");
+    }
+
+    fn output_with_local_notes() -> ProcessOutput {
+        ProcessOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            cancelled: false,
+            timed_out: false,
+            observations: ProcessObservations::default(),
+            network: Some(NetworkObservation {
+                allowed_connections: 1,
+                denied_connections: 1,
+                denied_hosts: vec!["other.example:443".into()],
+                hosts_approved: 1,
+                unavailable: None,
+            }),
+            attachment_notes: vec!["protected new repository metadata: C:/p/sub/.git".into()],
+        }
+    }
+
+    #[test]
+    fn local_notes_are_opaque_ids_that_resolve_in_the_local_stores() {
+        let notes = output_with_local_notes().local_notes();
+        let hosts = network_notes::lookup(notes["net_note"].as_str().unwrap()).unwrap();
+        assert_eq!(hosts[0].text, "other.example:443");
+        let lines = attach_notes::lookup(notes["attach_note"].as_str().unwrap()).unwrap();
+        assert!(lines[0].starts_with("protected new repository metadata:"));
+        // Nothing the sandbox named is in the fields themselves.
+        assert!(
+            !serde_json::to_string(&notes)
+                .unwrap()
+                .contains("other.example")
+        );
+        // A run without any of it adds nothing.
+        let mut plain = output_with_local_notes();
+        plain.network = None;
+        plain.attachment_notes.clear();
+        assert!(plain.local_notes().is_empty());
+    }
+
+    /// A background job (`process.start`, then `process.wait`/`process.status`) reports its
+    /// denied hosts and launch scan notes like a foreground run: the same ids sit next to the
+    /// receipt, so the console can resolve them (it showed only the count before).
+    #[tokio::test]
+    async fn a_finished_job_status_carries_the_local_note_ids_beside_its_receipt() {
+        let manager = JobManager::default();
+        let output = output_with_local_notes();
+        let receipt =
+            crate::observability::receipt_for_output("windows-account-job-tree", 5, &output);
+        let notes = output.local_notes();
+        manager.jobs.lock().await.insert(
+            "job".into(),
+            Job {
+                run_id: "run".into(),
+                cancel: CancellationToken::new(),
+                output: Arc::new(Mutex::new(Some(Ok(output)))),
+                task: None,
+                live: Arc::new(LiveOutput::default()),
+                finished: Arc::new(tokio::sync::Notify::new()),
+                notified: false,
+                receipt: Arc::new(std::sync::Mutex::new(Some(receipt))),
+                notes: Arc::new(std::sync::Mutex::new(notes)),
+            },
+        );
+        let status = manager.status("run", "job", false).await.unwrap();
+        assert_eq!(
+            status["sandbox_receipt"]["network"]["denied_connections"],
+            1
+        );
+        let hosts = network_notes::lookup(status["net_note"].as_str().unwrap()).unwrap();
+        assert_eq!(hosts[0].text, "other.example:443");
+        assert!(attach_notes::lookup(status["attach_note"].as_str().unwrap()).is_some());
+        // A job still running shows neither.
+        manager
+            .jobs
+            .lock()
+            .await
+            .get("job")
+            .unwrap()
+            .output
+            .lock()
+            .await
+            .take();
+        let running = manager.status("run", "job", false).await.unwrap();
+        assert!(running.get("net_note").is_none() && running.get("attach_note").is_none());
     }
 
     #[tokio::test]
@@ -2042,6 +2167,7 @@ mod job_cleanup_tests {
                 finished: Arc::new(tokio::sync::Notify::new()),
                 notified: false,
                 receipt: Default::default(),
+                notes: Default::default(),
             },
         );
         let caller = manager.clone();

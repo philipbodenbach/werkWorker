@@ -33,6 +33,44 @@ const SE_GROUP_ENABLED: u32 = 0x4;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
 /// Well-known Everyone SID; see `restricted_payload_token`.
 pub(super) const EVERYONE: &str = "S-1-1-0";
+/// The payload tree owns a console of its own: a payload without one hands every console
+/// program it starts a brand-new console whose handles are its standard handles (their output is
+/// lost and git for Windows dies with 0xC0000008 under the AppContainer's strict handle checks).
+/// The console host (`conhost.exe`) of that console is a member of the run's Job like any other
+/// process, so it takes one slot of the process limit.
+pub(super) const CONSOLE_HOST_PROCESSES: u64 = 1;
+/// The smallest Job limit: the trusted runner, the payload and its console host.
+pub(super) const MIN_PROCESS_LIMIT: u64 = 2 + CONSOLE_HOST_PROCESSES;
+/// At exactly this limit the payload may not create any child process (the three slots are
+/// taken); every larger limit admits `limit - MIN_PROCESS_LIMIT` descendants.
+pub(super) const FULL_PROCESS_BUDGET: u64 = MIN_PROCESS_LIMIT;
+/// `SW_HIDE` (WindowsAndMessaging is not a feature of this crate).
+const SW_HIDE: u16 = 0;
+/// Creation flags of the payload: suspended until the host verified it, its own console
+/// (never `DETACHED_PROCESS`), never `CREATE_DEFAULT_ERROR_MODE` (the runner's silent error mode
+/// is inherited).
+const PAYLOAD_CREATION_FLAGS: u32 = CREATE_SUSPENDED
+    | CREATE_NEW_CONSOLE
+    | EXTENDED_STARTUPINFO_PRESENT
+    | CREATE_UNICODE_ENVIRONMENT;
+/// The payload's standard handles are the three authenticated pipes; its console window, which
+/// lives on the private desktop only, is created hidden.
+fn payload_startup(
+    desktop: *mut u16,
+    handles: [HANDLE; 3],
+    attributes: LPPROC_THREAD_ATTRIBUTE_LIST,
+) -> STARTUPINFOEXW {
+    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.StartupInfo.wShowWindow = SW_HIDE;
+    startup.StartupInfo.lpDesktop = desktop;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[2];
+    startup.lpAttributeList = attributes;
+    startup
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +84,8 @@ pub(super) struct Request {
     pub user_sid: String,
     pub argv: Vec<String>,
     pub cwd: PathBuf,
+    /// The run's workspace root: the only folder `safe.directory` may name.
+    pub workspace: PathBuf,
     pub environment: BTreeMap<String, String>,
 }
 
@@ -238,8 +278,8 @@ fn read_request(control: OwnedHandle) -> io::Result<Request> {
     drop(control);
     let request: Request = serde_json::from_slice(&bytes)
         .map_err(|_| invalid("Malformed native runner control request"))?;
-    if request.version != 4
-        || !(2..=4096).contains(&request.approved_process_limit)
+    if request.version != 5
+        || !(MIN_PROCESS_LIMIT..=4096).contains(&request.approved_process_limit)
         || request.host_sid.len() > 184
         || request.host_sid.is_empty()
         || request.appcontainer_sid.len() > 184
@@ -255,12 +295,62 @@ fn read_request(control: OwnedHandle) -> io::Result<Request> {
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
         || !request.cwd.is_absolute()
+        || !request.workspace.is_absolute()
     {
         return Err(invalid(
             "Invalid native runner request version, argv or working directory",
         ));
     }
+    // The host checks this against the canonical workspace; the runner does not rely on it.
+    if !cwd_within_workspace(&request.cwd, &request.workspace) {
+        return Err(invalid(
+            "Native runner working directory is outside the request workspace",
+        ));
+    }
     Ok(request)
+}
+
+/// True when `cwd` is `workspace` or lies below it. Purely lexical (the runner must not touch
+/// the file system on behalf of an unverified path): both are split into components with the
+/// `\\?\` spelling of a local drive treated like the plain one (the host strips it from the
+/// working directory only), names compared ASCII case-insensitively like Windows does, and a
+/// `..` component anywhere, or a path that is not a local drive path, is never accepted. A
+/// shorter prefix of a name (`C:\ws2` against `C:\ws`) is a different folder.
+fn cwd_within_workspace(cwd: &Path, workspace: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    fn parts(path: &Path) -> Option<Vec<String>> {
+        let mut parts = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                        parts.push(format!("{}:", (drive as char).to_ascii_lowercase()));
+                    }
+                    _ => return None,
+                },
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(name) => {
+                    let name = name.to_str()?;
+                    // Win32 normalises some spellings to another name than the lexical one
+                    // (trailing dots and spaces are dropped, `:` opens an alternate data
+                    // stream), so such components are never accepted. The host only sends
+                    // canonical long names, which cannot contain any of them. A `~` (8.3
+                    // short name) is not refused: it is a legal character of a long name too.
+                    if name.ends_with(['.', ' ']) || name.contains(':') {
+                        return None;
+                    }
+                    parts.push(name.to_ascii_lowercase());
+                }
+                Component::ParentDir => return None,
+            }
+        }
+        // A bare drive prefix is not a workspace to be inside of.
+        (parts.len() > 1).then_some(parts)
+    }
+    match (parts(cwd), parts(workspace)) {
+        (Some(cwd), Some(workspace)) => cwd.starts_with(&workspace),
+        _ => false,
+    }
 }
 
 /// Windows CRT argument quoting; lpApplicationName is always supplied explicitly.
@@ -312,7 +402,10 @@ fn approved_environment_temp<'a>(
             return Err(invalid("Unapproved payload environment variable"));
         }
         // Only NO_PROXY is meant to be empty (network option: no host bypasses the proxy).
-        if value.is_empty() && !super::windows_net_env::may_be_empty(name) {
+        if value.is_empty()
+            && !super::windows_net_env::may_be_empty(name)
+            && !super::windows_git_env::may_be_empty(name, values)
+        {
             return Err(invalid("Empty payload environment variable"));
         }
     }
@@ -386,8 +479,8 @@ impl Attributes {
         use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
         // UpdateProcThreadAttribute can retain its value until process creation.
         static DENY_CHILDREN: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-        // The trusted runner stays alive until the root payload exits.
-        let full = process_limit == 2;
+        // The trusted runner and the console host stay alive until the root payload exits.
+        let full = process_limit == FULL_PROCESS_BUDGET;
         let mut attributes = Self::with_capacity(other_attributes + u32::from(full))?;
         if full {
             attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &DENY_CHILDREN)?;
@@ -1063,12 +1156,15 @@ fn execute(
     ack: &mut File,
 ) -> io::Result<i32> {
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode,
+        GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
     };
     // This single-use runner and its descendants run on a noninteractive desktop.
-    // Return loader failures to the supervisor instead of waiting for a dialog.
+    // Return loader failures to the supervisor instead of waiting for a dialog, and
+    // let a crash end the process without a hard-error box on the user's desktop.
+    // The payload is created without CREATE_DEFAULT_ERROR_MODE so it inherits this
+    // mode; the Job's DIE_ON_UNHANDLED_EXCEPTION limit enforces the same independently.
     unsafe {
-        SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS);
+        SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
     // Validate the authenticated request before creating objects for its SIDs.
     let system = super::windows_process_tree::system_directory().map_err(io::Error::other)?;
@@ -1076,6 +1172,9 @@ fn execute(
         .parent()
         .ok_or_else(|| invalid("Missing Windows directory"))?;
     let temp = approved_environment_temp(&request.environment, windows)?.to_owned();
+    // The git settings: the host's exact list, `safe.directory` only for this very workspace.
+    super::windows_git_env::validate_runner(&request.environment, &request.workspace)
+        .map_err(invalid)?;
     let local_app_data = super::windows_provision::verified_runner_local_app_data(
         &request.user_sid,
         &request.appcontainer_sid,
@@ -1150,14 +1249,7 @@ fn execute(
     let mut attributes = Attributes::for_payload(2, request.approved_process_limit)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
-    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
-    startup.StartupInfo.hStdInput = handles[0];
-    startup.StartupInfo.hStdOutput = handles[1];
-    startup.StartupInfo.hStdError = handles[2];
-    startup.lpAttributeList = attributes.pointer;
+    let startup = payload_startup(desktop.as_mut_ptr(), handles, attributes.pointer);
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     if unsafe {
         CreateProcessAsUserW(
@@ -1167,10 +1259,7 @@ fn execute(
             null(),
             null(),
             1,
-            CREATE_SUSPENDED
-                | DETACHED_PROCESS
-                | EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_UNICODE_ENVIRONMENT,
+            PAYLOAD_CREATION_FLAGS,
             environment.as_ptr().cast(),
             cwd.as_ptr(),
             &startup.StartupInfo,
@@ -1187,7 +1276,9 @@ fn execute(
     };
     let payload_token = open_payload_token(raw(&payload.process))?;
     verify_payload_token(raw(&payload_token), raw(&token), &request.writer_sid)?;
-    if request.approved_process_limit == 2 && !child_processes_blocked(raw(&payload.process))? {
+    if request.approved_process_limit == FULL_PROCESS_BUDGET
+        && !child_processes_blocked(raw(&payload.process))?
+    {
         return Err(invalid(
             "Child creation is allowed at the full process budget",
         ));
@@ -1290,6 +1381,80 @@ mod restricted_token_tests {
     use super::*;
     const TEST_PACKAGE: &str = "S-1-15-2-1-2-3-4-5-6-7";
     const TEST_WRITER: &str = "S-1-5-21-3987231234-3987231235-3987231236-212345";
+    #[test]
+    fn the_runner_accepts_only_a_working_directory_inside_the_request_workspace() {
+        let inside =
+            |cwd: &str, workspace: &str| cwd_within_workspace(Path::new(cwd), Path::new(workspace));
+        // Inside, equal, deeper, and the host's two spellings of the same drive path.
+        for cwd in [
+            r"C:\ws",
+            r"C:\ws\",
+            r"C:\ws\sub",
+            r"C:\ws\sub\deep dir",
+            r"\\?\C:\ws\sub",
+            r"c:\WS\Sub",
+        ] {
+            assert!(inside(cwd, r"C:\ws"), "{cwd}");
+            assert!(inside(cwd, r"\\?\C:\ws"), "{cwd}");
+        }
+        // Outside: a sibling, the parent, another drive, a name that only starts the same.
+        for cwd in [
+            r"C:\ws2",
+            r"C:\ws2\sub",
+            r"C:\wsx",
+            r"C:\w",
+            r"C:\",
+            r"D:\ws",
+            r"D:\ws\sub",
+            r"\\?\D:\ws",
+            r"C:\other\ws",
+        ] {
+            assert!(!inside(cwd, r"C:\ws"), "{cwd}");
+        }
+        // Parent components are never resolved: refused wherever they are.
+        for cwd in [
+            r"C:\ws\..",
+            r"C:\ws\..\other",
+            r"C:\ws\sub\..\..\x",
+            r"C:\ws\..\ws",
+        ] {
+            assert!(!inside(cwd, r"C:\ws"), "{cwd}");
+        }
+        assert!(!inside(r"C:\ws", r"C:\ws\.."));
+        // Components Win32 would normalise to another name are refused, on either side.
+        for cwd in [
+            r"C:\ws\sub.",
+            r"C:\ws\sub ",
+            r"C:\ws\sub\...",
+            r"C:\ws\.. ",
+            r"C:\ws\. ",
+            r"C:\ws\file:stream",
+            r"C:\ws\sub::$INDEX_ALLOCATION",
+        ] {
+            assert!(!inside(cwd, r"C:\ws"), "{cwd}");
+        }
+        assert!(!inside(r"C:\ws\sub", r"C:\ws\sub."));
+        // A legal long name with dots inside, spaces inside or a tilde is fine: only the ends of
+        // a component and `:` matter, and the host's canonical path may contain `~`.
+        for cwd in [
+            r"C:\ws\a.b",
+            r"C:\ws\a b",
+            r"C:\ws\PROGRA~1",
+            r"C:\ws\.hidden",
+            r"C:\ws\v1~2\x",
+        ] {
+            assert!(inside(cwd, r"C:\ws"), "{cwd}");
+        }
+        // Not a local drive path (UNC, verbatim UNC, relative), or a drive alone: refused.
+        for cwd in [r"\\server\share\ws", r"\\?\UNC\server\share\ws", r"ws\sub"] {
+            assert!(!inside(cwd, r"C:\ws"), "{cwd}");
+        }
+        assert!(!inside(r"C:\ws", r"\\server\share\ws"));
+        assert!(!inside(r"C:\ws", r"C:\"));
+        // A longer workspace does not contain its own parent.
+        assert!(!inside(r"C:\ws", r"C:\ws\sub"));
+    }
+
     #[test]
     fn receiver_checks_approved_payload_environment_before_bootstrap() {
         let windows = Path::new(r"C:\Windows");
@@ -1402,14 +1567,22 @@ mod restricted_token_tests {
             ("SSL_CERT_FILE", ca),
             ("GIT_CEILING_DIRECTORIES", r"C:\work"),
             ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_CONFIG_COUNT", "1"),
-            ("GIT_CONFIG_KEY_0", "http.sslBackend"),
-            ("GIT_CONFIG_VALUE_0", "openssl"),
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "credential.helper"),
+            ("GIT_CONFIG_VALUE_0", ""),
+            ("GIT_CONFIG_KEY_1", "http.sslBackend"),
+            ("GIT_CONFIG_VALUE_1", "openssl"),
             ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
         ] {
             full.insert(k.into(), v.into());
         }
         approved_environment_temp(&full, windows).unwrap();
+        // The git list is checked against the request's workspace right after.
+        super::super::windows_git_env::validate_runner(&full, Path::new(r"C:\work\proj")).unwrap();
+        // The empty credential helper is the one allowed empty git value.
+        let mut helper = full.clone();
+        helper.insert("GIT_CONFIG_VALUE_1".into(), String::new());
+        assert!(approved_environment_temp(&helper, windows).is_err());
         // A foreign proxy, a partial set or an empty value elsewhere is refused.
         let mut other = full.clone();
         other.insert(
@@ -1653,7 +1826,7 @@ mod restricted_token_tests {
 
     #[test]
     fn native_saturated_payload_child_policy() {
-        for limit in [2, 8] {
+        for limit in [FULL_PROCESS_BUDGET, 8] {
             restricted_process_creation(false, limit);
         }
     }
@@ -1858,10 +2031,10 @@ mod restricted_token_tests {
         };
         let payload_token = open_payload_token(raw(&payload.process)).unwrap();
         verify_payload_token(raw(&payload_token), raw(&token), TEST_WRITER).unwrap();
-        if process_limit >= 2 {
+        if process_limit >= FULL_PROCESS_BUDGET {
             assert_eq!(
                 child_processes_blocked(raw(&payload.process)).unwrap(),
-                process_limit == 2,
+                process_limit == FULL_PROCESS_BUDGET,
             );
         }
         let mut member = 0;
@@ -1896,5 +2069,155 @@ mod restricted_token_tests {
             0
         );
         assert_eq!(accounting.ActiveProcesses, 0);
+    }
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::*;
+    #[test]
+    fn payload_creation_flags_give_it_its_own_console() {
+        let flags = PAYLOAD_CREATION_FLAGS;
+        assert_ne!(flags & CREATE_NEW_CONSOLE, 0);
+        assert_eq!(
+            flags & DETACHED_PROCESS,
+            0,
+            "a detached payload has no console"
+        );
+        assert_eq!(
+            flags & CREATE_DEFAULT_ERROR_MODE,
+            0,
+            "the runner's silent error mode must be inherited, not reset"
+        );
+        for required in [
+            CREATE_SUSPENDED,
+            EXTENDED_STARTUPINFO_PRESENT,
+            CREATE_UNICODE_ENVIRONMENT,
+        ] {
+            assert_eq!(flags & required, required);
+        }
+        // Nothing else: a new flag here is a new launch property that needs review.
+        assert_eq!(
+            flags,
+            CREATE_SUSPENDED
+                | CREATE_NEW_CONSOLE
+                | EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT
+        );
+    }
+    #[test]
+    fn payload_startup_hides_the_console_and_keeps_the_pipes() {
+        let mut desktop = wide("station-desktop").unwrap();
+        let handles = [1usize as HANDLE, 2usize as HANDLE, 3usize as HANDLE];
+        let startup = payload_startup(desktop.as_mut_ptr(), handles, null_mut());
+        let info = &startup.StartupInfo;
+        assert_eq!(info.cb as usize, size_of::<STARTUPINFOEXW>());
+        assert_eq!(
+            info.dwFlags,
+            STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+            "only stdio handles and the hidden-window request"
+        );
+        assert_eq!(info.wShowWindow, 0, "SW_HIDE");
+        assert_eq!(info.hStdInput, handles[0]);
+        assert_eq!(info.hStdOutput, handles[1]);
+        assert_eq!(info.hStdError, handles[2]);
+        assert_eq!(info.lpDesktop, desktop.as_mut_ptr());
+    }
+    #[test]
+    fn process_budget_reserves_one_slot_for_the_console_host() {
+        // Runner, payload and the console host the payload's console needs.
+        assert_eq!(MIN_PROCESS_LIMIT, 3);
+        assert_eq!(FULL_PROCESS_BUDGET, MIN_PROCESS_LIMIT);
+        assert_eq!(CONSOLE_HOST_PROCESSES, 1);
+    }
+    /// The console host of a `CREATE_NEW_CONSOLE` process starts inside the creator's Job and
+    /// counts as a member of it (the reason for `MIN_PROCESS_LIMIT`). Runs hidden, as
+    /// the current user, with a private Job; no sandbox, no provisioning.
+    #[test]
+    fn native_console_host_joins_the_job() {
+        let system_root = std::env::var("SystemRoot").unwrap();
+        let exe = Path::new(&system_root).join("System32").join("cmd.exe");
+        for limit in [MIN_PROCESS_LIMIT - 1, MIN_PROCESS_LIMIT - 2] {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.BasicLimitInformation.ActiveProcessLimit = limit as u32;
+            let job = unsafe { owned(CreateJobObjectW(null(), null())).unwrap() };
+            assert_ne!(
+                unsafe {
+                    SetInformationJobObject(
+                        raw(&job),
+                        JobObjectExtendedLimitInformation,
+                        (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                        size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    )
+                },
+                0
+            );
+            let jobs = [raw(&job)];
+            let mut attributes = Attributes::with_capacity(1).unwrap();
+            attributes
+                .set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)
+                .unwrap();
+            let mut startup = payload_startup(null_mut(), [null_mut(); 3], attributes.pointer);
+            startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+            let mut command = quote_arg(exe.as_os_str());
+            command.extend(" /d /c exit 23".encode_utf16());
+            command.push(0);
+            let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+            let created = unsafe {
+                CreateProcessW(
+                    wide(&exe).unwrap().as_ptr(),
+                    command.as_mut_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    PAYLOAD_CREATION_FLAGS,
+                    null(),
+                    null(),
+                    &startup.StartupInfo,
+                    &mut info,
+                )
+            };
+            println!("CONSOLE_HOST_JOB limit={limit} created={created}");
+            if created == 0 {
+                continue;
+            }
+            let payload = Payload {
+                process: unsafe { owned(info.hProcess).unwrap() },
+                thread: unsafe { owned(info.hThread).unwrap() },
+                finished: false,
+            };
+            assert_eq!(unsafe { ResumeThread(raw(&payload.thread)) }, 1);
+            assert_eq!(
+                unsafe { WaitForSingleObject(raw(&payload.process), 10_000) },
+                WAIT_OBJECT_0
+            );
+            let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+            assert_ne!(
+                unsafe {
+                    QueryInformationJobObject(
+                        raw(&job),
+                        JobObjectBasicAccountingInformation,
+                        (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            println!(
+                "CONSOLE_HOST_JOB limit={limit} total_processes={}",
+                accounting.TotalProcesses
+            );
+            // The kernel starts the console host outside the limit's gate (at limit 1 it still
+            // joins), so only the guaranteed case is asserted: the host is always a member.
+            if limit == MIN_PROCESS_LIMIT - 1 {
+                assert_eq!(
+                    accounting.TotalProcesses, 2,
+                    "payload plus its console host are the Job's processes"
+                );
+            }
+        }
     }
 }

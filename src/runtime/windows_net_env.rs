@@ -7,12 +7,11 @@ use std::path::{Component, Path, PathBuf};
 
 pub const PROXY_KEYS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "PIP_PROXY"];
 const CA_KEYS: [&str; 3] = ["GIT_SSL_CAINFO", "PIP_CERT", "SSL_CERT_FILE"];
-const FIXED: [(&str, &str); 6] = [
+// The git settings of the network option (`http.sslBackend=openssl`) are part of the git
+// settings list every run gets (see `windows_git_env`), no longer a fixed entry here.
+const FIXED: [(&str, &str); 3] = [
     ("NO_PROXY", ""),
     ("GIT_TERMINAL_PROMPT", "0"),
-    ("GIT_CONFIG_COUNT", "1"),
-    ("GIT_CONFIG_KEY_0", "http.sslBackend"),
-    ("GIT_CONFIG_VALUE_0", "openssl"),
     ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
 ];
 const CEILING: &str = "GIT_CEILING_DIRECTORIES";
@@ -215,7 +214,7 @@ mod tests {
     #[test]
     fn builds_exactly_the_documented_variables() {
         let env = built();
-        assert_eq!(env.len(), 13);
+        assert_eq!(env.len(), 10);
         assert_eq!(
             env["HTTPS_PROXY"],
             format!("http://run:{TOKEN}@127.0.0.1:60081")
@@ -228,7 +227,8 @@ mod tests {
         assert_eq!(env["SSL_CERT_FILE"], CA);
         assert_eq!(env["GIT_CEILING_DIRECTORIES"], r"C:\work");
         assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");
-        assert_eq!(env["GIT_CONFIG_VALUE_0"], "openssl");
+        // The git settings are not part of this set (windows_git_env builds them).
+        assert!(env.keys().all(|k| !k.starts_with("GIT_CONFIG_")));
         assert!(env.keys().all(|k| is_network_environment_key(k)));
         // Names are upper case: the runner folds names and refuses duplicates.
         assert!(env.keys().all(|k| k == &k.to_ascii_uppercase()));
@@ -329,9 +329,6 @@ mod tests {
         // Fixed values and completeness.
         assert!(bad(&|e| drop(
             e.insert("NO_PROXY".into(), "example.org".into())
-        )));
-        assert!(bad(&|e| drop(
-            e.insert("GIT_CONFIG_VALUE_0".into(), "schannel".into())
         )));
         assert!(bad(&|e| drop(
             e.insert("GIT_TERMINAL_PROMPT".into(), "1".into())

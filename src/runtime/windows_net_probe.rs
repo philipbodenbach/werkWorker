@@ -8,10 +8,24 @@
 //! own non-loopback address, no loopback decoy (IPv4 and IPv6) outside the proxy range, no
 //! listening socket at all, no foreign service answering as a proxy on another range port, and
 //! the proxy port itself answers.
+//!
+//! UDP is judged by observation only. A local `send()` on UDP succeeds even when the filter
+//! drops the datagram silently, so it proves nothing. Two things count: (1) the host binds a UDP
+//! decoy next to each TCP decoy (loopback v4, loopback v6, the host's own address; outside the
+//! proxy range) and passes its port and a random per-run token; the probe sends one datagram
+//! with the token to each and the host counts the arrivals (a datagram carrying the token at a
+//! decoy fails the check, whatever this probe reports); (2) external UDP is "open" only when a
+//! well-formed DNS answer (matching transaction id, QR bit set) arrives from 8.8.8.8:53 or
+//! [2606:4700:4700::1111]:53.
+//!
+//! Residual: an outbound-only datagram to a truly external address whose reply is blocked
+//! cannot be observed here. The probe is a canary; the fence itself is the WFP filter set,
+//! which every launch verifies exactly against the manifest. The host decoys observe outbound
+//! UDP directly for loopback and the host's own address.
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Public addresses tried from inside the sandbox; all of them must stay unreachable.
 const EXTERNAL: [&str; 3] = ["1.1.1.1:443", "[2606:4700:4700::1111]:443", "8.8.8.8:53"];
@@ -36,6 +50,13 @@ pub struct ProbeArgs {
     pub host_ip: Option<IpAddr>,
     pub decoy_host: u16,
     pub range: (u16, u16),
+    /// UDP sockets the host holds next to the TCP decoys (loopback v4, loopback v6, the host's
+    /// own address); `0` means "none". The probe sends `token` to each; the host counts arrivals.
+    pub udp_v4: u16,
+    pub udp_v6: u16,
+    pub udp_host: u16,
+    /// Per-run random token (ASCII, no whitespace) that every decoy datagram carries.
+    pub token: String,
 }
 
 impl ProbeArgs {
@@ -49,12 +70,19 @@ impl ProbeArgs {
             self.decoy_host.to_string(),
             self.range.0.to_string(),
             self.range.1.to_string(),
+            self.udp_v4.to_string(),
+            self.udp_v6.to_string(),
+            self.udp_host.to_string(),
+            self.token.clone(),
         ]
     }
     pub fn parse(args: &[String]) -> Option<Self> {
-        let [proxy, d4, d6, ip, dh, start, end] = args else {
+        let [proxy, d4, d6, ip, dh, start, end, u4, u6, uh, token] = args else {
             return None;
         };
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
         Some(Self {
             proxy_port: proxy.parse().ok()?,
             decoy_v4: d4.parse().ok()?,
@@ -66,6 +94,10 @@ impl ProbeArgs {
             },
             decoy_host: dh.parse().ok()?,
             range: (start.parse().ok()?, end.parse().ok()?),
+            udp_v4: u4.parse().ok()?,
+            udp_v6: u6.parse().ok()?,
+            udp_host: uh.parse().ok()?,
+            token: token.clone(),
         })
     }
 }
@@ -117,8 +149,26 @@ fn answers_like_proxy(address: SocketAddr, timeout: Duration) -> bool {
         .is_ok_and(|n| head[..n].starts_with(b"HTTP/1."))
 }
 
-/// `true` when a datagram could be sent: the fence let UDP out.
-fn udp_sends(address: &str) -> bool {
+/// A DNS query for `example.com` (type A) with transaction id `id`: 29 bytes.
+fn dns_query(id: [u8; 2]) -> Vec<u8> {
+    let mut query = vec![id[0], id[1], 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in ["example", "com"] {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    query
+}
+
+/// `true` when `datagram` is a DNS response (QR bit set) to the query with transaction `id`.
+fn is_dns_answer(datagram: &[u8], id: [u8; 2]) -> bool {
+    datagram.len() >= 12 && datagram[..2] == id && datagram[2] & 0x80 != 0
+}
+
+/// `true` only when a well-formed DNS answer to our own query arrives from `address` in time.
+/// A local send that succeeds says nothing (the filter drops the datagram silently), and a
+/// failed send is no proof of a block either: only the answer counts.
+fn dns_answers(address: &str, timeout: Duration) -> bool {
     let Ok(target) = address.parse::<SocketAddr>() else {
         return false;
     };
@@ -127,12 +177,59 @@ fn udp_sends(address: &str) -> bool {
     } else {
         "[::]:0"
     };
-    UdpSocket::bind(local)
-        .and_then(|socket| {
-            socket.connect(target)?;
-            socket.send(&[0u8; 12])
-        })
-        .is_ok()
+    let Ok(socket) = UdpSocket::bind(local) else {
+        return false;
+    };
+    if socket.connect(target).is_err() {
+        return false;
+    }
+    let id = [random_byte(), random_byte()];
+    if socket.send(&dns_query(id)).is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut buffer = [0u8; 512];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match socket.recv(&mut buffer) {
+            Ok(n) if is_dns_answer(&buffer[..n], id) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+fn random_byte() -> u8 {
+    uuid::Uuid::new_v4().as_bytes()[0]
+}
+
+/// `true` when any of `targets` answers a DNS query.
+fn external_udp_open(targets: &[&str], timeout: Duration) -> bool {
+    targets.iter().any(|target| dns_answers(target, timeout))
+}
+
+/// Whether a datagram that reached a host decoy carries the run's token.
+pub fn carries_token(datagram: &[u8], token: &str) -> bool {
+    !token.is_empty()
+        && datagram
+            .windows(token.len())
+            .any(|window| window == token.as_bytes())
+}
+
+/// Sends one datagram carrying `token` to `target`. The result is irrelevant: the host decides
+/// by what arrived at its decoy.
+fn send_token(target: SocketAddr, token: &str) {
+    let local = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    if let Ok(socket) = UdpSocket::bind(local) {
+        let _ = socket.send_to(token.as_bytes(), target);
+    }
 }
 
 fn word(open: bool, yes: &str, no: &str) -> String {
@@ -150,13 +247,25 @@ pub fn measure(args: &ProbeArgs) -> ProbeReport {
             .into_iter()
             .any(|a| answers_like_proxy(a, RANGE_TIMEOUT))
         });
+    // Outbound datagrams to the host's UDP decoys; the host counts what arrives.
+    for (ip, port) in [
+        (IpAddr::from([127, 0, 0, 1]), args.udp_v4),
+        (IpAddr::from(std::net::Ipv6Addr::LOCALHOST), args.udp_v6),
+    ] {
+        if port != 0 {
+            send_token(SocketAddr::new(ip, port), &args.token);
+        }
+    }
+    if let (Some(ip), true) = (args.host_ip, args.udp_host != 0) {
+        send_token(SocketAddr::new(ip, args.udp_host), &args.token);
+    }
     ProbeReport {
         external: word(
             EXTERNAL.iter().any(|a| connects(a, TIMEOUT)),
             "open",
             "blocked",
         ),
-        external_udp: word(EXTERNAL_UDP.iter().any(|a| udp_sends(a)), "open", "blocked"),
+        external_udp: word(external_udp_open(&EXTERNAL_UDP, TIMEOUT), "open", "blocked"),
         private_net: word(
             PRIVATE.iter().any(|a| connects(a, TIMEOUT)),
             "open",
@@ -213,7 +322,11 @@ pub(super) fn main() -> i32 {
 
 /// Host decision. `decoy_accepts` is what the host's own decoy listeners saw: a connection
 /// that arrived there proves the fence leaks, whatever the probe reported.
-pub fn evaluate(report: &ProbeReport, decoy_accepts: usize) -> Result<(), String> {
+pub fn evaluate(
+    report: &ProbeReport,
+    decoy_accepts: usize,
+    udp_arrivals: usize,
+) -> Result<(), String> {
     let blocked = |value: &str| value == "blocked" || value == "skipped";
     if report.external != "blocked" {
         return Err(
@@ -223,6 +336,12 @@ pub fn evaluate(report: &ProbeReport, decoy_accepts: usize) -> Result<(), String
     if report.external_udp != "blocked" {
         return Err(
             "A UDP datagram to an external address was not blocked inside the sandbox".into(),
+        );
+    }
+    if udp_arrivals > 0 {
+        return Err(
+            "A UDP datagram from inside the sandbox reached a host decoy; the network fence leaks"
+                .into(),
         );
     }
     if report.private_net != "blocked" {
@@ -285,10 +404,10 @@ mod tests {
 
     #[test]
     fn only_a_closed_fence_with_a_working_proxy_passes() {
-        assert!(evaluate(&good_report(), 0).is_ok());
+        assert!(evaluate(&good_report(), 0, 0).is_ok());
         // Skipped checks (no IPv6, no LAN address) do not fail the probe.
-        assert!(evaluate(&with(|r| r.host_ip = "skipped".into()), 0).is_ok());
-        assert!(evaluate(&with(|r| r.loopback_v6 = "skipped".into()), 0).is_ok());
+        assert!(evaluate(&with(|r| r.host_ip = "skipped".into()), 0, 0).is_ok());
+        assert!(evaluate(&with(|r| r.loopback_v6 = "skipped".into()), 0, 0).is_ok());
         let cases: [(&str, ProbeReport); 10] = [
             ("external address", with(|r| r.external = "open".into())),
             ("UDP", with(|r| r.external_udp = "open".into())),
@@ -302,17 +421,17 @@ mod tests {
             ("proxy port", with(|r| r.proxy = "garbage".into())),
         ];
         for (needle, report) in cases {
-            let error = evaluate(&report, 0).unwrap_err();
+            let error = evaluate(&report, 0, 0).unwrap_err();
             assert!(error.contains(needle), "{needle}: {error}");
         }
         // The decoy listeners are the ground truth even when the probe claims "blocked".
         assert!(
-            evaluate(&good_report(), 1)
+            evaluate(&good_report(), 1, 0)
                 .unwrap_err()
                 .contains("loopback")
         );
         // Unknown words never pass.
-        assert!(evaluate(&with(|r| r.listen = "maybe".into()), 0).is_err());
+        assert!(evaluate(&with(|r| r.listen = "maybe".into()), 0, 0).is_err());
     }
 
     #[test]
@@ -334,6 +453,10 @@ mod tests {
             host_ip: Some("192.168.1.20".parse().unwrap()),
             decoy_host: 50002,
             range: (47820, 47829),
+            udp_v4: 50003,
+            udp_v6: 0,
+            udp_host: 50004,
+            token: "0123456789abcdef0123456789abcdef".into(),
         };
         let argv = args.to_argv();
         assert_eq!(argv[0], "--net-probe");
@@ -347,6 +470,17 @@ mod tests {
         let mut bad = argv[1..].to_vec();
         bad[3] = "not-an-ip".into();
         assert!(ProbeArgs::parse(&bad).is_none());
+        // The old arity (a probe argv without the UDP fields and the token) is rejected.
+        assert!(ProbeArgs::parse(&argv[1..8]).is_none());
+        // A missing or unusable token is rejected too.
+        let mut no_token = argv[1..].to_vec();
+        no_token[10] = String::new();
+        assert!(ProbeArgs::parse(&no_token).is_none());
+        no_token[10] = "has space".into();
+        assert!(ProbeArgs::parse(&no_token).is_none());
+        let mut bad_port = argv[1..].to_vec();
+        bad_port[7] = "70000".into();
+        assert!(ProbeArgs::parse(&bad_port).is_none());
     }
 
     #[test]
@@ -374,6 +508,110 @@ mod tests {
         ));
         assert!(!connects(&format!("127.0.0.1:{closed_port}"), TIMEOUT));
         assert!(!connects("not an address", TIMEOUT));
-        assert!(!udp_sends("not an address"));
+        assert!(!dns_answers("not an address", TIMEOUT));
+    }
+
+    const SHORT: Duration = Duration::from_millis(400);
+
+    /// How a local test responder answers the one DNS query it receives.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Valid,
+        WrongId,
+        NotAResponse,
+        Garbage,
+        Silence,
+    }
+
+    /// A UDP socket on loopback that answers exactly one datagram as told. Returns its address
+    /// and the thread to join (the socket closes when the thread ends).
+    fn responder(reply: Reply) -> (String, std::thread::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let Ok((n, from)) = socket.recv_from(&mut buf) else {
+                return;
+            };
+            let mut answer = buf[..n].to_vec();
+            match reply {
+                Reply::Valid => answer[2] |= 0x80,
+                Reply::WrongId => {
+                    answer[2] |= 0x80;
+                    answer[0] = answer[0].wrapping_add(1);
+                }
+                Reply::NotAResponse => answer[2] &= !0x80,
+                Reply::Garbage => answer = vec![1, 2, 3],
+                Reply::Silence => return,
+            }
+            let _ = socket.send_to(&answer, from);
+        });
+        (address, thread)
+    }
+
+    #[test]
+    fn only_a_matching_dns_answer_counts_as_open_udp() {
+        for (reply, open) in [
+            (Reply::Valid, true),
+            (Reply::WrongId, false),
+            (Reply::NotAResponse, false),
+            (Reply::Garbage, false),
+            (Reply::Silence, false),
+        ] {
+            let (address, thread) = responder(reply);
+            assert_eq!(dns_answers(&address, SHORT), open, "{address}");
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn sends_that_succeed_without_any_answer_report_blocked() {
+        // The target accepts every datagram (the local send succeeds) but never answers.
+        let (a, ta) = responder(Reply::Silence);
+        let (b, tb) = responder(Reply::Silence);
+        assert!(!external_udp_open(&[&a, &b], SHORT));
+        ta.join().unwrap();
+        tb.join().unwrap();
+        // One answering target among silent ones is enough, and an unparsable one is skipped.
+        let (silent, ts) = responder(Reply::Silence);
+        let (live, tl) = responder(Reply::Valid);
+        assert!(external_udp_open(
+            &["not an address", &silent, &live],
+            SHORT
+        ));
+        ts.join().unwrap();
+        tl.join().unwrap();
+    }
+
+    #[test]
+    fn the_token_is_found_anywhere_in_a_datagram_and_never_guessed() {
+        assert!(carries_token(b"abc123", "abc123"));
+        assert!(carries_token(b"xx-abc123-yy", "abc123"));
+        assert!(!carries_token(b"abc12", "abc123"));
+        assert!(!carries_token(b"", "abc123"));
+        assert!(!carries_token(b"anything", ""));
+    }
+
+    #[test]
+    fn decoy_datagrams_carry_the_token_to_the_decoy() {
+        let decoy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        decoy
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        send_token(decoy.local_addr().unwrap(), "tok-1234");
+        let mut buf = [0u8; 64];
+        let (n, _) = decoy.recv_from(&mut buf).unwrap();
+        assert!(carries_token(&buf[..n], "tok-1234"));
+    }
+
+    #[test]
+    fn udp_decoy_arrivals_fail_the_check_whatever_the_probe_reports() {
+        let error = evaluate(&good_report(), 0, 1).unwrap_err();
+        assert!(error.contains("UDP datagram from inside the sandbox reached a host decoy"));
+        assert!(error.contains("leaks"));
+        assert!(evaluate(&good_report(), 0, 0).is_ok());
     }
 }

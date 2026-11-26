@@ -182,11 +182,11 @@ Options:
 ### sandbox setup, remove and status (Windows)
 
 ```text
-ww sandbox setup  [--workspace DIR] [--yes] [--dry-run] [--network [--network-ports START-END] [--ca-bundle FILE] [--with-git|--no-git] [--with-python|--no-python]]
-ww sandbox remove [--remove-workspace | --keep-workspace] [--yes] [--dry-run]
+ww sandbox setup  [--workspace DIR] [--yes] [--dry-run [--json]] [--network [--network-ports START-END] [--ca-bundle FILE] [--with-git|--no-git] [--with-python|--no-python]]
+ww sandbox remove [--remove-workspace | --keep-workspace] [--yes] [--dry-run] [--json]
 ww sandbox status [--json]
-ww sandbox attach <FOLDER> [--deny-file FILE] [--yes] [--dry-run]
-ww sandbox detach <FOLDER> [--yes] [--dry-run]
+ww sandbox attach <FOLDER> [--deny-file FILE] [--yes] [--dry-run] [--json]
+ww sandbox detach <FOLDER> [--yes] [--dry-run] [--json]
 ww sandbox fetch  [--workspace DIR] [--dry-run] [--yes]
 ww sandbox net allow <HOST[:PORT]> [--project | --session]
 ww sandbox net list
@@ -202,7 +202,12 @@ starts `ww-windows-provision.exe` once through a single administrator (UAC) prom
 Afterwards it saves the trusted host configuration
 `%APPDATA%\werkworker\native-sandbox.json` and runs a self-check with the doctor.
 `--workspace` names a new directory (default `%USERPROFILE%\werkworker-workspace`);
-`--dry-run` prints the preview and the request and changes nothing. On other
+`--dry-run` prints the preview and a short request summary (trees and excluded paths) and changes
+nothing; `--dry-run --json` prints the complete request. `remove`, `attach` and `detach` print a short
+summary of the elevated step's result; `--json` prints its full JSON report instead. Without a
+terminal and without `--yes` they fail before printing the preview. A workspace kept by
+`ww sandbox remove` stays; the next `setup` needs it gone or another `--workspace` (`ww data list`
+shows it as `sandbox-workspace`). On other
 systems the command reports that it is not supported yet.
 
 `ww sandbox setup --network` (or the checkbox "Allow network for approved hosts (git, pip)
@@ -233,7 +238,9 @@ the question). The `rust` group is for tools with their own TLS, not for cargo: 
 `ww sandbox fetch` for dependencies. When a run's receipt reports
 `network: N allowed · M denied hosts`, the refused hosts are listed on your console (at most 16, as "requested by the
 sandbox"; only the ones that are plain host names come with a ready `ww sandbox net allow <host>` command);
-run the command again afterwards. The doctor and the approval
+run the command again afterwards. A denial the proxy cannot attribute to a host (for example a request without the run's proxy
+credentials) is only counted: the line then reads `N denied connections (host names not recorded)` and no host list follows.
+The doctor and the approval
 line say "Network: only approved hosts through the local proxy (N hosts approved)".
 
 `ww sandbox remove` reads that configuration, shows what will be removed and asks for
@@ -486,6 +493,7 @@ Options:
           - review-findings:     Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet (clear with `ww sandbox review`)
           - sandbox-cargo-cache: The offline cargo cache of the Windows process-tree sandbox (filled by `ww sandbox fetch`)
           - fetch-work:          Leftover work folders of `ww sandbox fetch` (`%LOCALAPPDATA%\werkWorker\fetch`)
+          - sandbox-workspace:   The default sandbox workspace folder that `ww sandbox remove` kept (`%USERPROFILE%\werkworker-workspace`) while no sandbox is set up
           - backups:             Saved program versions (`ww cache`)
           - temp:                Temporary files (`ww tmp`)
           - all:                 Every kind `ww data purge` can remove
@@ -525,6 +533,7 @@ Options:
           - review-findings:     Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet (clear with `ww sandbox review`)
           - sandbox-cargo-cache: The offline cargo cache of the Windows process-tree sandbox (filled by `ww sandbox fetch`)
           - fetch-work:          Leftover work folders of `ww sandbox fetch` (`%LOCALAPPDATA%\werkWorker\fetch`)
+          - sandbox-workspace:   The default sandbox workspace folder that `ww sandbox remove` kept (`%USERPROFILE%\werkworker-workspace`) while no sandbox is set up
           - backups:             Saved program versions (`ww cache`)
           - temp:                Temporary files (`ww tmp`)
           - all:                 Every kind `ww data purge` can remove

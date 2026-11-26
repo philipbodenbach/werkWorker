@@ -15,9 +15,9 @@ use crate::cli_sandbox_setup::{
     windows::{
         DEFAULT_PROXY_PORTS, FolderPlan, NetworkChoice, PlanInputs, RemovePlan, SetupPlan, Status,
         build_plan, collect_status, doctor_text, elevate, ensure_not_provisioned, finish_remove,
-        finish_setup, folder_arguments, load_attach_plan, load_detach_plan, load_remove_plan,
-        remove_arguments, render_deprovision_report, render_folder_report, render_status,
-        tree_stats_excluding,
+        finish_setup, folder_arguments, kept_workspace_note, load_attach_plan, load_detach_plan,
+        load_remove_plan, remove_arguments, render_deprovision_report, render_folder_report,
+        render_status, status_summary, tree_stats_excluding,
     },
 };
 use crate::cli_tui::{
@@ -1519,6 +1519,8 @@ pub struct RemoveWizard {
     tick: u64,
     report: String,
     failure: Option<String>,
+    /// `--remove-workspace` / `--keep-workspace` was given: the answer is fixed, no checkbox.
+    choice_fixed: bool,
 }
 
 /// Row index of the workspace checkbox in the review list.
@@ -1539,7 +1541,17 @@ impl RemoveWizard {
             tick: 0,
             report: String::new(),
             failure: None,
+            choice_fixed: false,
         }
+    }
+    /// Apply `--remove-workspace` (`Some(true)`) or `--keep-workspace` (`Some(false)`): the
+    /// answer is preselected and the question is not asked. `None` keeps the default question.
+    pub fn with_workspace_choice(mut self, choice: Option<bool>) -> Self {
+        if let Some(remove) = choice {
+            self.plan.remove_workspace = remove && self.can_toggle();
+            self.choice_fixed = true;
+        }
+        self
     }
     fn confirm_lines(&self) -> Vec<Line<'static>> {
         let mut lines = vec![
@@ -1646,7 +1658,9 @@ impl Screen for RemoveWizard {
                             return Vec::new();
                         }
                         match key.code {
-                            KeyCode::Char(' ') | KeyCode::Char('w') if self.can_toggle() => {
+                            KeyCode::Char(' ') | KeyCode::Char('w')
+                                if self.can_toggle() && !self.choice_fixed =>
+                            {
                                 if key.code == KeyCode::Char('w') || self.selected == WORKSPACE_ROW
                                 {
                                     self.plan.remove_workspace = !self.plan.remove_workspace;
@@ -1664,9 +1678,13 @@ impl Screen for RemoveWizard {
                         return vec![Quit::say(STOPPED_WAITING)];
                     }
                     RemoveStep::Report if leave => {
-                        return vec![Quit::say(
-                            "Process sandbox removed. Process tools are off again.",
-                        )];
+                        let mut message =
+                            String::from("Process sandbox removed. Process tools are off again.");
+                        if let Some(note) = kept_workspace_note(&self.plan) {
+                            message.push('\n');
+                            message.push_str(&note);
+                        }
+                        return vec![Quit::say(message)];
                     }
                     RemoveStep::Failed if leave => {
                         return vec![Quit::fail(self.failure.clone().unwrap_or_default())];
@@ -1770,6 +1788,8 @@ impl RemoveWizard {
                         p.workspace_stats.files,
                         if checked {
                             "will be DELETED"
+                        } else if self.choice_fixed {
+                            "kept (--keep-workspace)"
                         } else {
                             "kept (Space to delete)"
                         }
@@ -1812,8 +1832,16 @@ impl RemoveWizard {
             row(
                 " · ",
                 "Network filters",
-                "7 filters and the sublayer".into(),
-                "of that account".into(),
+                if p.networked {
+                    "7 deny + 6 permit filters, sublayer".into()
+                } else {
+                    "7 filters and the sublayer".into()
+                },
+                if p.networked {
+                    "and loopback exemption of that account".into()
+                } else {
+                    "of that account".into()
+                },
                 TEXT,
             ),
             row(
@@ -2038,6 +2066,18 @@ impl FolderWizard {
                     .into(),
                 TEXT,
             ));
+            if !p.ancestors.is_empty() {
+                rows.push(row(
+                    "Parent folders",
+                    p.ancestors
+                        .iter()
+                        .map(|a| a.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    "read attributes and pass-through only, for the sandbox; git needs them".into(),
+                    TEXT,
+                ));
+            }
             rows.push(row(
                 "Write-denied",
                 list_denied(p, false),
@@ -2073,6 +2113,12 @@ impl FolderWizard {
                 "Ownership",
                 "files the sandbox created are handed back to you".into(),
                 String::new(),
+                TEXT,
+            ));
+            rows.push(row(
+                "Parent folders",
+                "their read-attributes entry is removed again".into(),
+                "kept while another attached folder still needs it".into(),
                 TEXT,
             ));
             rows.push(row(
@@ -2402,7 +2448,11 @@ impl Screen for StatusView {
             Msg::StatusRead(status) => self.status = Some(*status),
             Msg::Key(key) => {
                 if is_close(&key) || matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                    return vec![Effect::Quit(Quit::default())];
+                    // Leave the result in the scrollback: the screen itself disappears.
+                    return vec![Effect::Quit(Quit {
+                        message: self.status.as_ref().map(status_summary),
+                        failed: false,
+                    })];
                 }
                 if key.code == KeyCode::Char('r') {
                     self.status = None;
@@ -2707,7 +2757,7 @@ pub async fn run_setup(
     )
 }
 
-pub async fn run_remove(runtime: Option<PathBuf>) -> Result<()> {
+pub async fn run_remove(runtime: Option<PathBuf>, workspace_choice: Option<bool>) -> Result<()> {
     let (plan, provisioner) = load_remove_plan(false, runtime)?;
     if !provisioner.is_file() {
         return Err(WorkerError::new(
@@ -2717,7 +2767,7 @@ pub async fn run_remove(runtime: Option<PathBuf>) -> Result<()> {
     }
     finish(
         run(
-            RemoveWizard::new(plan, provisioner),
+            RemoveWizard::new(plan, provisioner).with_workspace_choice(workspace_choice),
             Arc::new(SystemEnv {
                 full_toolchain: false,
             }),

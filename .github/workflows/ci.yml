@@ -132,6 +132,39 @@ jobs:
                   if result.returncode != 0:
                       failed = True
           sys.exit(1 if failed else 0)
+      - name: Check the Windows process-tree implementation without a provisioned host
+        # Hosted runners are elevated Windows Server images with no provisioned sandbox, so the
+        # native acceptance cannot run here. These checks catch breaking changes anyway: the
+        # acceptance test target links with every ignored cell, the helper binaries link, and the
+        # tests that need no provisioning (missing or malformed manifest never falls back to
+        # single-process mode, loopback-only DNS control, registry control) run. The full
+        # native acceptance is the manual `windows_process_tree` job below.
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        # Git Bash prepends its own link.exe on Windows, hiding the MSVC linker.
+        shell: python
+        env:
+          # A hosted runner never has a provisioning; keep the acceptance test a no-op.
+          REQUIRE_WINDOWS_PROCESS_TREE: "0"
+        run: |
+          import subprocess
+          import sys
+
+          commands = [
+              ["cargo", "build", "--locked", "--bin", "ww-windows-provision", "--bin", "ww-windows-runner"],
+              ["cargo", "test", "--locked", "--no-fail-fast", "--test", "windows_process_tree"],
+          ]
+          failed = False
+          for command in commands:
+              print("+ " + " ".join(command), flush=True)
+              try:
+                  result = subprocess.run(command, check=False)
+              except OSError as error:
+                  print(f"Cannot start {command[0]}: {error}", file=sys.stderr, flush=True)
+                  failed = True
+              else:
+                  if result.returncode != 0:
+                      failed = True
+          sys.exit(1 if failed else 0)
       - name: Prepare real namespace backend
         if: runner.os == 'Linux'
         run: |
@@ -189,10 +222,15 @@ jobs:
           /tmp/worker-install/bin/ww --store /tmp/worker-short.sqlite run --demo "short command smoke"
 
   windows_process_tree:
+    # Full native acceptance of the Windows process-tree profile. It needs Windows 11 x64, an
+    # ordinary unelevated interactive host account and an already provisioned sandbox (UAC), which
+    # no hosted runner can provide. It therefore never runs on pull_request or push; start it
+    # manually (workflow_dispatch with windows11_acceptance) on the dedicated runner. The hosted
+    # checks for the same code are the process-tree step of the native Windows job above.
     name: windows-process-tree
-    # A PR cannot opt a privileged, interactive Windows host into executing its checkout.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.windows11_acceptance && 'werkworker-windows11-psec-x64' || 'windows-2022' }}
-    timeout-minutes: 60
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows11_acceptance }}
+    runs-on: werkworker-windows11-psec-x64
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
@@ -205,67 +243,31 @@ jobs:
         run: ./scripts/test-windows-process-tree.ps1 -EvidenceRoot "$env:RUNNER_TEMP/windows-tree-eligibility" -PreflightOnly -RequireWindows11
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
       - name: MSVC x64 environment
         shell: pwsh
         run: ./scripts/setup-msvc.ps1
-      - uses: Swatinem/rust-cache@v2
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows11_acceptance }}
-        with:
-          shared-key: windows-process-tree-x86_64-pc-windows-msvc
       - name: Cache the locked dependencies for offline acceptance
         run: cargo fetch --locked
-      - name: Require fresh installed Windows process-tree acceptance
+      - name: Run the native process-tree suite against the provisioned sandbox
         shell: pwsh
         env:
-          CARGO_NET_OFFLINE: 'true'
-          DEDICATED_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows11_acceptance }}
-          ACCEPTANCE_PROBE: ${{ vars.WINDOWS_TREE_RUST_PROBE }}
-          ACCEPTANCE_ARCHIVE: ${{ vars.WINDOWS_TREE_ARCHIVE }}
-          ACCEPTANCE_SHA256: ${{ vars.WINDOWS_TREE_ARCHIVE_SHA256 }}
+          # provisioning.json of the runner user's sandbox (`ww sandbox setup`, schema 17 or 18).
           SUITE_MANIFEST: ${{ vars.WINDOWS_TREE_SUITE_MANIFEST }}
-          INSTALLED_MANIFEST: ${{ vars.WINDOWS_TREE_INSTALLED_MANIFEST }}
         run: |
-          $Address = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
-            Where-Object { $_.OperationalStatus -eq 'Up' } |
-            ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
-            Where-Object {
-              $_.Address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and
-              -not [Net.IPAddress]::IsLoopback($_.Address) -and
-              $_.Address.ToString() -ne '0.0.0.0'
-            } | Select-Object -First 1 -ExpandProperty Address
-          if (-not $Address) { throw 'No assigned non-loopback address for the controlled TCP witness.' }
-          $prepared = @{}
-          if ($env:DEDICATED_ACCEPTANCE -eq 'true') {
-            foreach ($name in 'ACCEPTANCE_PROBE','ACCEPTANCE_ARCHIVE','ACCEPTANCE_SHA256','SUITE_MANIFEST','INSTALLED_MANIFEST') {
-              if (-not [Environment]::GetEnvironmentVariable($name)) { throw "Dedicated runner requires $name." }
-            }
-            $prepared = @{
-              RustProbe = $env:ACCEPTANCE_PROBE
-              Archive = $env:ACCEPTANCE_ARCHIVE
-              ArchiveSha256 = $env:ACCEPTANCE_SHA256
-              SuiteManifest = $env:SUITE_MANIFEST
-              InstalledManifest = $env:INSTALLED_MANIFEST
-            }
-          }
-          ./scripts/test-windows-process-tree.ps1 -EvidenceRoot "$env:RUNNER_TEMP/windows-process-tree" -BindAddress $Address.ToString() -RequireWindows11 @prepared
+          if (-not $env:SUITE_MANIFEST) { throw 'The dedicated runner requires the repository variable WINDOWS_TREE_SUITE_MANIFEST (path of its provisioning.json).' }
+          $Results = Join-Path $env:RUNNER_TEMP 'windows-process-tree'
+          New-Item -ItemType Directory -Path $Results | Out-Null
+          # The suite ends with the host-death cell, which leaves incomplete-run.json on purpose:
+          # the sandbox needs `ww sandbox remove` and `ww sandbox setup` before the next run.
+          ./scripts/run-native-suite.ps1 -Manifest $env:SUITE_MANIFEST -ResultFile (Join-Path $Results 'native-suite.json')
       - name: Preserve native tree results
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: windows-process-tree-results
           path: |
-            ${{ runner.temp }}/windows-process-tree/suite/*.log
-            ${{ runner.temp }}/windows-process-tree/suite/*-result.json
-            ${{ runner.temp }}/windows-process-tree/installed-start/*.log
-            ${{ runner.temp }}/windows-process-tree/installed-start/*-result.json
-            ${{ runner.temp }}/windows-process-tree/installation/smoke-result.json
-            ${{ runner.temp }}/windows-process-tree/preflight/preflight-result.json
-            ${{ runner.temp }}/windows-process-tree/prepared-inputs.json
-            ${{ runner.temp }}/windows-process-tree/qualification-result.json
+            ${{ runner.temp }}/windows-process-tree/native-suite.json
             ${{ runner.temp }}/windows-tree-eligibility/qualification-result.json
             ${{ runner.temp }}/windows-tree-eligibility/preflight/preflight-result.json
-            ${{ runner.temp }}/windows-process-tree/built-package/*.zip
-            ${{ runner.temp }}/windows-process-tree/built-package/*.zip.sha256
           if-no-files-found: warn

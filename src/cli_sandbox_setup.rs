@@ -4,6 +4,8 @@
 //! The elevated step is a single launch of `ww-windows-provision.exe` through
 //! `ShellExecuteExW` with the `runas` verb. Everything else (detection, preview, the trusted
 //! host configuration, the self-check) runs as the normal user.
+// Detection, confirmation and tree-copy helpers serve the Windows provisioning only.
+#![cfg_attr(not(windows), allow(dead_code))]
 use clap::Args;
 use std::{
     path::{Path, PathBuf},
@@ -5383,9 +5385,19 @@ mod tests {
     async fn other_systems_get_a_clear_message() {
         let error = setup(
             &SetupArgs {
+                full_toolchain: false,
                 workspace: None,
                 yes: true,
                 dry_run: true,
+                json: false,
+                existing_folder: None,
+                network: false,
+                network_ports: None,
+                ca_bundle: None,
+                with_git: false,
+                with_python: false,
+                no_git: false,
+                no_python: false,
             },
             false,
         )

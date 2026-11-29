@@ -389,6 +389,55 @@ async fn bind_tcp(bind: &Bind, reserve: bool) -> Result<Vec<TcpListener>, Worker
     Err(bind_err(last.map_or("no port".into(), |e| e.to_string())))
 }
 
+/// Binds a Unix socket at `path` that is private (0600) from the moment it exists at `path`,
+/// without touching the process-wide umask (which would race with other threads creating files).
+/// The socket is bound inside a fresh staging directory created with mode 0700 next to `path`
+/// (same filesystem); nobody else can reach it through that directory, so the chmod to 0600 and
+/// the rename to `path` happen without any window where another user could connect. A bound
+/// socket keeps working after `rename`, because connect resolves the path to the inode.
+#[cfg(unix)]
+fn bind_unix_private(path: &std::path::Path) -> Result<tokio::net::UnixListener, WorkerError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct Staging(std::path::PathBuf);
+    impl Drop for Staging {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| bind_err("unix socket path has no file name"))?;
+    let dir = parent.join(format!(
+        ".wwsock-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    // mode() is only masked further by the umask, so the directory is never more permissive.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(bind_err)?;
+    let staging = Staging(dir);
+    let meta = std::fs::symlink_metadata(&staging.0).map_err(bind_err)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != me || meta.mode() & 0o077 != 0 {
+        return Err(bind_err("unix socket staging directory is not private"));
+    }
+    let staged = staging.0.join(name);
+    let listener = tokio::net::UnixListener::bind(&staged).map_err(bind_err)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).map_err(bind_err)?;
+    std::fs::rename(&staged, path).map_err(bind_err)?;
+    Ok(listener)
+}
+
 pub async fn start(
     cfg: ProxyConfig,
     allow: Allowlist,
@@ -410,21 +459,7 @@ pub async fn start(
     #[cfg(unix)]
     if let Bind::Unix(path) = shared.cfg.bind.clone() {
         let _ = std::fs::remove_file(&path);
-        // Create the socket node with mode 0600 from the start (umask guard), not chmod after bind.
-        let listener = {
-            static UMASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _guard = UMASK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: umask only changes the process file-creation mask and cannot fail.
-            let old = unsafe { libc::umask(0o177) };
-            let r = tokio::net::UnixListener::bind(&path);
-            unsafe { libc::umask(old) };
-            r.map_err(bind_err)?
-        };
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .map_err(bind_err)?;
-        }
+        let listener = bind_unix_private(&path)?;
         let sh = shared.clone();
         tokio::spawn(async move {
             loop {

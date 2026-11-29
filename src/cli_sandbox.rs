@@ -331,6 +331,7 @@ pub fn receipt_present_text(run_active: Option<bool>) -> &'static str {
 
 /// What to do about a present receipt: nothing while a run is active, otherwise the recovery
 /// (first waiting, when a run may still be active).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn receipt_next_step(run_active: Option<bool>) -> Option<&'static str> {
     match run_active {
         Some(true) => None,
@@ -345,6 +346,7 @@ pub fn receipt_next_step(run_active: Option<bool>) -> Option<&'static str> {
 
 /// The note the attach, detach and remove previews carry while the sandbox is in use. The
 /// real command takes the invocation lock first and is refused with `sandbox_busy`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn run_active_refusal(what: &str) -> String {
     format!(
         "The sandbox is in use right now (a sandbox run, a sandboxed tool call of a werkWorker session, or `ww sandbox fetch`). The real {what} would be refused (`sandbox_busy`) until that has finished; nothing would be changed."
@@ -1786,6 +1788,7 @@ Use --verbose for identifiers or --json for the full report.
         assert!(!render_doctor(&tree_report(), &quiet, false).contains("safe.directory"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn doctor_still_sees_a_star_next_to_a_value_git_cannot_expand() {
         if std::process::Command::new("git")

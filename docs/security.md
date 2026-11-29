@@ -207,7 +207,8 @@ keep it local and never send it to a model or render it unescaped. With
 `Bind::Range` the WFP permit covers the whole range, so another local process on
 a range port could receive sandbox traffic; the sandbox environment must point
 only at the bound port, and `reserve_range` holds the unused range ports (and
-fails if one is already taken). Unix sockets are created under a 0177 umask.
+fails if one is already taken). Unix sockets are bound inside a private (0700) staging directory next to the final path,
+chmodded to 0600 and renamed into place; the process umask is never changed.
 
 The account filters match with an access check against the socket's token. The payload token is a
 lowbox, write-restricted token, so the blocks grant the account, ALL APPLICATION PACKAGES, ALL

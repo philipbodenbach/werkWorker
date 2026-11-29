@@ -81,6 +81,10 @@ unavailable. Check `available`, `probe_verified` and `verified` for each entry;
 `Ok(report)` alone no longer means processes are usable. Call
 `Sandbox::require_process_backend().await` for that gate. Browser probes are
 separate from Doctor's process startup probe.
+Doctor probes inside a scratch folder `werk_doctor_*` of the OS temporary directory and
+always removes it again, also after a failed probe or a dropped future. The report's
+`cleanup` entry is `{"removed":true}`, or `{"removed":false,"path":...,"error":...,"hint":...}`
+when the folder could not be removed (then `ww tmp purge` lists and deletes it).
 
 Windows hosts explicitly call `Sandbox::create_native_workspace(path).await`
 for a new empty directory, then populate it. Its LPAC backend explicitly denies

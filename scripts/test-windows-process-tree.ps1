@@ -1,4 +1,16 @@
 #!/usr/bin/env pwsh
+<#
+Full native acceptance of the Windows process-tree profile (manual; never run by pull_request or push).
+Qualification mode (elevated shell, ordinary interactive host user): builds the package, installs it,
+provisions two separate sandboxes with the installed helpers (`ww-windows-provision --request`, current
+schema 17) and runs the mandatory suite plus the installed-start check. Prepared mode: the same checks
+against two sandboxes that were provisioned before (-SuiteManifest, -InstalledManifest), from a normal
+unelevated shell. -PreflightOnly only verifies the host. For the suite alone against the one sandbox
+`ww sandbox setup` created, use scripts/run-native-suite.ps1.
+The suite ends with the host-death cell, which leaves incomplete-run.json in its provisioning on
+purpose: that sandbox is blocked (`cleanup_required`) until it is removed and set up again. The
+provisionings this script creates are never removed automatically; the commands are printed at the end.
+#>
 [CmdletBinding(DefaultParameterSetName = 'Qualification')]
 param(
     [Parameter(Mandatory = $true)][string]$EvidenceRoot,
@@ -219,6 +231,13 @@ if (-not $Prepared -and -not $Principal.IsInRole([Security.Principal.WindowsBuil
     throw
 } finally {
     Write-JsonFile $ResultFile $Result
+    if (-not $Prepared -and $null -ne $Result.suite_setup_exit) {
+        # Qualification created two sandbox accounts with filters; nothing is left behind silently.
+        Write-Host 'Remove the provisionings created by this run (dry run first with --dry-run):'
+        foreach ($Root in 'runtime', 'installed-runtime') {
+            Write-Host ('  ww-windows-provision.exe --deprovision "{0}" --remove-workspace' -f (Join-Path $EvidenceRoot $Root))
+        }
+    }
 }
 if (-not $Result.gates_passed) {
     throw "Process-tree qualification failed. Mandatory suite exit $($Result.mandatory_suite_exit), installed offline Cargo acceptance exit $($Result.installed_start_exit). Evidence: $EvidenceRoot"

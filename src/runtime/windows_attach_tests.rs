@@ -93,6 +93,22 @@ fn fixture() -> Fixture {
     }
 }
 
+/// What the CI runner (an elevated administrator, default owner BUILTIN\Administrators) needs:
+/// everything the fixtures create belongs to the user, as it does for a real user.
+#[test]
+fn objects_made_by_the_fixtures_are_owned_by_the_user() {
+    let dir = test_cleanup::scratch_dir();
+    let file = dir.path().join("f");
+    std::fs::write(&file, b"x").unwrap();
+    let host = current_sid().unwrap();
+    for path in [dir.path(), file.as_path()] {
+        let owner = read_security(&open_object(path, false).unwrap())
+            .unwrap()
+            .owner;
+        assert_eq!(owner, host, "{}", path.display());
+    }
+}
+
 type Summary = Vec<(u8, u8, u32, String)>;
 fn summary(path: &Path) -> Summary {
     let security = read_security(&open_object(path, false).unwrap()).unwrap();

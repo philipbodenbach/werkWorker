@@ -1001,6 +1001,24 @@ cancellation, dropped caller, abrupt host death, DNS and network witnesses).
 provisioning and both stages; it requires an elevated token in the intended
 interactive session and runs the tests as the same user's Medium token.
 
+### Continuous integration
+
+A hosted runner is an elevated Windows Server image without a provisioned sandbox, so it can
+never run the native acceptance. Pull requests and pushes instead run these checks in the
+`native (windows-2022, ...)` job: the helper binaries `ww-windows-provision` and
+`ww-windows-runner` link; `cargo test --test windows_process_tree` links the acceptance target
+with all its ignored cells and runs the cells that need no provisioning (a missing or malformed
+manifest never falls back to single-process mode, the loopback-only DNS control, the registry
+control; the acceptance test itself reports `NOT RUN` without a manifest); and
+`python -m unittest discover -s scripts/tests` covers the validator and parses the PowerShell
+scripts. The full native acceptance is the `windows-process-tree` job, which runs only through
+`workflow_dispatch` with `windows11_acceptance` enabled, on the dedicated runner labelled
+`werkworker-windows11-psec-x64` (Windows 11 x64, an ordinary unelevated interactive user, a
+sandbox set up with `ww sandbox setup`). It runs `scripts/run-native-suite.ps1` against the
+`provisioning.json` named by the repository variable `WINDOWS_TREE_SUITE_MANIFEST` and uploads
+the result file. Because the suite ends with the host-death cell, that sandbox needs
+`ww sandbox remove` and `ww sandbox setup` before the next run.
+
 ### Running the native suite on a self-hosted runner
 
 `scripts/run-native-suite.ps1` runs the same suite (timeout, cancellation, abort,

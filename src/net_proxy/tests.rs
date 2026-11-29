@@ -658,5 +658,68 @@ async fn unix_socket_is_private() {
     let (p, _) = proxy_with(&[], None, c).await;
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0);
+    // The socket works through its final path (it was renamed out of the staging directory).
+    let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
+    s.write_all(connect("example.test:443", "wrong").as_bytes())
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut b = [0u8; 1];
+        while !out.ends_with(b"\r\n\r\n") {
+            if s.read(&mut b).await.unwrap_or(0) == 0 {
+                break;
+            }
+            out.push(b[0]);
+        }
+    })
+    .await
+    .unwrap();
+    let head = String::from_utf8_lossy(&out).to_string();
+    assert!(head.starts_with("HTTP/1.1 407"), "{head}");
+    // The staging directory is gone: only the socket remains.
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("p.sock")]);
     drop(p);
+}
+
+/// Binding a private socket must not change the process umask: another thread creating a
+/// directory and a file inside it at the same time must never get a restricted mask (EACCES).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unix_bind_does_not_affect_other_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe_root = dir.path().to_path_buf();
+    let flag = stop.clone();
+    let probe = std::thread::spawn(move || {
+        let mut n = 0u32;
+        while !flag.load(Ordering::Relaxed) {
+            let d = probe_root.join(format!("probe-{n}"));
+            std::fs::create_dir(&d).expect("create_dir");
+            std::fs::write(d.join("f"), b"x").expect("create file in new directory");
+            std::fs::remove_dir_all(&d).unwrap();
+            n += 1;
+        }
+        n
+    });
+    let started = std::time::Instant::now();
+    let mut binds = 0;
+    while binds < 100 && started.elapsed() < Duration::from_millis(1200) {
+        let c = ProxyConfig {
+            bind: Bind::Unix(dir.path().join(format!("s{binds}.sock"))),
+            ..cfg(Limits::default(), false)
+        };
+        let (p, _) = proxy_with(&[], None, c).await;
+        drop(p);
+        binds += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let probes = probe
+        .join()
+        .expect("probe thread hit an error during the binds");
+    assert!(binds > 0 && probes > 0);
 }

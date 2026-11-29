@@ -962,8 +962,10 @@ pub struct ProcessObservations {
 }
 impl Sandbox {
     #[cfg(target_os = "linux")]
-    async fn linux_probe(&self) -> Result<Value> {
-        let dir = std::env::temp_dir().join(id("werk_doctor"));
+    /// `scratch` is the doctor's own `werk_doctor_*` folder; it and this probe's
+    /// sub-folder in it are removed by the caller on every path.
+    async fn linux_probe(&self, scratch: &Path) -> Result<Value> {
+        let dir = scratch.join("process");
         tokio::fs::create_dir(&dir).await?;
         let workspace = Workspace::open(&dir).await?;
         let result = self
@@ -975,7 +977,7 @@ impl Sandbox {
                 CancellationToken::new(),
             )
             .await;
-        let _ = tokio::fs::remove_dir(&dir).await;
+        drop(workspace);
         let output = result?;
         if output.exit_code != Some(0) {
             return Err(WorkerError::new(

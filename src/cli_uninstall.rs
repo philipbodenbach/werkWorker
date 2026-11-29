@@ -6,6 +6,8 @@
 //! deleted when the plan refuses: a Windows tree provisioning that still exists (its
 //! removal needs `ww-windows-provision`, which this command would delete), anything
 //! inside a git repository, anything under `target/`.
+// The delayed-delete script is only used for the Windows install.
+#![cfg_attr(not(windows), allow(dead_code))]
 use crate::cli_data::{self, DataKind, Locations, Selector, guard_repository};
 use clap::Args;
 use serde::Serialize;

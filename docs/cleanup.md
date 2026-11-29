@@ -21,6 +21,11 @@ ww tmp purge <ID>
 macOS process runs that crashed) are candidates. Other programs'
 temporary files, including Werk1112 files, are excluded.
 
+`ww sandbox doctor` removes its own `werk_doctor_*` scratch folder before it returns, also
+when a probe fails (links inside it are removed as links, never followed). If the folder
+cannot be removed the report says so in `cleanup` (`removed: false`, with the path and
+reason); `ww tmp purge` then clears it.
+
 By default an entry and every descendant must have been unchanged for at least
 24 hours. Use `--older-than-hours 0` on both list and purge to include recent
 entries. Symlink roots, entries owned by other users on Unix, special files and

@@ -1115,6 +1115,7 @@ impl Collector<'_> {
             .and_then(|path| read_host_config(&path).ok())
             .and_then(|config| config.windows_process_tree)
             .map(|tree| tree.provisioning);
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut entries = Vec::new();
         #[cfg(windows)]
         if let Some(manifest) = &manifest {
@@ -1170,6 +1171,7 @@ impl Collector<'_> {
             .and_then(|path| read_host_config(&path).ok())
             .and_then(|config| config.windows_process_tree)
             .map(|tree| tree.provisioning);
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut entries = Vec::new();
         #[cfg(windows)]
         if let Some(manifest) = &manifest {
@@ -1401,7 +1403,7 @@ fn absent(path: &Path) -> bool {
 /// Whether the saved sandbox settings use `path` as the provisioned workspace. Fails closed:
 /// a settings file or a provisioning manifest that exists but cannot be read or parsed counts
 /// as "in use" (the folder is then neither listed nor purged), because the sandbox may still
-/// need it. Paths compare canonically and case-insensitively (Windows paths are).
+/// need it. Paths compare canonically, and case-insensitively on Windows.
 fn workspace_in_use(host_config: &Path, path: &Path) -> bool {
     if absent(host_config) {
         return false;
@@ -1420,7 +1422,14 @@ fn workspace_in_use(host_config: &Path, path: &Path) -> bool {
     };
     let key = |p: &Path| {
         let canonical = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        plain(canonical).to_string_lossy().to_lowercase()
+        let text = plain(canonical).to_string_lossy().into_owned();
+        // Only Windows paths are case-insensitive by spelling; elsewhere `canonicalize` already
+        // yields the on-disk case (macOS) or the spellings really are different folders (Linux).
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
     };
     key(&workspace) == key(path)
 }
@@ -2571,8 +2580,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             workspace_entry(&loc).await.is_none(),
-            cfg!(windows),
-            "same folder in another spelling is the same folder on Windows"
+            cfg!(any(windows, target_os = "macos")),
+            "same folder in another spelling is the same folder on Windows and (canonicalised) on macOS"
         );
     }
 

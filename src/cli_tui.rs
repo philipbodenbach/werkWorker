@@ -2795,7 +2795,7 @@ pub async fn show(
                     );
                     ratatui::restore();
                     let setup = matches!(key.code, KeyCode::Char('s' | 'S'));
-                    let message = crate::cli_sandbox_tui::run_from_tui(setup).await;
+                    let message = run_sandbox_wizard(setup).await;
                     terminal = ratatui::try_init()?;
                     crossterm::execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
                     keys = input().await;
@@ -3126,6 +3126,19 @@ pub async fn show(
         run.wait().await?;
     }
     Ok(exit)
+}
+
+/// Run the sandbox setup / remove wizard (Windows only) and return the status line to show.
+#[cfg(windows)]
+async fn run_sandbox_wizard(setup: bool) -> String {
+    crate::cli_sandbox_tui::run_from_tui(setup).await
+}
+
+/// The wizard exists only on Windows; the key that opens it is ignored elsewhere.
+#[cfg(not(windows))]
+#[allow(clippy::unused_async)]
+async fn run_sandbox_wizard(_setup: bool) -> String {
+    String::new()
 }
 
 #[cfg(test)]

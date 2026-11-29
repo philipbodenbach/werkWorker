@@ -27,9 +27,85 @@ pub(crate) struct ScratchDir {
 
 /// `tempfile::tempdir()` with the scrubbing teardown. Runs on drop, so also when a test panics.
 pub(crate) fn scratch_dir() -> ScratchDir {
+    behave_like_an_ordinary_user();
     ScratchDir {
         inner: tempfile::tempdir().unwrap(),
     }
+}
+
+/// Makes this test process act like the ordinary user the product is written for, once.
+///
+/// A full administrator that is not split by UAC (the GitHub `windows-2022` runner) differs from a
+/// user in two ways that change what the fixtures prove. New objects get the owner
+/// BUILTIN\Administrators (the default owner of the token) instead of the user, so every
+/// "only folders you own can be attached" check refuses them; and the product turns on
+/// SeBackupPrivilege/SeRestorePrivilege while it works, which lets the process open objects
+/// whose access list denies it, so a test that seals an object sees it open. In production the
+/// user creates the folders unelevated, and only the provisioning helper runs elevated.
+///
+/// So the default owner of the process token becomes the token's own user, and the two
+/// privileges are removed from it for good. Unelevated this changes nothing: the default owner
+/// already is the user and the privileges are not held (removing them is then a no-op).
+fn behave_like_an_ordinary_user() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        use std::mem::{size_of, zeroed};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            Security::{
+                AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW,
+                SE_PRIVILEGE_REMOVED, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+                TOKEN_ADJUST_PRIVILEGES, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+                TokenOwner, TokenUser,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        let mut token = null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_PRIVILEGES,
+            &mut token,
+        ) == 0
+        {
+            return;
+        }
+        let mut bytes = 0;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut bytes);
+        if bytes != 0 && bytes <= 65536 {
+            let mut storage = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                storage.as_mut_ptr().cast(),
+                bytes,
+                &mut bytes,
+            ) != 0
+            {
+                let user = &*storage.as_ptr().cast::<TOKEN_USER>();
+                let owner = TOKEN_OWNER {
+                    Owner: user.User.Sid,
+                };
+                SetTokenInformation(
+                    token,
+                    TokenOwner,
+                    (&owner as *const TOKEN_OWNER).cast(),
+                    size_of::<TOKEN_OWNER>() as u32,
+                );
+            }
+        }
+        for name in ["SeRestorePrivilege", "SeBackupPrivilege"] {
+            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let mut privileges: TOKEN_PRIVILEGES = zeroed();
+            privileges.PrivilegeCount = 1;
+            privileges.Privileges[0].Attributes = SE_PRIVILEGE_REMOVED;
+            if LookupPrivilegeValueW(null(), wide.as_ptr(), &mut privileges.Privileges[0].Luid) != 0
+            {
+                AdjustTokenPrivileges(token, 0, &privileges, 0, null_mut(), null_mut());
+            }
+        }
+        CloseHandle(token);
+    });
 }
 
 impl ScratchDir {

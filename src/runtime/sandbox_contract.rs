@@ -192,14 +192,15 @@ impl Sandbox {
     /// Capability report, including failures. A probe proves only its listed
     /// checks; browser isolation requires its own explicit native tests.
     pub async fn doctor(&self) -> Result<Value> {
-        let path = std::env::temp_dir().join(id("werk_doctor"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir(&path)?;
+        self.doctor_in(&std::env::temp_dir()).await
+    }
+
+    /// [`Self::doctor`] with an explicit parent for its scratch folder, which is always
+    /// removed again, on every path (see [`ProbeDir`]).
+    #[doc(hidden)]
+    pub async fn doctor_in(&self, base: &Path) -> Result<Value> {
+        let mut probe = ProbeDir::create(base)?;
+        let path = probe.path.clone();
         let files = async {
             let workspace = Workspace::open(&path).await?;
             workspace
@@ -223,7 +224,7 @@ impl Sandbox {
         }
         .await;
         #[cfg(target_os = "linux")]
-        let process = self.linux_probe().await;
+        let process = self.linux_probe(&path).await;
         #[cfg(target_os = "macos")]
         let process = async {
             let workspace = Workspace::open(&path).await?;
@@ -272,7 +273,10 @@ impl Sandbox {
                 Ok(descriptor)
             }
             .await;
-            windows::remove_workspace_profiles(&workspace)?;
+            let profiles = windows::remove_workspace_profiles(&workspace);
+            // The workspace pins the folder; release it before the folder is removed.
+            drop(workspace);
+            profiles?;
             result
         }
         .await;
@@ -294,10 +298,15 @@ impl Sandbox {
             && crate::browser::runtime_path().is_some();
         let browser = json!({"implemented":cfg!(target_os="linux"),"available":browser_available,
             "probe_verified":false,"reason":if cfg!(target_os="linux") {"Requires separate browser runtime and active browser conformance tests"} else {"Native process isolation does not implement isolated browser proxy/network transport"}});
-        let _ = std::fs::remove_dir_all(&path);
+        let cleanup = match probe.remove().await {
+            Ok(()) => json!({"removed":true}),
+            Err(error) => json!({"removed":false,"path":path,"error":error,
+                "hint":"Remove it with `ww tmp purge --all --older-than-hours 0` (or delete the folder yourself)"}),
+        };
         Ok(
             json!({"schema_version":2,"capabilities":{"files":file_report,"process":process_report,
-            "browser_check":browser,"browser_control":browser},"resource_limits":self.limits}),
+            "browser_check":browser,"browser_control":browser},"resource_limits":self.limits,
+            "cleanup":cleanup}),
         )
     }
 
@@ -314,5 +323,159 @@ impl Sandbox {
             ));
         }
         Ok(report)
+    }
+}
+
+/// The doctor's scratch folder `werk_doctor_*`. Created first, removed by
+/// [`ProbeDir::remove`] (which reports a failure) or, on any early return, error or
+/// dropped future, by `Drop`. Removal never follows links or junctions out of the folder.
+struct ProbeDir {
+    path: PathBuf,
+    done: bool,
+}
+
+impl ProbeDir {
+    fn create(base: &Path) -> Result<Self> {
+        let path = base.join(id("werk_doctor"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&path)?;
+        Ok(Self { path, done: false })
+    }
+
+    /// Remove the folder, retrying briefly for transient errors (a probe process that is
+    /// still exiting). A failure is returned, never hidden.
+    async fn remove(&mut self) -> std::result::Result<(), String> {
+        let mut attempt = 0;
+        loop {
+            match remove_probe_tree(&self.path) {
+                Ok(()) => {
+                    self.done = true;
+                    return Ok(());
+                }
+                Err(error) if attempt < 20 && transient_removal_error(&error) => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => {
+                    self.done = true;
+                    return Err(error.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        for _ in 0..5 {
+            match remove_probe_tree(&self.path) {
+                Ok(()) => return,
+                Err(error) if transient_removal_error(&error) => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// `remove_dir_all` removes a symlink or junction as a link and does not enter its target.
+fn remove_probe_tree(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn transient_removal_error(error: &std::io::Error) -> bool {
+    // Windows: 5 access denied and 32 sharing violation while a handle closes.
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(test)]
+mod probe_dir_tests {
+    use super::*;
+
+    fn leftovers(base: &Path) -> Vec<String> {
+        std::fs::read_dir(base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("werk_doctor_"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn doctor_leaves_no_folder_on_success_or_error() {
+        let base = tempfile::tempdir().unwrap();
+        for sandbox in [
+            Sandbox::default(),
+            // Fails after the probe folder exists (the process probe is rejected).
+            Sandbox {
+                limits: ProcessLimits {
+                    timeout_ms: 0,
+                    ..Default::default()
+                },
+                bubblewrap: "/nonexistent/werkWorker-bwrap".into(),
+                ..Default::default()
+            },
+        ] {
+            let report = sandbox.doctor_in(base.path()).await.unwrap();
+            assert_eq!(report["cleanup"]["removed"], true, "{report}");
+            assert_eq!(leftovers(base.path()), Vec::<String>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_doctor_future_removes_the_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let sandbox = Sandbox::default();
+        let future = sandbox.doctor_in(base.path());
+        // The folder is created on the first poll; then the future is dropped mid-flight.
+        let _ = tokio::time::timeout(Duration::from_millis(1), future).await;
+        assert_eq!(leftovers(base.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn removal_handles_read_only_files_and_never_follows_links() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), b"x").unwrap();
+        let mut probe = ProbeDir::create(base.path()).unwrap();
+        let nested = probe.path.join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("ro");
+        std::fs::write(&file, b"x").unwrap();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        let link = probe.path.join("link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outside.path(), &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .output()
+            .is_ok_and(|output| output.status.success());
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        probe.remove().await.unwrap();
+        assert_eq!(leftovers(base.path()), Vec::<String>::new());
+        assert!(
+            outside.path().join("keep").exists(),
+            "link target was followed"
+        );
+        if !linked {
+            eprintln!("note: could not create a link; link safety not exercised");
+        }
     }
 }

@@ -605,15 +605,25 @@ impl Telemetry {
     }
     /// Record one more unresolved native cleanup.
     pub fn add_cleanup_pending(&self) {
-        let _ = self
-            .cleanup_pending
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(if n == u64::MAX {
-                    1
-                } else {
-                    n.saturating_add(1)
-                })
-            });
+        // Explicit CAS loop (MSRV 1.88 has no `try_update`, and newer Rust
+        // deprecates `fetch_update`).
+        let mut current = self.cleanup_pending.load(Ordering::Relaxed);
+        loop {
+            let next = if current == u64::MAX {
+                1
+            } else {
+                current.saturating_add(1)
+            };
+            match self.cleanup_pending.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
     }
     pub fn snapshot(&self) -> Snapshot {
         let records = self.lock();

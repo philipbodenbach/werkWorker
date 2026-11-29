@@ -470,11 +470,17 @@ async fn execute_once(cli: Cli) -> Result<bool> {
     let outside_tree_workspace = host_config.as_ref().and_then(|config| {
         werk_worker::native_host_config::outside_provisioned_workspace(config, &cli.workspace)
     });
+    let outside_manifest = outside_tree_workspace
+        .as_ref()
+        .and(host_config.as_ref())
+        .and_then(|config| config.windows_process_tree.as_ref())
+        .map(|tree| tree.provisioning.clone());
     if outside_tree_workspace.is_some() {
         host_config = None;
     }
     cli_sandbox::set_outside_tree_workspace(
         outside_tree_workspace.filter(|_| cli.native_sandbox_config.is_none()),
+        outside_manifest.as_deref(),
     );
     let mut sandbox = Sandbox {
         bubblewrap: cli
@@ -555,7 +561,18 @@ async fn execute_once(cli: Cli) -> Result<bool> {
             }
             DoctorCommand::Doctor { json, verbose, .. } => {
                 if *json {
-                    println!("{}", sandbox.doctor().await?);
+                    let mut report = sandbox.doctor().await?;
+                    // `null`: no provisioning, or it cannot be told; see `ww sandbox status`.
+                    let run_active = sandbox
+                        .native
+                        .windows_process_tree
+                        .as_ref()
+                        .and_then(|tree| tree.provisioning.parent())
+                        .and_then(cli_sandbox::run_active_in);
+                    if let Some(object) = report.as_object_mut() {
+                        object.insert("run_active".into(), serde_json::json!(run_active));
+                    }
+                    println!("{report}");
                 } else {
                     let report = sandbox.doctor().await?;
                     let ctx = cli_sandbox::context_for_blocking(&sandbox).await;
@@ -1191,6 +1208,9 @@ mod tests {
         let mut huge = base.clone();
         huge["output"]["stdout"] = serde_json::json!("x".repeat(20_000));
         for (label, data) in [("small", base), ("oversized", huge)] {
+            // Declared before the engine so it drops after it: the engine's open workspace
+            // holds a directory handle that blocks removing the folder until the engine is gone.
+            let dir = tempfile::tempdir().unwrap();
             let mut tools = tools::ToolRegistry::default();
             tools.register(Arc::new(JobStatusProbe(data))).unwrap();
             let engine = WorkerEngine::builder(Arc::new(ScriptedProvider::new(vec![
@@ -1208,7 +1228,6 @@ mod tests {
             .build()
             .await
             .unwrap();
-            let dir = tempfile::tempdir().unwrap();
             let session = engine
                 .create_session(
                     AgentProfile {

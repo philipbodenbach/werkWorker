@@ -29,6 +29,34 @@ pub fn is_active(grant: &CapabilityGrant, now_ms: u64) -> bool {
     grant.tool == TOOL && grant.expires_at_ms.is_none_or(|t| t > now_ms)
 }
 
+/// Opens the file; `None` when it is missing. While another process replaces the file
+/// (`write_atomic`), a Windows open can fail for a moment with a sharing violation (32) or
+/// access denied (5) while the old file is deleted, or find nothing between the two names: those
+/// cases are retried a few times, briefly. Any other error, and the same error after the last
+/// attempt, is returned as it is (an unreadable file still means "no grants": fail closed).
+fn open_retrying(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    const ATTEMPTS: u32 = 6;
+    let mut attempt = 0;
+    loop {
+        match std::fs::File::open(path) {
+            Ok(file) => return Ok(Some(file)),
+            Err(e) => {
+                attempt += 1;
+                let missing = e.kind() == std::io::ErrorKind::NotFound;
+                let transient = cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32));
+                if attempt >= ATTEMPTS || !(missing || transient) {
+                    return if missing { Ok(None) } else { Err(e) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(if missing {
+                    2
+                } else {
+                    10
+                }));
+            }
+        }
+    }
+}
+
 /// Reads the file. A missing file, or one that belongs to another directory object, is an
 /// empty list; anything unreadable is an error.
 pub fn load(path: &Path, identity: &str) -> std::io::Result<NetGrants> {
@@ -36,10 +64,8 @@ pub fn load(path: &Path, identity: &str) -> std::io::Result<NetGrants> {
         workspace_identity: identity.to_owned(),
         grants: Vec::new(),
     };
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty()),
-        Err(e) => return Err(e),
+    let Some(file) = open_retrying(path)? else {
+        return Ok(empty());
     };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_BYTES + 1), &mut bytes)?;
@@ -173,5 +199,37 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_waits_out_a_sharing_violation_but_not_other_errors() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_for(dir.path(), "ws");
+        write_atomic(&path, &saved("ws", &["github.com"])).unwrap();
+        // Another process holds the file without any sharing (error 32) for a short while.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(held);
+        });
+        assert_eq!(load(&path, "ws").unwrap().grants.len(), 1);
+        release.join().unwrap();
+        // A directory in place of the file stays an error (fail closed), and a missing file
+        // stays an empty list.
+        let folder = dir.path().join("folder.json");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(load(&folder, "ws").is_err());
+        assert!(
+            load(&dir.path().join("none.json"), "ws")
+                .unwrap()
+                .grants
+                .is_empty()
+        );
     }
 }

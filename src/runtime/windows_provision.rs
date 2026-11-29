@@ -8,6 +8,9 @@ mod attach;
 mod deprovision;
 #[path = "windows_installed_toolchain.rs"]
 mod installed_toolchain;
+#[cfg(test)]
+#[path = "windows_test_cleanup.rs"]
+pub(crate) mod test_cleanup;
 // Optional loopback-proxy network policy (N2); absent from a provisioning without the option.
 #[path = "windows_provision_network.rs"]
 pub mod network;
@@ -25,8 +28,10 @@ fn progress(message: impl AsRef<str>) {
 pub use attach::{
     AttachPlan, AttachReport, Attachment, AttachmentHealth, AttachmentInfo, AttachmentState,
     CONFIRM_OBJECTS, DenyList, DenyTarget, DetachReport, FindingInfo, HARD_LIMIT_OBJECTS,
-    Preflight, accept_finding, attach, attachment_admits, detach, list_attachments, list_findings,
-    plan_attachment, project_metadata_trusted, sandbox_owned_metadata,
+    JournalLess, Preflight, RemovalRoutes, accept_finding, attach, attachment_admits,
+    check_invocation_lock_for_removal, deny_file_refusal, detach, journal_less_reason,
+    list_attachments, list_findings, plan_attachment, project_metadata_trusted, removal_routes,
+    run_active, sandbox_owned_metadata,
 };
 pub use deprovision::{
     DeprovisionPlan, DeprovisionReport, ListedAccount, deprovision, deprovision_dry_run,
@@ -66,19 +71,33 @@ use windows_sys::{
 /// Schema 6 added `attachments`; manifests of schema 5 (no attachments) stay readable.
 const ATTACHMENT_SCHEMA: u32 = 6;
 const MIN_SCHEMA: u32 = 5;
-/// Schema 14: the filters of schema 8 (the account network conditions also grant the
+/// Schema 17: the filters of schema 8 (the account network conditions also grant the
 /// AppContainer package SID, see [`condition_sddl`]); the bump only makes a provisioning carry
 /// the sandbox runner that sets the silent error mode every payload process inherits (a crash
-/// opens no dialog on the user's desktop) and gives the payload tree its own hidden console on the
-/// private desktop (console programs started without redirection work; one Job slot goes to the
-/// console host). Every older manifest is refused at
+/// opens no dialog on the user's desktop), gives the payload tree its own hidden console on the
+/// private desktop (console programs started without redirection work; the console host is a
+/// Job member outside the process limit's gate) and, at the single-process limit 3, no longer sets
+/// the child-process restriction (it blocked the payload's own console host; the one-process leaf
+/// Job the host binds refuses every further program). Every older manifest is refused at
 /// launch (`sandbox_reprovision_required`); only the removal tools still read it, comparing the
 /// condition bytes of its own schema exactly.
-const SCHEMA: u32 = 14;
-/// Schema 15 adds `network_proxy` to schema 14 and is written only when the provisioning has that
-/// option; every other provisioning writes schema 14. Its filters are those of schemas 10 and 11
-/// (resource-assignment permits match the account alone).
-pub(crate) const NETWORK_SCHEMA: u32 = 15;
+const SCHEMA: u32 = 17;
+/// Schema 18 adds `network_proxy` to schema 17 and is written only when the provisioning has that
+/// option; every other provisioning writes schema 17. Its filters are those of schemas 10 and 11
+/// (resource-assignment permits match the account alone). Its runner also accepts the payload git
+/// setting `http.proxyAuthMethod=basic` that the network option passes (LT10).
+pub(crate) const NETWORK_SCHEMA: u32 = 18;
+/// The schemas written before the runner dropped the child-process restriction at the
+/// single-process limit (14 without and 16 with the network option): that restriction also blocked
+/// the start of the payload's own console host, so no program could start with the limit 3.
+/// Their filters equal those of 17 and 18; a launch, attach, doctor, status or audit refuses them
+/// (`sandbox_reprovision_required`); only the removal tools read them.
+pub(crate) const CONSOLE_POLICY_OLD_SCHEMA: u32 = 14;
+pub(crate) const CONSOLE_POLICY_OLD_NETWORK_SCHEMA: u32 = 16;
+/// The network schema written before the runner accepted `http.proxyAuthMethod=basic`: its runner
+/// rejects the git list the host now sends, so every run with the network option would fail.
+/// Never written any more and refused at launch; its filters equal those of 18 and are removable.
+pub(crate) const PROXY_AUTH_OLD_NETWORK_SCHEMA: u32 = 15;
 /// The network schema whose resource-assignment permits (protocol and local-port conditions)
 /// never matched the payload's bind. Never written any more and refused at launch, but its
 /// filters are still recognised by exact match so they can be removed.
@@ -91,13 +110,13 @@ pub(crate) const ACCOUNT_ONLY_ASSIGN_SCHEMA: u32 = 10;
 pub(crate) const UDP_PROBE_OLD_SCHEMA: u32 = 10;
 /// The schemas written before the sandbox runner learned to pass git settings (the payload's
 /// `GIT_CONFIG_*` list): 8 without and 11 with the network option. Their filters equal those of
-/// 12 and 13 (and so 14 and 15), but a runner of theirs rejects the new keys, so a launch, attach, doctor, status
+/// 12 and 13 (and so 14 to 18), but a runner of theirs rejects the new keys, so a launch, attach, doctor, status
 /// or audit refuses them (`sandbox_reprovision_required`); only the removal tools read them.
 pub(crate) const GIT_OLD_SCHEMA: u32 = 8;
 pub(crate) const GIT_OLD_NETWORK_SCHEMA: u32 = 11;
 /// The schemas written before the sandbox runner set `SEM_NOGPFAULTERRORBOX` for its payload
 /// (12 without and 13 with the network option): a crash in their sandbox opens an error dialog
-/// on the user's desktop, and their payload has no console (git via cmd crashes, child output is lost). Their filters equal those of 14 and 15; a launch, attach, doctor,
+/// on the user's desktop, and their payload has no console (git via cmd crashes, child output is lost). Their filters equal those of 14 to 18; a launch, attach, doctor,
 /// status or audit refuses them (`sandbox_reprovision_required`); only the removal tools read them.
 pub(crate) const CRASH_OLD_SCHEMA: u32 = 12;
 pub(crate) const CRASH_OLD_NETWORK_SCHEMA: u32 = 13;
@@ -198,7 +217,7 @@ pub struct ProvisionManifest {
     /// real folder and its journal at launch).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
-    /// Schema 15 (13, 11, 10, 9 before): the optional loopback-proxy network policy. Absent means no network at all.
+    /// Schema 18 (16, 15, 13, 11, 10, 9 before): the optional loopback-proxy network policy. Absent means no network at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_proxy: Option<NetworkProxyManifest>,
 }
@@ -255,6 +274,23 @@ impl CrashBarrier {
         file.sync_all()?;
         *owned = Some(file);
         Ok(())
+    }
+    /// No receipt: fine. A receipt this very object wrote and still holds open is the live
+    /// run of this session (a background process): `background_process_active`, which is
+    /// no crash. Every other receipt, and any doubt (an unreadable path, a poisoned lock),
+    /// is `cleanup_required`: a crashed run's receipt is never mistaken for a live one.
+    fn require_confirmed(&self) -> Result<()> {
+        match std::fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ if self.marker.lock().is_ok_and(|owned| owned.is_some()) => Err(WorkerError::new(
+                "background_process_active",
+                "A sandboxed process started by this session is still running (its cleanup receipt is open); no further sandboxed tool call is admitted until it has finished",
+            )),
+            _ => Err(WorkerError::new(
+                "cleanup_required",
+                "Workspace access is blocked by an unconfirmed cleanup receipt; explicit trusted recovery is required",
+            )),
+        }
     }
     fn confirm(&self) -> Result<()> {
         let mut owned = self.marker.lock().unwrap();
@@ -1156,7 +1192,10 @@ fn check_schema(manifest: &ProvisionManifest) -> Result<()> {
 /// never matched the payload's token, network schema 9 never let it reach the proxy, network
 /// schema 10 carries a probe that cannot connect (its self-check reads blocked UDP as a leak),
 /// schemas 8 and 11 carry a runner that cannot pass git settings, and schemas 12 and 13 carry a
-/// runner whose payload crash opens an error dialog on the user's desktop.
+/// runner whose payload crash opens an error dialog on the user's desktop, network schema 15
+/// carries a runner that rejects the payload's `http.proxyAuthMethod` git setting, and schemas 14
+/// and 16 carry a runner whose single-process mode blocks the payload's console host (every
+/// schema below 17 is refused).
 pub(crate) fn schema_launches(schema: u32) -> bool {
     schema >= SCHEMA
 }
@@ -1176,6 +1215,12 @@ pub(crate) fn reprovision_required(manifest: &ProvisionManifest) -> WorkerError 
         || manifest.schema_version == CRASH_OLD_NETWORK_SCHEMA
     {
         "whose sandbox runner lets a crashing program open an error dialog on your desktop"
+    } else if manifest.schema_version == PROXY_AUTH_OLD_NETWORK_SCHEMA {
+        "whose sandbox runner rejects the git proxy setting the network option now passes, so every run with network access would fail"
+    } else if manifest.schema_version == CONSOLE_POLICY_OLD_SCHEMA
+        || manifest.schema_version == CONSOLE_POLICY_OLD_NETWORK_SCHEMA
+    {
+        "whose sandbox runner cannot start a program with the single-process limit (its child-process restriction blocked the program's console host)"
     } else {
         "whose network filters did not cover the app container"
     };
@@ -1496,13 +1541,7 @@ impl Provisioning {
     /// Requires the owned invocation lock. Even a stopped tree remains blocked
     /// after host death until explicit trusted recovery confirms all cleanup.
     pub fn require_confirmed_cleanup(&self) -> Result<()> {
-        match std::fs::symlink_metadata(&self.crash_barrier.path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            _ => Err(WorkerError::new(
-                "cleanup_required",
-                "Workspace access is blocked by an unconfirmed cleanup receipt; explicit trusted recovery is required",
-            )),
-        }
+        self.crash_barrier.require_confirmed()
     }
     /// Call while holding the invocation lock, immediately before first spawn.
     pub fn begin_invocation(&self) -> Result<()> {
@@ -2293,9 +2332,12 @@ mod tests {
         for schema in [
             GIT_OLD_SCHEMA,
             CRASH_OLD_SCHEMA,
+            CONSOLE_POLICY_OLD_SCHEMA,
             SCHEMA,
             GIT_OLD_NETWORK_SCHEMA,
             CRASH_OLD_NETWORK_SCHEMA,
+            PROXY_AUTH_OLD_NETWORK_SCHEMA,
+            CONSOLE_POLICY_OLD_NETWORK_SCHEMA,
             NETWORK_SCHEMA,
         ] {
             let m = schema_manifest(schema);
@@ -2328,10 +2370,87 @@ mod tests {
                 LEGACY_NETWORK_SCHEMA,
                 UDP_PROBE_OLD_SCHEMA
             ),
-            (14, 15, 9, 10)
+            (17, 18, 9, 10)
         );
         assert_eq!((GIT_OLD_SCHEMA, GIT_OLD_NETWORK_SCHEMA), (8, 11));
         assert_eq!((CRASH_OLD_SCHEMA, CRASH_OLD_NETWORK_SCHEMA), (12, 13));
+        assert_eq!(PROXY_AUTH_OLD_NETWORK_SCHEMA, 15);
+        assert_eq!(
+            (CONSOLE_POLICY_OLD_SCHEMA, CONSOLE_POLICY_OLD_NETWORK_SCHEMA),
+            (14, 16)
+        );
+    }
+
+    #[test]
+    fn schemas_14_and_16_are_refused_with_the_console_reason_and_17_and_18_launch() {
+        for (schema, networked) in [
+            (CONSOLE_POLICY_OLD_SCHEMA, false),
+            (CONSOLE_POLICY_OLD_NETWORK_SCHEMA, true),
+        ] {
+            let mut old = schema_manifest(schema);
+            if networked {
+                old.network_proxy = Some(NetworkProxyManifest {
+                    ports: ProxyPorts {
+                        start: 60080,
+                        end: 60089,
+                    },
+                    permit_filter_keys: Vec::new(),
+                    loopback_exempt: true,
+                    tree: PathBuf::new(),
+                    ca_bundle_sha256: String::new(),
+                });
+            }
+            let error = check_schema(&old).unwrap_err();
+            assert_eq!(error.code, "sandbox_reprovision_required");
+            assert!(
+                error.message.contains(&format!("schema {schema}")),
+                "{}",
+                error.message
+            );
+            assert!(
+                error.message.contains("single-process limit"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("ww sandbox remove"));
+            assert_eq!(
+                error.message.contains("ww sandbox setup --network"),
+                networked
+            );
+            assert!(!schema_launches(schema));
+        }
+        assert!(schema_launches(17) && schema_launches(18));
+        check_schema(&schema_manifest(SCHEMA)).unwrap();
+        check_schema(&schema_manifest(NETWORK_SCHEMA)).unwrap();
+    }
+
+    #[test]
+    fn network_schema_15_is_refused_with_its_own_reason_and_18_launches() {
+        let mut old = schema_manifest(PROXY_AUTH_OLD_NETWORK_SCHEMA);
+        old.network_proxy = Some(NetworkProxyManifest {
+            ports: ProxyPorts {
+                start: 60080,
+                end: 60089,
+            },
+            permit_filter_keys: Vec::new(),
+            loopback_exempt: true,
+            tree: PathBuf::new(),
+            ca_bundle_sha256: String::new(),
+        });
+        let error = check_schema(&old).unwrap_err();
+        assert_eq!(error.code, "sandbox_reprovision_required");
+        assert!(error.message.contains("schema 15"), "{}", error.message);
+        assert!(
+            error.message.contains("git proxy setting"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("ww sandbox remove"));
+        assert!(error.message.contains("ww sandbox setup --network"));
+        assert!(!schema_launches(PROXY_AUTH_OLD_NETWORK_SCHEMA));
+        assert!(schema_launches(SCHEMA) && schema_launches(NETWORK_SCHEMA));
+        check_schema(&schema_manifest(NETWORK_SCHEMA)).unwrap();
+        check_schema(&schema_manifest(SCHEMA)).unwrap();
     }
 
     #[test]
@@ -2760,6 +2879,51 @@ mod tests {
         drop(interrupted);
         assert!(path.exists());
         assert_eq!(barrier().begin().unwrap_err().code, "cleanup_required");
+    }
+
+    #[test]
+    fn a_live_own_receipt_is_a_busy_session_and_any_other_receipt_is_a_crash() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("incomplete-run.json");
+        let barrier = || CrashBarrier {
+            path: path.clone(),
+            marker: std::sync::Mutex::new(None),
+        };
+        let own = barrier();
+        own.require_confirmed().unwrap();
+        own.begin().unwrap();
+        // The session's own open receipt: its background process is running.
+        assert_eq!(
+            own.require_confirmed().unwrap_err().code,
+            "background_process_active"
+        );
+        // Another object (a new host after a crash, a status read) cannot claim it.
+        assert_eq!(
+            barrier().require_confirmed().unwrap_err().code,
+            "cleanup_required"
+        );
+        own.confirm().unwrap();
+        own.require_confirmed().unwrap();
+        // A receipt the object does not hold (it was dropped, or confirm could not remove
+        // it) stays a crash.
+        let crashed = barrier();
+        crashed.begin().unwrap();
+        drop(crashed);
+        assert_eq!(
+            own.require_confirmed().unwrap_err().code,
+            "cleanup_required"
+        );
+        // A receipt that is not even readable as a file is a crash too.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            own.require_confirmed().unwrap_err().code,
+            "cleanup_required"
+        );
+        // Both codes have a catalog entry; only the real crash advises remove and setup.
+        let busy = crate::error_guide::guide("background_process_active");
+        assert!(busy.known && !busy.next_step.contains("`ww sandbox setup`"));
+        assert!(crate::error_guide::guide("cleanup_required").known);
     }
 
     #[test]

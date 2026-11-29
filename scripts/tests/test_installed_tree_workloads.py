@@ -39,11 +39,12 @@ class InstalledWorkloads(unittest.TestCase):
     def test_console_and_crash_cells_have_required_evidence(self):
         full = validator.required_markers(None, False)
         for marker in ("NATIVE_TREE_CONSOLE_GIT_OK", "NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK",
-                       "NATIVE_TREE_CONSOLE_HOST_OK"):
+                       "NATIVE_TREE_CONSOLE_HOST_OK", "NATIVE_TREE_CONSOLE_EXEMPTION_OK"):
             self.assertIn(marker, full)
         for cell, marker in (("console-git", "NATIVE_TREE_CONSOLE_GIT_OK"),
                              ("console-child", "NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK"),
                              ("console-host", "NATIVE_TREE_CONSOLE_HOST_OK"),
+                             ("console-exemption", "NATIVE_TREE_CONSOLE_EXEMPTION_OK"),
                              ("crash", "NATIVE_TREE_CRASH_SILENT_OK")):
             self.assertEqual(validator.required_markers(cell, False),
                              ["NATIVE_TREE_DIAGNOSTIC_ONLY_PASSED " + cell, marker])

@@ -34,7 +34,7 @@
 //!   range, and the zero-capability AppContainer still has no network capability.
 //! - Not permitted: the RPC layer (mediated DNS stays blocked; the host resolves names).
 //!
-//! The network probe copy that lives in the network tree (`PROBE_FILE`) is part of schema 14 and 15 (and 11 and 13 before them):
+//! The network probe copy that lives in the network tree (`PROBE_FILE`) is part of schema 14 to 18 (and 11 and 13 before them):
 //! it sends token datagrams to host UDP decoys and counts external UDP as open only on a DNS
 //! answer (see `windows_net_probe`). Schema 10 had identical filters but a probe that read
 //! blocked UDP as a leak, so it is refused at launch; its filters stay removable.
@@ -84,7 +84,7 @@ impl ProxyPorts {
     }
 }
 
-/// Recorded in the manifest (schema 15; 13, 11, 10, 9 before). Every member is re-verified at launch.
+/// Recorded in the manifest (schema 18; 16, 15, 13, 11, 10, 9 before). Every member is re-verified at launch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkProxyManifest {
@@ -958,7 +958,7 @@ fn verify_launch_inner(
     guards: &mut Vec<File>,
 ) -> Result<NetworkAccess> {
     if manifest.schema_version < NETWORK_SCHEMA {
-        return Err(fail("The proxy option needs manifest schema 15"));
+        return Err(fail("The proxy option needs manifest schema 18"));
     }
     // The permit filters come first and win over every other finding: a changed filter stays
     // active in the system, whatever else is wrong.
@@ -1252,6 +1252,8 @@ mod tests {
         assert_eq!(assign(NETWORK_SCHEMA), new);
         assert_eq!(assign(GIT_OLD_NETWORK_SCHEMA), new);
         assert_eq!(assign(CRASH_OLD_NETWORK_SCHEMA), new);
+        assert_eq!(assign(PROXY_AUTH_OLD_NETWORK_SCHEMA), new);
+        assert_eq!(assign(CONSOLE_POLICY_OLD_NETWORK_SCHEMA), new);
         assert_eq!((new.len(), old.len()), (2, 2));
         let user = Cond {
             field: guid_u128(FWPM_CONDITION_ALE_USER_ID),
@@ -1311,7 +1313,7 @@ mod tests {
             (NETWORK_SCHEMA, 7),
             (NETWORK_SCHEMA, LEGACY_NETWORK_SCHEMA),
         ];
-        // Schemas 10, 11 and 13 share the account-only definition: each removes the others'.
+        // Schemas 10, 11, 13, 15 and 16 share the account-only definition: each removes the others'.
         for (installed, other) in [
             (10, NETWORK_SCHEMA),
             (NETWORK_SCHEMA, 10),
@@ -1321,6 +1323,14 @@ mod tests {
             (CRASH_OLD_NETWORK_SCHEMA, NETWORK_SCHEMA),
             (NETWORK_SCHEMA, CRASH_OLD_NETWORK_SCHEMA),
             (CRASH_OLD_NETWORK_SCHEMA, GIT_OLD_NETWORK_SCHEMA),
+            (PROXY_AUTH_OLD_NETWORK_SCHEMA, NETWORK_SCHEMA),
+            (NETWORK_SCHEMA, PROXY_AUTH_OLD_NETWORK_SCHEMA),
+            (CONSOLE_POLICY_OLD_NETWORK_SCHEMA, NETWORK_SCHEMA),
+            (NETWORK_SCHEMA, CONSOLE_POLICY_OLD_NETWORK_SCHEMA),
+            (
+                CONSOLE_POLICY_OLD_NETWORK_SCHEMA,
+                PROXY_AUTH_OLD_NETWORK_SCHEMA,
+            ),
         ] {
             m.schema_version = installed;
             let mut store = FakeStore::default();
@@ -1717,7 +1727,7 @@ mod tests {
         m.schema_version = SCHEMA;
         m.network_proxy = Some(proxy());
         match verify_launch(&m, &mut guards).unwrap() {
-            NetworkAccess::Unavailable(message) => assert!(message.contains("schema 15")),
+            NetworkAccess::Unavailable(message) => assert!(message.contains("schema 18")),
             other => panic!("{other:?}"),
         }
     }

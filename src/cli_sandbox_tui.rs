@@ -14,10 +14,10 @@ use crate::cli_sandbox_setup::{
     Toolchain, TreeStats, human_size,
     windows::{
         DEFAULT_PROXY_PORTS, FolderPlan, NetworkChoice, PlanInputs, RemovePlan, SetupPlan, Status,
-        build_plan, collect_status, doctor_text, elevate, ensure_not_provisioned, finish_remove,
-        finish_setup, folder_arguments, kept_workspace_note, load_attach_plan, load_detach_plan,
-        load_remove_plan, remove_arguments, render_deprovision_report, render_folder_report,
-        render_status, status_summary, tree_stats_excluding,
+        attachment_route, build_plan, collect_status, doctor_text, elevate, ensure_not_provisioned,
+        finish_remove, finish_setup, folder_arguments, kept_workspace_note, load_attach_plan,
+        load_detach_plan, load_remove_plan, remove_arguments, render_deprovision_report,
+        render_folder_report, render_status, status_summary, tree_stats_excluding,
     },
 };
 use crate::cli_tui::{
@@ -1610,6 +1610,10 @@ impl Screen for RemoveWizard {
                     }
                     Err(error) => {
                         self.progress.fail();
+                        let error = crate::cli_sandbox_setup::windows::cancelled_for(
+                            error,
+                            crate::cli_sandbox_setup::windows::ElevatedAction::Remove,
+                        );
                         self.failure = Some(werk_worker::error_guide::render_error(&error));
                         self.step = RemoveStep::Failed;
                     }
@@ -1654,7 +1658,8 @@ impl Screen for RemoveWizard {
                         _ => {}
                     },
                     RemoveStep::Review => {
-                        if move_selection(&mut self.selected, key.code, REVIEW_LEN, self.page) {
+                        let len = self.rows().len();
+                        if move_selection(&mut self.selected, key.code, len, self.page) {
                             return Vec::new();
                         }
                         match key.code {
@@ -1767,8 +1772,6 @@ impl Screen for RemoveWizard {
     }
 }
 
-const REVIEW_LEN: usize = 7;
-
 impl RemoveWizard {
     fn rows(&self) -> Vec<(String, [String; 3], Color)> {
         let p = &self.plan;
@@ -1812,7 +1815,7 @@ impl RemoveWizard {
                 MUTED,
             ),
         };
-        vec![
+        let mut rows = vec![
             row(
                 " · ",
                 "Account and group",
@@ -1870,7 +1873,48 @@ impl RemoveWizard {
                 "anything not provably ours is refused".into(),
                 MUTED,
             ),
-        ]
+        ];
+        // After the fixed rows, so the workspace row keeps its place.
+        for folder in &p.attachments {
+            rows.push(row(
+                " · ",
+                "Attached folder",
+                folder.display().to_string(),
+                format!("detached first: {}; kept", attachment_route(p, folder)),
+                TEXT,
+            ));
+        }
+        if !p.attachments.is_empty() {
+            rows.push(if p.keep_unrestorable_attachments {
+                row(
+                    " ! ",
+                    "If a detach fails",
+                    "--keep-unrestorable-attachments".into(),
+                    "folders that cannot be detached keep their sandbox entries; the rest is removed"
+                        .into(),
+                    AMBER,
+                )
+            } else {
+                row(
+                    " · ",
+                    "If a detach fails",
+                    "the sandbox is not removed".into(),
+                    "folders that could be detached stay detached; --keep-unrestorable-attachments overrides this"
+                        .into(),
+                    MUTED,
+                )
+            });
+        }
+        if p.run_active == Some(true) {
+            rows.push(row(
+                " ! ",
+                "Run active",
+                crate::cli_sandbox::run_active_refusal("removal"),
+                String::new(),
+                AMBER,
+            ));
+        }
+        rows
     }
 
     fn draw_review(&mut self, frame: &mut Frame, body: Rect) {
@@ -1956,6 +2000,16 @@ pub enum FolderStep {
     Failed,
 }
 
+/// What the detach preview says about the journal file of a detach without readable journal
+/// (the same as the CLI preview).
+fn journal_file_note(reason: Option<&str>) -> &'static str {
+    if reason == Some("unreadable") {
+        "it cannot be used; if you have a backup of it, put it back first, otherwise it is kept beside it as attachment-<id>.unreadable-<time> (detach never deletes it)"
+    } else {
+        "it is missing"
+    }
+}
+
 /// `ww sandbox attach` and `ww sandbox detach`: review, one administrator step, report. The
 /// folder was already counted and checked (no administrator rights needed for that).
 pub struct FolderWizard {
@@ -1996,7 +2050,23 @@ impl FolderWizard {
 
     fn confirm_lines(&self) -> Vec<Line<'static>> {
         let p = &self.plan;
-        if p.attach {
+        if p.attach && p.already_attached {
+            vec![
+                Line::raw(format!(
+                    "{} is already attached; {}. The folder and its files are not touched.",
+                    p.folder.display(),
+                    if p.ancestors.is_empty() {
+                        "all parent-folder entries are in place, the administrator step only checks them again"
+                    } else {
+                        "only missing parent-folder entries are retried"
+                    }
+                )),
+                Line::styled(
+                    "One Windows administrator prompt (UAC) follows.",
+                    tone(AMBER),
+                ),
+            ]
+        } else if p.attach {
             let mut lines = vec![
                 Line::raw(format!(
                     "Can modify and delete files in {}; denied: {}.",
@@ -2024,6 +2094,26 @@ impl FolderWizard {
                 ));
             }
             lines
+        } else if p.journal_less.is_some() {
+            let mut lines = vec![Line::raw(format!(
+                "Remove the sandbox's permission entries from {}. The attach journal is missing or unreadable, so the original permissions cannot be restored. The folder and its files are kept.",
+                p.folder.display()
+            ))];
+            if let Some(file) = &p.journal_file {
+                lines.push(Line::styled(
+                    format!(
+                        "Journal file {}: {}",
+                        file.display(),
+                        journal_file_note(p.journal_less.as_deref())
+                    ),
+                    tone(AMBER),
+                ));
+            }
+            lines.push(Line::styled(
+                "One Windows administrator prompt (UAC) follows.",
+                tone(AMBER),
+            ));
+            lines
         } else {
             vec![
                 Line::raw(format!(
@@ -2048,7 +2138,37 @@ impl FolderWizard {
             String::new(),
             TEXT,
         )];
-        if p.attach {
+        if p.attach && p.already_attached {
+            rows.push(row(
+                "Status",
+                "Already attached".into(),
+                if p.ancestors.is_empty() {
+                    "all parent-folder entries are in place; the folder is not touched".into()
+                } else {
+                    "only missing parent-folder entries are retried; the folder is not touched"
+                        .into()
+                },
+                TEXT,
+            ));
+            if !p.ancestors.is_empty() {
+                rows.push(row(
+                    "Parent folders",
+                    p.ancestors
+                        .iter()
+                        .map(|a| a.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    "read attributes and pass-through only, for the sandbox".into(),
+                    TEXT,
+                ));
+            }
+            rows.push(row(
+                "Undo",
+                "`ww sandbox detach` restores the original permissions".into(),
+                String::new(),
+                MUTED,
+            ));
+        } else if p.attach {
             rows.push(row(
                 "Contents",
                 format!("{} files in {} folders", p.files, p.directories),
@@ -2105,10 +2225,28 @@ impl FolderWizard {
             ));
             rows.push(row(
                 "Permissions",
-                "the folder gets exactly its original permissions".into(),
-                "only the three sandbox entries are removed below it".into(),
+                if p.journal_less.is_some() {
+                    "every sandbox entry is removed".into()
+                } else {
+                    "the folder gets exactly its original permissions".into()
+                },
+                if p.journal_less.is_some() {
+                    "original permissions cannot be restored (no journal)".into()
+                } else {
+                    "only the three sandbox entries are removed below it".into()
+                },
                 TEXT,
             ));
+            if p.journal_less.is_some()
+                && let Some(file) = &p.journal_file
+            {
+                rows.push(row(
+                    "Journal file",
+                    file.display().to_string(),
+                    journal_file_note(p.journal_less.as_deref()).into(),
+                    AMBER,
+                ));
+            }
             rows.push(row(
                 "Ownership",
                 "files the sandbox created are handed back to you".into(),
@@ -2122,14 +2260,30 @@ impl FolderWizard {
                 TEXT,
             ));
             rows.push(row(
-                "Journal",
-                "deleted last".into(),
+                if p.journal_less.is_some() {
+                    "Record"
+                } else {
+                    "Journal"
+                },
+                if p.journal_less.is_some() {
+                    "dropped last, only if every entry was removed".into()
+                } else {
+                    "deleted last".into()
+                },
                 "anything not restorable is reported".into(),
                 MUTED,
             ));
         }
         for warning in &p.warnings {
             rows.push(row("Warning", warning.clone(), String::new(), AMBER));
+        }
+        if p.run_active == Some(true) {
+            rows.push(row(
+                "Run active",
+                crate::cli_sandbox::run_active_refusal(if p.attach { "attach" } else { "detach" }),
+                String::new(),
+                AMBER,
+            ));
         }
         rows
     }
@@ -2193,6 +2347,12 @@ impl Screen for FolderWizard {
                     }
                     Err(error) => {
                         self.progress.fail();
+                        let action = if self.plan.attach {
+                            crate::cli_sandbox_setup::windows::ElevatedAction::Attach
+                        } else {
+                            crate::cli_sandbox_setup::windows::ElevatedAction::Detach
+                        };
+                        let error = crate::cli_sandbox_setup::windows::cancelled_for(error, action);
                         self.failure = Some(werk_worker::error_guide::render_error(&error));
                         self.step = FolderStep::Failed;
                     }
@@ -2354,8 +2514,12 @@ impl FolderWizard {
         table(
             frame,
             areas[0],
-            if self.plan.attach {
+            if self.plan.attach && self.plan.already_attached {
+                " Will be retried ".to_owned()
+            } else if self.plan.attach {
                 " Will be added ".to_owned()
+            } else if self.plan.journal_less.is_some() {
+                " Will be removed ".to_owned()
             } else {
                 " Will be restored ".to_owned()
             },
@@ -2490,7 +2654,7 @@ impl Screen for StatusView {
             return;
         };
         let usable = matches!(status.verified, Some(Ok(())));
-        let healthy = usable && !status.receipt_present;
+        let healthy = usable && !(status.receipt_present && status.run_active != Some(true));
         let areas = Layout::vertical([Constraint::Length(3), Constraint::Min(5)]).split(body);
         frame.render_widget(
             Gauge::default()
@@ -2757,8 +2921,14 @@ pub async fn run_setup(
     )
 }
 
-pub async fn run_remove(runtime: Option<PathBuf>, workspace_choice: Option<bool>) -> Result<()> {
-    let (plan, provisioner) = load_remove_plan(false, runtime)?;
+pub async fn run_remove(
+    runtime: Option<PathBuf>,
+    workspace_choice: Option<bool>,
+    keep_unrestorable_attachments: bool,
+) -> Result<()> {
+    let (mut plan, provisioner) = load_remove_plan(false, runtime)?;
+    plan.keep_unrestorable_attachments = keep_unrestorable_attachments;
+    crate::cli_sandbox_setup::windows::refuse_while_run_active(&plan)?;
     if !provisioner.is_file() {
         return Err(WorkerError::new(
             "sandbox_toolchain_missing",
@@ -2793,6 +2963,7 @@ pub async fn run_folder(attach: bool, folder: PathBuf, deny_file: Option<PathBuf
     })
     .await
     .map_err(|e| WorkerError::new("internal", e.to_string()))??;
+    crate::cli_sandbox_setup::windows::refuse_folder_while_run_active(&plan)?;
     finish(
         run(
             FolderWizard::new(plan),
@@ -2835,6 +3006,11 @@ pub async fn run_from_tui(setup: bool) -> String {
     } else {
         match load_remove_plan(false, None) {
             Ok((plan, provisioner)) => {
+                if let Err(error) =
+                    crate::cli_sandbox_setup::windows::refuse_while_run_active(&plan)
+                {
+                    return werk_worker::error_guide::render_error(&error);
+                }
                 run(
                     RemoveWizard::new(plan, provisioner),
                     Arc::new(SystemEnv {

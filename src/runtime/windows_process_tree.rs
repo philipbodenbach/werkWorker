@@ -130,7 +130,7 @@ fn validate(sandbox: &Sandbox, writable: bool) -> Result<()> {
     {
         return Err(WorkerError::new(
             "invalid_limits",
-            "Windows tree requires finite representable limits, at least three Job slots (runner, payload and the payload's console host), and at most 16 MiB output per stream",
+            "Windows tree requires finite representable limits, a process limit of at least three (runner and payload; console hosts are not counted), and at most 16 MiB output per stream",
         ));
     }
     Ok(())
@@ -164,7 +164,7 @@ pub(super) fn description(
         "network_sublayer_key":p.manifest.network_sublayer_key,
         "network_sublayer_weight":p.manifest.network_sublayer_weight,
         "ipc":"dedicated account and object ACLs; account-scoped RPC denial; private noninteractive window station and desktop with exact host-owned ACLs; full Job UI restrictions; private authenticated stdio pipes",
-        "inheritance":"atomic host-owned Job; exact three-stdio handle allowlist; no breakaway; inherited logon SIDs deny-only; the payload tree shares one hidden console on the private desktop whose console host is a counted Job member",
+        "inheritance":"atomic host-owned Job; exact three-stdio handle allowlist; no breakaway; inherited logon SIDs deny-only; the payload tree shares one hidden console on the private desktop whose console host is a Job member under its limits but outside the process limit's gate",
         "payload_token":"zero-capability AppContainer on the write-restricted dedicated account",
         "cleanup":"trusted supervisor retains workspace admission and invocation lock until the complete process-handle ledger matches the Job lifetime count, every recorded process is signaled, the Job is empty and private USER handles are closed; crash receipt blocks subsequent workspace tools pending trusted recovery",
         "effective_process_limit":sandbox.limits.processes, "trusted_runner_processes":1, "console_host_processes":windows_tree_runner::CONSOLE_HOST_PROCESSES,
@@ -692,8 +692,11 @@ fn create_job(sandbox: &Sandbox) -> Result<OwnedHandle> {
 }
 
 fn create_payload_job() -> Result<OwnedHandle> {
-    // The trusted runner and the payload's console host occupy the other slots of the outer
-    // three-process Job; the console host is created before this leaf Job binds the payload.
+    // At the smallest limit the outer Job gates the runner and the payload root; the one-process
+    // leaf Job keeps the payload root from creating a child (the payload carries no child-process
+    // restriction: it would also block the payload's own console host). The payload's console
+    // host is started by the payload itself after the resume, so it is created inside this leaf
+    // Job; the Job's process gate does not count it.
     let mut requested: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
     requested.BasicLimitInformation.LimitFlags = payload_job_flags();
     requested.BasicLimitInformation.ActiveProcessLimit = 1;
@@ -896,29 +899,58 @@ fn resolve_program(
             "Executable outside provisioned runtime roots or not an .exe",
         ));
     }
+    // All allow-root checks above ran on the canonical path. The program itself gets the
+    // ordinary spelling: cmd.exe derives COMSPEC from its own image path, and programs that
+    // read their module path would otherwise see `\?\`.
+    let program = launch_spelling(&program)?;
     let mut argv = argv.to_vec();
     argv[0] = program.to_string_lossy().into_owned();
     Ok(argv)
 }
 
-fn process_working_directory(canonical: &Path) -> Result<PathBuf> {
+/// The ordinary DOS spelling of a canonical `\?\X:\` path, or the path unchanged when it is
+/// not such a local-drive path. `None` when the DOS spelling does not resolve back to the same
+/// path (a name whose meaning changes under DOS path normalization): callers fail closed.
+pub(super) fn ordinary_spelling(canonical: &Path) -> Option<PathBuf> {
     if !matches!(canonical.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)))
     {
-        return Ok(canonical.to_path_buf());
+        return Some(canonical.to_path_buf());
     }
-    // cmd.exe treats a \\?\ drive path as UNC and silently changes its cwd.
+    // cmd.exe treats a \?\ drive path as UNC and silently changes its cwd or COMSPEC.
     // Only remove this local-drive spelling after the host's canonical boundary
-    // check, and require the DOS spelling to resolve back to the same directory.
-    // This rejects names whose meaning changes under DOS path normalization.
+    // check, and require the DOS spelling to resolve back to the same path.
     let wide: Vec<_> = canonical.as_os_str().encode_wide().collect();
     let ordinary = PathBuf::from(OsString::from_wide(&wide[4..]));
-    if std::fs::canonicalize(&ordinary)? != canonical {
-        return Err(WorkerError::new(
+    (std::fs::canonicalize(&ordinary).ok()? == canonical).then_some(ordinary)
+}
+
+/// `MAX_PATH` counting the terminating NUL: a DOS-spelled image path must stay below it.
+const DOS_PATH_LIMIT: usize = 260;
+
+/// The spelling the executable is launched with: the ordinary one, so `cmd.exe` derives a usable
+/// `COMSPEC` and programs reading their module path see no `\\?\` prefix. A path whose ordinary
+/// spelling would not fit `MAX_PATH` keeps the verbatim one (the launch would fail otherwise); only
+/// for that case the COMSPEC caveat remains. A spelling that changes identity is refused.
+fn launch_spelling(canonical: &Path) -> Result<PathBuf> {
+    let ordinary = ordinary_spelling(canonical).ok_or_else(|| {
+        WorkerError::new(
             "path_denied",
-            "Working directory changes identity under Windows path normalization",
-        ));
+            "Executable changes identity under Windows path normalization",
+        )
+    })?;
+    if ordinary.as_os_str().encode_wide().count() >= DOS_PATH_LIMIT {
+        return Ok(canonical.to_path_buf());
     }
     Ok(ordinary)
+}
+
+fn process_working_directory(canonical: &Path) -> Result<PathBuf> {
+    ordinary_spelling(canonical).ok_or_else(|| {
+        WorkerError::new(
+            "path_denied",
+            "Working directory changes identity under Windows path normalization",
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1544,11 +1576,11 @@ fn supervise(
                                 thread_handle,
                             },
                         ) => {
-                            // GetProcessMitigationPolicy requires PROCESS_QUERY_INFORMATION.
+                            // Binding the one-process leaf Job needs PROCESS_SET_QUOTA.
                             let query_access = if sandbox.limits.processes
                                 == windows_tree_runner::FULL_PROCESS_BUDGET
                             {
-                                PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA
+                                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA
                             } else {
                                 PROCESS_QUERY_LIMITED_INFORMATION
                             };
@@ -1582,17 +1614,6 @@ fn supervise(
                                 bind_payload_job(raw(&tree.job), raw(leaf), process_raw)?;
                             }
                             verify_job_limits(raw(&tree.job), &sandbox)?;
-                            if sandbox.limits.processes == windows_tree_runner::FULL_PROCESS_BUDGET
-                                && !windows_tree_runner::child_processes_blocked(process_raw)
-                                    .map_err(|error| {
-                                        WorkerError::new("sandbox_unavailable", error.to_string())
-                                    })?
-                            {
-                                return Err(WorkerError::new(
-                                    "sandbox_unavailable",
-                                    "The retained payload can create a child at the full process budget",
-                                ));
-                            }
                             let payload_token = pull(token_handle, TOKEN_QUERY)?;
                             let directory = pull(namespace_handle, READ_CONTROL | WRITE_DAC)?;
                             let manifest = &tree._provision.manifest;
@@ -2254,6 +2275,77 @@ mod exit_tests {
     }
 
     #[test]
+    fn an_executable_keeps_the_verbatim_spelling_only_when_the_ordinary_one_is_too_long() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut dir = fixture.path().canonicalize().unwrap();
+        let short = dir.join("tool.exe");
+        std::fs::write(&short, []).unwrap();
+        let launched = launch_spelling(&short).unwrap();
+        assert!(!launched.to_string_lossy().starts_with(r"\\?\"));
+        while dir.as_os_str().len() < 300 {
+            dir.push("a-rather-long-directory-name");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = dir.join("tool.exe");
+        std::fs::write(&long, []).unwrap();
+        // Verbatim stays: the DOS spelling would exceed MAX_PATH.
+        assert_eq!(launch_spelling(&long).unwrap(), long);
+        // And resolve_program accepts it under its (long) workspace.
+        let args = resolve_program(
+            &[long.to_string_lossy().into_owned()],
+            &dir,
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(&args[0]), long);
+    }
+
+    #[test]
+    fn a_program_whose_spelling_changes_identity_is_refused_as_path_denied() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        // `odd.` names another directory once the verbatim prefix is removed.
+        let odd = base.join("odd.");
+        std::fs::create_dir(&odd).unwrap();
+        let program = odd.join("tool.exe");
+        std::fs::write(&program, []).unwrap();
+        let error = resolve_program(
+            &[program.to_string_lossy().into_owned()],
+            &base,
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "path_denied");
+        assert!(error.message.contains("identity"), "{}", error.message);
+    }
+
+    #[test]
+    fn verbatim_local_paths_get_the_ordinary_spelling_and_others_stay() {
+        let fixture = tempfile::tempdir().unwrap();
+        let canonical = fixture.path().canonicalize().unwrap();
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        let plain = ordinary_spelling(&canonical).unwrap();
+        assert_eq!(plain.to_string_lossy(), canonical.to_string_lossy()[4..]);
+        // Already ordinary, UNC and verbatim-UNC spellings are returned unchanged.
+        for same in [
+            r"C:\Windows",
+            r"\\server\share\x",
+            r"\\?\UNC\server\share\x",
+        ] {
+            assert_eq!(ordinary_spelling(Path::new(same)).unwrap(), Path::new(same));
+        }
+        // A name that does not resolve back to the same path is refused.
+        assert_eq!(ordinary_spelling(&canonical.join("missing")), None);
+        let other = canonical.join("a");
+        std::fs::create_dir(&other).unwrap();
+        // `a.` normalizes to `a` under DOS rules, so the verbatim spelling names another path.
+        assert_eq!(ordinary_spelling(&canonical.join("a.")), None);
+        assert!(ordinary_spelling(&other).is_some());
+    }
+
+    #[test]
     fn bare_compiler_names_are_bound_to_the_provisioned_toolchain() {
         let fixture = tempfile::tempdir().unwrap();
         let base = fixture.path().canonicalize().unwrap();
@@ -2282,45 +2374,30 @@ mod exit_tests {
         };
         assert_eq!(
             lookup("cargo", &environment).unwrap(),
-            bin.join("cargo.exe").canonicalize().unwrap()
+            ordinary_spelling(&bin.join("cargo.exe").canonicalize().unwrap()).unwrap()
         );
         assert_eq!(
             lookup("rustc.exe", &environment).unwrap(),
-            bin.join("pinned-rustc.exe").canonicalize().unwrap()
+            ordinary_spelling(&bin.join("pinned-rustc.exe").canonicalize().unwrap()).unwrap()
         );
         assert!(lookup("cargo", &BTreeMap::new()).is_err());
+        // The launched image has the ordinary spelling, never `\\?\` (cmd derives COMSPEC from it).
+        let launched = lookup("cargo", &environment).unwrap();
+        assert!(
+            !launched.to_string_lossy().starts_with(r"\\?\"),
+            "{launched:?}"
+        );
+        assert_eq!(
+            launched.canonicalize().unwrap(),
+            bin.join("cargo.exe").canonicalize().unwrap()
+        );
         assert_eq!(
             lookup(r".\cargo.exe", &environment).unwrap(),
-            workspace.join("cargo.exe").canonicalize().unwrap()
+            ordinary_spelling(&workspace.join("cargo.exe").canonicalize().unwrap()).unwrap()
         );
         environment.insert("PATH".into(), workspace.display().to_string());
         assert!(lookup("Cargo.EXE", &environment).is_err());
         assert!(lookup(r"C:cargo.exe", &environment).is_err());
-    }
-
-    #[test]
-    fn retained_query_handle_can_read_child_policy() {
-        let current = unsafe { GetCurrentProcess() };
-        let mut retained = null_mut();
-        assert_ne!(
-            unsafe {
-                DuplicateHandle(
-                    current,
-                    current,
-                    current,
-                    &mut retained,
-                    PROCESS_QUERY_INFORMATION,
-                    0,
-                    0,
-                )
-            },
-            0
-        );
-        let retained = unsafe { own(retained).unwrap() };
-        assert_eq!(
-            windows_tree_runner::child_processes_blocked(raw(&retained)).unwrap(),
-            windows_tree_runner::child_processes_blocked(current).unwrap()
-        );
     }
 
     #[test]

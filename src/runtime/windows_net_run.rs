@@ -476,7 +476,9 @@ mod tests {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let v6 = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
         for _ in 0..2000 {
-            let start = 30_000 + (NEXT.fetch_add(4, Ordering::SeqCst) % 9_000) as u16;
+            // The process id spreads concurrent test processes over the band.
+            let step = NEXT.fetch_add(4, Ordering::SeqCst) + std::process::id() as usize * 4 * 37;
+            let start = 30_000 + (step % 9_000) as u16;
             let free = (start..start + 4).all(|port| {
                 std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
                     && (!v6 || std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok())
@@ -573,7 +575,8 @@ mod tests {
         assert!(seen.denied_hosts.is_empty());
         // Closed again once the run is over.
         let mut closed = false;
-        for _ in 0..40 {
+        // Closing is asynchronous (the accept tasks drop their listeners once they run).
+        for _ in 0..100 {
             if tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
                 .is_err()

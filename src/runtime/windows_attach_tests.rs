@@ -1,5 +1,6 @@
 //! Unelevated tests: temporary folders and synthetic SIDs only. Nothing here needs
 //! administrator rights; the privileged entry points are covered through `Context`.
+use super::super::test_cleanup;
 use super::*;
 
 const ACCOUNT: &str = "S-1-5-21-111-222-333-1001";
@@ -8,7 +9,7 @@ const WRITER: &str = "S-1-5-21-111-222-333-1003";
 const OTHER: &str = "S-1-5-21-111-222-333-2001";
 
 struct Fixture {
-    _outer: tempfile::TempDir,
+    _outer: test_cleanup::ScratchDir,
     root: PathBuf,
     project: PathBuf,
     ctx: Context,
@@ -50,7 +51,7 @@ fn manifest(host: &str, workspace: &Path, root: &Path) -> ProvisionManifest {
 }
 
 fn fixture() -> Fixture {
-    let outer = tempfile::tempdir().unwrap();
+    let outer = test_cleanup::scratch_dir();
     let host = current_sid().unwrap();
     let root = outer.path().join("runtime");
     let project = outer.path().join("project");
@@ -229,7 +230,7 @@ fn deny_list_defaults_and_project_extension() {
 #[test]
 fn preflight_counts_finds_deny_targets_and_never_follows_links() {
     let f = fixture();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     std::fs::write(outside.path().join("big.txt"), b"x").unwrap();
     let link = f.project.join("link");
     let status = std::process::Command::new("cmd.exe")
@@ -808,7 +809,7 @@ fn host_config_accepts_the_primary_workspace_or_a_verified_attachment() {
 #[test]
 fn schema_five_manifests_without_attachments_still_parse() {
     let host = current_sid().unwrap();
-    let directory = tempfile::tempdir().unwrap();
+    let directory = test_cleanup::scratch_dir();
     let mut value =
         serde_json::to_value(manifest(&host, directory.path(), directory.path())).unwrap();
     value["schema_version"] = 5.into();
@@ -863,7 +864,7 @@ fn deny_list_errors_name_the_line_but_never_echo_the_text() {
     let error = DenyList::parse_extension("secret a*b*TOPSECRETTEXT").unwrap_err();
     assert!(!error.message.contains("TOPSECRETTEXT"), "{error}");
     // A link is not read as a list.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_cleanup::scratch_dir();
     let file = dir.path().join("list.txt");
     std::fs::write(&file, "write docs").unwrap();
     assert!(DenyList::from_file(Some(&file)).is_ok());
@@ -1008,7 +1009,7 @@ fn drop_denies(path: &Path, keep: impl Fn(&Ace) -> Option<Ace>) {
 #[test]
 fn hard_linked_files_are_skipped_counted_listed_and_never_modified() {
     let f = fixture();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     let store = outside.path().join("store.txt");
     std::fs::write(&store, b"shared").unwrap();
     std::fs::hard_link(&store, f.project.join("src").join("linked.txt")).unwrap();
@@ -1701,7 +1702,7 @@ fn sandbox_created_arming_names_are_not_handed_over_on_detach() {
     let file = open_object(&f.project.join("Cargo.toml"), true).unwrap();
     assert_eq!(
         strip_with(&file, &f.ctx.sids, true).unwrap(),
-        (false, false, false)
+        (false, false, false, false)
     );
     let clean = detach_with(&f.ctx, &f.project);
     assert!(clean.is_err(), "not attached");
@@ -1776,7 +1777,7 @@ fn resuming_after_placeholders_works_when_github_was_itself_a_placeholder() {
 
 #[test]
 fn emptiness_is_checked_on_the_object_that_was_opened() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_cleanup::scratch_dir();
     let a = dir.path().join("a");
     std::fs::create_dir(&a).unwrap();
     let handle = open_object(&a, false).unwrap();
@@ -2054,7 +2055,7 @@ fn the_scan_does_not_follow_reparse_points() {
     let f = fixture();
     let p = &f.project;
     attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     mk(&outside.path().join(".git"));
     mk(&outside.path().join("deeper").join(".vscode"));
     let link = p.join("link");
@@ -2106,7 +2107,7 @@ fn a_new_git_folder_with_a_link_inside_is_not_blessed() {
     let f = fixture();
     let p = &f.project;
     attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     mk(&p.join("sub").join(".git").join("objects"));
     std::fs::write(p.join("sub").join(".git").join("config"), b"[core]").unwrap();
     junction(&p.join("sub").join(".git").join("hooks"), outside.path());
@@ -2219,7 +2220,7 @@ fn the_post_run_scan_finds_what_a_run_made_and_blocks_the_next_launch_until_revi
     std::fs::write(p.join("src").join("HEAD"), b"ref: refs/heads/main").unwrap();
     mk(&p.join("hl"));
     std::fs::hard_link(p.join("Cargo.toml"), p.join("hl").join(".vscode")).unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     mk(&p.join("jl"));
     junction(&p.join("jl").join(".husky"), outside.path());
     mk(&p.join("node_modules").join("dep2").join(".git"));
@@ -2494,7 +2495,7 @@ fn project_settings_are_read_from_a_werkworker_the_user_administrators_or_system
         "{error}"
     );
     // A link in the way is refused.
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     std::fs::remove_dir_all(p.join(".werkworker")).unwrap();
     junction(&p.join(".werkworker"), outside.path());
     assert_eq!(
@@ -2598,7 +2599,7 @@ fn link_members_count_toward_the_bare_shape_and_are_findings() {
     let p = &f.project;
     attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
     let pre = pre_run(&f, false).unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     mk(&p.join("sub").join("refs"));
     std::fs::write(p.join("sub").join("HEAD"), b"ref: refs/heads/x").unwrap();
     junction(&p.join("sub").join("objects"), outside.path());
@@ -2827,7 +2828,7 @@ fn what_counts_as_a_head_follows_what_git_opens() {
     )
     .unwrap()));
     // A link or a multi-link file in HEAD's place counts (fail closed).
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     assert!(shaped("i", &|d: &Path| junction(
         &d.join("HEAD"),
         outside.path()
@@ -3286,7 +3287,7 @@ fn a_launch_refusal_is_listed_for_review_and_accept_retries_the_protection() {
     mk(&p.join("clone").join(".git").join("objects"));
     std::fs::write(p.join("clone").join(".git").join("config"), b"[core]").unwrap();
     deny_owner_write_dac(&p.join("clone").join(".git").join("config"));
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     mk(&p.join("linked").join(".git"));
     junction(&p.join("linked").join(".git").join("hooks"), outside.path());
 
@@ -3402,7 +3403,7 @@ fn a_refused_lease_scan_keeps_the_warning_about_what_it_protected() {
     attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
     let manifest_path = f.ctx.root.join("provisioning.json");
     mk(&p.join("clone").join(".git"));
-    let outside = tempfile::tempdir().unwrap();
+    let outside = test_cleanup::scratch_dir();
     mk(&p.join("linked").join(".git"));
     junction(&p.join("linked").join(".git").join("hooks"), outside.path());
     let error = pre_run(&f, true).unwrap_err();
@@ -3441,7 +3442,7 @@ fn objects_the_sandbox_wrote_are_never_offered_for_taking_over() {
     let known = only_journal(&f).deny_targets;
     let failure = scan::protect_one(&root, "src", &playing_sandbox(&f), &known).unwrap_err();
     assert!(failure.sandbox_owned, "{failure:?}");
-    let next = accept_next_step(&failure, r"C:\p\src");
+    let next = accept_next_step(&failure);
     assert!(
         next.to_lowercase().contains("delete") && next.contains("sandbox"),
         "{next}"
@@ -3459,12 +3460,18 @@ fn objects_the_sandbox_wrote_are_never_offered_for_taking_over() {
         sandbox_owned: false,
         foreign_owner: true,
     };
-    assert!(accept_next_step(&foreign, r"C:\p\src").contains(r#"takeown /f "C:\p\src" /r /d y"#));
+    let foreign_next = accept_next_step(&foreign);
+    assert!(
+        foreign_next.contains(r#"takeown /f "<path>" /r /d y"#),
+        "{foreign_next}"
+    );
+    // No command carries a path: the hint is the same whatever the object is called.
+    assert!(!foreign_next.contains("src"), "{foreign_next}");
     let links = scan::Unprotectable {
         links: true,
         ..foreign
     };
-    let next = accept_next_step(&links, r"C:\p\src");
+    let next = accept_next_step(&links);
     assert!(
         next.contains("Delete the links") && !next.contains("takeown"),
         "{next}"
@@ -3541,14 +3548,14 @@ fn an_object_whose_permissions_cannot_be_opened_is_judged_by_its_owner() {
         failure.sandbox_owned && !failure.foreign_owner,
         "{failure:?}"
     );
-    assert!(!accept_next_step(&failure, "x").contains("takeown"));
+    assert!(!accept_next_step(&failure).contains("takeown"));
     // Owned by the user: taking ownership changes nothing (the user owns it already).
     let failure = scan::protect_one(&root, r"w\.vscode", &f.ctx.sids, &known).unwrap_err();
     assert!(
         !failure.sandbox_owned && !failure.foreign_owner,
         "{failure:?}"
     );
-    let next = accept_next_step(&failure, "x");
+    let next = accept_next_step(&failure);
     assert!(
         next.contains("permissions") && !next.contains("takeown"),
         "{next}"
@@ -3580,7 +3587,7 @@ fn takeown_is_offered_only_for_owners_known_not_to_be_the_sandbox() {
         sandbox_owned: false,
         foreign_owner: true,
     };
-    let next = accept_next_step(&foreign, "x");
+    let next = accept_next_step(&foreign);
     assert!(
         next.contains("takeown") && next.contains("only if you made it yourself"),
         "{next}"
@@ -4313,9 +4320,20 @@ fn updating_the_manifest_keeps_its_schema_and_network_option() {
         (GIT_OLD_NETWORK_SCHEMA, true, GIT_OLD_NETWORK_SCHEMA),
         (CRASH_OLD_SCHEMA, false, CRASH_OLD_SCHEMA),
         (CRASH_OLD_NETWORK_SCHEMA, true, CRASH_OLD_NETWORK_SCHEMA),
+        (CONSOLE_POLICY_OLD_SCHEMA, false, CONSOLE_POLICY_OLD_SCHEMA),
+        (
+            CONSOLE_POLICY_OLD_NETWORK_SCHEMA,
+            true,
+            CONSOLE_POLICY_OLD_NETWORK_SCHEMA,
+        ),
         (SCHEMA, false, SCHEMA),
         (LEGACY_NETWORK_SCHEMA, true, LEGACY_NETWORK_SCHEMA),
         (UDP_PROBE_OLD_SCHEMA, true, UDP_PROBE_OLD_SCHEMA),
+        (
+            PROXY_AUTH_OLD_NETWORK_SCHEMA,
+            true,
+            PROXY_AUTH_OLD_NETWORK_SCHEMA,
+        ),
         (NETWORK_SCHEMA, true, NETWORK_SCHEMA),
     ] {
         let mut m = manifest_on_disk(&f);
@@ -4373,6 +4391,22 @@ fn attaching_to_an_older_provisioning_is_refused_but_detaching_is_not() {
         assert_eq!(error.code, "sandbox_reprovision_required");
         assert!(
             error.message.contains("error dialog on your desktop"),
+            "{}",
+            error.message
+        );
+        require_attachable_schema(&m, Elevated::Detach).unwrap();
+    }
+    m.schema_version = PROXY_AUTH_OLD_NETWORK_SCHEMA;
+    let error = require_attachable_schema(&m, Elevated::Attach).unwrap_err();
+    assert_eq!(error.code, "sandbox_reprovision_required");
+    assert!(error.message.contains("schema 15"), "{}", error.message);
+    require_attachable_schema(&m, Elevated::Detach).unwrap();
+    for schema in [CONSOLE_POLICY_OLD_SCHEMA, CONSOLE_POLICY_OLD_NETWORK_SCHEMA] {
+        m.schema_version = schema;
+        let error = require_attachable_schema(&m, Elevated::Attach).unwrap_err();
+        assert_eq!(error.code, "sandbox_reprovision_required");
+        assert!(
+            error.message.contains("single-process limit"),
             "{}",
             error.message
         );
@@ -4521,6 +4555,872 @@ fn two_attachments_share_a_parent_entry_and_the_last_detach_removes_it() {
     assert_eq!(descriptor(&n.b), original_b);
 }
 
+/// Simulates an earlier attach that could not set the entry on `parent`: the entry is gone from
+/// the folder and from the journal's record (a failed apply is dropped from it).
+fn lose_parent_entry(n: &Nested, parent: &Path) {
+    let file = open_object(parent, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let aces: Vec<Ace> = security
+        .aces
+        .clone()
+        .unwrap()
+        .iter()
+        .filter(|a| !(a.mask == ancestors::ANCESTOR_RIGHTS && a.flags == 0 && a.kind == 0))
+        .cloned()
+        .collect();
+    write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+    let (serial, file_id) = identity(&file).unwrap();
+    let mut journal = only_journal(&n.f);
+    journal
+        .ancestor_grants
+        .retain(|g| (g.volume_serial, &g.file_id) != (serial, &file_id));
+    n.f.ctx.write_journal(&journal).unwrap();
+}
+
+/// What `Locations::from_manifest` records for the attachments (the rest of its environment
+/// would refuse a temp folder), so a repeated attach sees the folder in `locations.attached`.
+fn record_attached(n: &mut Nested) {
+    let manifest = manifest_on_disk(&n.f);
+    n.f.ctx.locations.attached = manifest
+        .attachments
+        .iter()
+        .map(|a| a.path.clone())
+        .collect();
+    assert!(!n.f.ctx.locations.attached.is_empty());
+}
+
+#[test]
+fn an_attached_folder_passes_the_location_check_only_as_itself() {
+    let locations = Locations {
+        primary_workspace: Some(PathBuf::from(r"C:\Users\me\werkworker-workspace")),
+        attached: vec![PathBuf::from(r"D:\work\proj")],
+        ..Locations::default()
+    };
+    for path in [r"D:\work\proj", r"d:\WORK\proj\", r"\\?\D:\work\proj"] {
+        check_location(Path::new(path), &locations).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+    for path in [
+        r"D:\work\proj\sub",
+        r"D:\work",
+        r"C:\Users\me\werkworker-workspace",
+        r"C:\Users\me\werkworker-workspace\sub",
+        r"C:\Users\me",
+    ] {
+        let error = check_location(Path::new(path), &locations).unwrap_err();
+        assert_eq!(error.code, "attach_refused", "{path}");
+    }
+    // The primary workspace stays refused even when it is also listed as attached.
+    let both = Locations {
+        attached: vec![PathBuf::from(r"C:\Users\me\werkworker-workspace")],
+        ..locations
+    };
+    let error = check_location(Path::new(r"C:\Users\me\werkworker-workspace"), &both).unwrap_err();
+    assert_eq!(error.code, "attach_refused");
+}
+
+#[test]
+fn a_repeated_attach_works_when_the_manifest_lists_the_folder() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let again = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert!(again.already_attached && again.ancestors_added.is_empty());
+    assert_eq!(again.warnings, ["Already attached; nothing was changed"]);
+    // A missing parent entry is retried through the same path.
+    lose_parent_entry(&n, &n.b);
+    let retry = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(retry.ancestors_added, [plain(&n.b).display().to_string()]);
+    // A folder next to it that overlaps it is still refused.
+    let inner = n.f.project.join("src");
+    let error = attach_with(&n.f.ctx, &inner, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_refused");
+}
+
+#[test]
+fn a_replaced_folder_at_an_attached_path_gets_no_entries_on_repeat() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    lose_parent_entry(&n, &n.b);
+    let mut journal = only_journal(&n.f);
+    journal.file_id = format!("{}00", journal.file_id);
+    n.f.ctx.write_journal(&journal).unwrap();
+    let again = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert!(again.already_attached && again.ancestors_added.is_empty());
+    assert!(ancestor_entries(&n.b).is_empty());
+}
+
+#[test]
+fn only_a_complete_attachment_is_planned_as_a_retry() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let canonical = std::fs::canonicalize(&n.f.project).unwrap();
+    let manifest = manifest_on_disk(&n.f);
+    let plan = |n: &Nested| recorded_as_attached(&n.f.ctx, &manifest, &canonical);
+    assert!(plan(&n).unwrap(), "attached: only a retry");
+    // An unrelated folder is a new attach.
+    let other = std::fs::canonicalize(&n.b).unwrap();
+    assert!(!recorded_as_attached(&n.f.ctx, &manifest, &other).unwrap());
+    // Interrupted attach and detach in progress (manifest and journal agree on the state).
+    let mut journal = only_journal(&n.f);
+    journal.status = AttachmentState::Attaching;
+    n.f.ctx.write_journal(&journal).unwrap();
+    assert!(
+        !plan(&n).unwrap(),
+        "attaching: counted and confirmed as a new attach"
+    );
+    journal.status = AttachmentState::Detaching;
+    n.f.ctx.write_journal(&journal).unwrap();
+    assert_eq!(plan(&n).unwrap_err().code, "attach_pending");
+    // A recorded folder without a journal is refused before the administrator prompt.
+    std::fs::remove_file(n.f.ctx.journal_path(&journal.id)).unwrap();
+    assert_eq!(plan(&n).unwrap_err().code, "attach_journal_missing");
+}
+
+fn sandbox_entries(path: &Path) -> usize {
+    summary(path)
+        .iter()
+        .filter(|(_, _, _, sid)| [ACCOUNT, PACKAGE, WRITER].contains(&sid.as_str()))
+        .count()
+}
+
+#[test]
+fn detach_without_a_journal_strips_every_sandbox_entry_and_keeps_user_entries() {
+    let mut n = nested();
+    add_user_ace(&n.f.project, 0, 0x1200a9);
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let paths = [
+        n.f.project.clone(),
+        n.f.project.join("src"),
+        n.f.project.join("src").join("main.rs"),
+        n.f.project.join(".git"),
+        n.f.project.join(".git").join("config"),
+    ];
+    for path in &paths {
+        assert!(sandbox_entries(path) > 0, "{}", path.display());
+    }
+    assert!(
+        paths
+            .iter()
+            .any(|p| summary(p).iter().any(|(k, _, _, _)| *k == DENY_ACE)),
+        "the attach put deny entries on protected paths"
+    );
+    let id = only_journal(&n.f).id;
+    std::fs::remove_file(n.f.ctx.journal_path(&id)).unwrap();
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(report.journal_missing && !report.journal_removed);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains("original permissions could not be restored")),
+        "{:?}",
+        report.problems
+    );
+    for path in &paths {
+        assert_eq!(sandbox_entries(path), 0, "{}", path.display());
+    }
+    // The user's own entry stays; the record is gone.
+    assert!(has(&summary(&n.f.project), 0, OTHER));
+    assert!(manifest_on_disk(&n.f).attachments.is_empty());
+    // The folder is clean now: a second detach says it is not attached, a fresh attach works.
+    n.f.ctx.locations.attached.clear();
+    assert_eq!(
+        detach_with(&n.f.ctx, &n.f.project).unwrap_err().code,
+        "detach_failed"
+    );
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+}
+
+#[test]
+fn a_failed_strip_keeps_the_record() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let id = only_journal(&n.f).id;
+    std::fs::remove_file(n.f.ctx.journal_path(&id)).unwrap();
+    // A folder the host itself may not list cannot be walked: its content is not stripped.
+    let sealed = n.f.project.join("src");
+    let file = open_object(&sealed, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let mut aces = security.aces.clone().unwrap();
+    insert_explicit_deny(&mut aces, Ace::new(DENY_ACE, 0, 0x1, &n.f.host).unwrap());
+    write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+    let error = detach_with(&n.f.ctx, &n.f.project).unwrap_err();
+    assert_eq!(error.code, "detach_failed");
+    assert!(
+        error.message.contains("the record was kept"),
+        "{}",
+        error.message
+    );
+    assert_eq!(manifest_on_disk(&n.f).attachments.len(), 1);
+    // Repeating it works once nothing blocks.
+    write_dacl(
+        &file,
+        &security.aces.clone().unwrap(),
+        security.control,
+        security.revision,
+        None,
+    )
+    .unwrap();
+    drop(file);
+    detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(manifest_on_disk(&n.f).attachments.is_empty());
+    assert_eq!(sandbox_entries(&n.f.project.join("src").join("main.rs")), 0);
+}
+
+#[test]
+fn detach_with_an_unreadable_journal_names_it_and_strips_the_entries() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let id = only_journal(&n.f).id;
+    let journal_file = n.f.ctx.journal_path(&id);
+    std::fs::write(&journal_file, b"{ not json").unwrap();
+    // Attach points at the same route before any prompt.
+    // The refusal names the journal file.
+    let error = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_journal_missing");
+    assert!(
+        error.message.contains(&journal_file.display().to_string()),
+        "{}",
+        error.message
+    );
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(report.journal_missing);
+    let text = report.problems.join("\n");
+    assert!(text.contains("was kept as"), "{text}");
+    // The journal is never deleted: it moved out of the `attachment-*.json` pattern.
+    assert!(!journal_file.exists());
+    let kept: Vec<_> = std::fs::read_dir(&n.f.ctx.root)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("attachment-{id}.unreadable-"))
+        })
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read(kept[0].path()).unwrap(), b"{ not json");
+    assert!(journal_paths(&n.f.ctx.root).is_empty());
+    assert_eq!(sandbox_entries(&n.f.project), 0);
+    assert!(manifest_on_disk(&n.f).attachments.is_empty());
+}
+
+#[test]
+fn only_a_parse_or_schema_failure_makes_a_journal_unusable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let journal = only_journal(&n.f);
+    let file = n.f.ctx.journal_path(&journal.id);
+    assert!(matches!(classify_journal(&file), JournalFile::Readable));
+    // A wrong schema or an unknown field (version skew) is unusable, not "gone".
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let original = std::fs::read(&file).unwrap();
+    value["schema"] = serde_json::json!(9999);
+    std::fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(matches!(classify_journal(&file), JournalFile::Unparsable));
+    value["schema"] = serde_json::json!(journal.schema);
+    value["from_a_newer_build"] = serde_json::json!(1);
+    std::fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(matches!(classify_journal(&file), JournalFile::Unparsable));
+    std::fs::write(&file, &original).unwrap();
+    // A read error (here a sharing violation) is transient: detach refuses and keeps everything.
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    assert!(matches!(classify_journal(&file), JournalFile::Io(_)));
+    let error = detach_with(&n.f.ctx, &n.f.project).unwrap_err();
+    assert_eq!(error.code, "detach_failed");
+    assert!(sandbox_entries(&n.f.project) > 0);
+    drop(locked);
+    assert!(matches!(
+        classify_journal(&n.f.ctx.root.join("attachment-000000000000.json")),
+        JournalFile::Missing
+    ));
+}
+
+#[test]
+fn a_folder_inside_a_live_attachment_is_not_cleaned_as_unrecorded() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let inner = n.f.project.join("src");
+    assert!(sandbox_entries(&inner) > 0, "inherited entries are there");
+    let before = descriptor(&inner);
+    let error = detach_with(&n.f.ctx, &inner).unwrap_err();
+    assert_eq!(error.code, "detach_failed");
+    assert!(error.message.contains("overlaps"), "{}", error.message);
+    assert_eq!(descriptor(&inner), before);
+    assert_eq!(manifest_on_disk(&n.f).attachments.len(), 1);
+}
+
+#[test]
+fn a_renamed_attached_folder_is_refused_and_its_journal_stays() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let moved = n.b.join("p1-moved");
+    std::fs::rename(&n.f.project, &moved).unwrap();
+    let error = detach_with(&n.f.ctx, &moved).unwrap_err();
+    assert_eq!(error.code, "attach_identity_mismatch");
+    assert!(
+        error.message.contains("recorded as attached at")
+            && error.message.contains("Rename or move it back to")
+            && !error.message.contains("on the recorded path"),
+        "{}",
+        error.message
+    );
+    assert!(sandbox_entries(&moved) > 0);
+    assert_eq!(journal_paths(&n.f.ctx.root).len(), 1);
+    assert_eq!(manifest_on_disk(&n.f).attachments.len(), 1);
+}
+
+/// The identity of a folder that existed below `base` and was deleted again.
+fn gone_identity(base: &Path) -> (u64, String) {
+    let dir = base.join("deleted-again");
+    std::fs::create_dir(&dir).unwrap();
+    let found = identity(&open_object(&dir, false).unwrap()).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    found
+}
+
+#[test]
+fn a_folder_is_found_by_its_identity_after_a_move_and_known_gone_after_a_delete() {
+    let outer = test_cleanup::scratch_dir();
+    let base = std::fs::canonicalize(outer.path()).unwrap();
+    let old = base.join("old");
+    std::fs::create_dir(&old).unwrap();
+    let (serial, id) = identity(&open_object(&old, false).unwrap()).unwrap();
+    let new = base.join("sub").join("new");
+    std::fs::create_dir(base.join("sub")).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    match whereabouts(&old, serial, &id) {
+        Whereabouts::Moved(now) => assert_eq!(norm(&now), norm(&new)),
+        other => panic!("{other:?}"),
+    }
+    // Another volume serial or a broken identity cannot be told.
+    assert!(matches!(
+        whereabouts(&old, serial ^ 1, &id),
+        Whereabouts::Unknown(_)
+    ));
+    assert!(matches!(
+        whereabouts(&old, serial, "zz"),
+        Whereabouts::Unknown(_)
+    ));
+    std::fs::remove_dir(&new).unwrap();
+    assert_eq!(whereabouts(&old, serial, &id), Whereabouts::Gone);
+}
+
+#[test]
+fn detach_of_the_recorded_path_of_a_moved_folder_keeps_its_journal_and_record() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let journal_before = std::fs::read(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+    let moved = n.a.join("p1-moved");
+    std::fs::rename(&n.f.project, &moved).unwrap();
+    let manifest_path = n.f.ctx.manifest_path();
+    for error in [
+        detach_with(&n.f.ctx, &n.f.project).unwrap_err(),
+        // The same refusal before the administrator prompt.
+        journal_less_reason(&manifest_path, &n.f.project)
+            .err()
+            .unwrap(),
+    ] {
+        assert_eq!(error.code, "attach_identity_mismatch");
+        assert!(
+            error.message.contains(&plain(&moved).display().to_string())
+                && error.message.contains("Rename or move it back to")
+                && error
+                    .message
+                    .contains("the journal and the record were kept"),
+            "{}",
+            error.message
+        );
+    }
+    // Nothing was written: the journal (still `attached`), the record and the entries stay.
+    let id = only_journal(&n.f).id;
+    assert_eq!(
+        std::fs::read(n.f.ctx.journal_path(&id)).unwrap(),
+        journal_before
+    );
+    assert_eq!(manifest_on_disk(&n.f).attachments.len(), 1);
+    assert!(sandbox_entries(&moved) > 0);
+    // Another folder at the recorded path: the refusal says where the attached one is now.
+    std::fs::create_dir(&n.f.project).unwrap();
+    let error = detach_with(&n.f.ctx, &n.f.project).unwrap_err();
+    assert_eq!(error.code, "attach_identity_mismatch");
+    assert!(
+        error
+            .message
+            .contains(&format!("is now at {}", plain(&moved).display())),
+        "{}",
+        error.message
+    );
+    std::fs::remove_dir(&n.f.project).unwrap();
+    // The named step works: moved back, it detaches normally.
+    std::fs::rename(&moved, &n.f.project).unwrap();
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(report.journal_removed && !report.folder_missing);
+    assert_eq!(sandbox_entries(&n.f.project), 0);
+}
+
+#[test]
+fn a_moved_folder_without_a_journal_keeps_its_record_too() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    std::fs::remove_file(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+    let moved = n.a.join("p1-moved");
+    std::fs::rename(&n.f.project, &moved).unwrap();
+    let error = detach_with(&n.f.ctx, &n.f.project).unwrap_err();
+    assert_eq!(error.code, "attach_identity_mismatch");
+    assert!(
+        error.message.contains("the record was kept"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        journal_less_reason(&n.f.ctx.manifest_path(), &n.f.project)
+            .err()
+            .unwrap()
+            .code,
+        "attach_identity_mismatch"
+    );
+    assert_eq!(manifest_on_disk(&n.f).attachments.len(), 1);
+    assert!(sandbox_entries(&moved) > 0);
+    // `ww sandbox remove` refuses the same way instead of dropping it.
+    let results = detach_all(&n.f.ctx);
+    assert!(results.iter().all(|(_, r)| r.is_err()), "{results:?}");
+    assert_eq!(manifest_on_disk(&n.f).attachments.len(), 1);
+}
+
+#[test]
+fn a_missing_folder_whose_volume_cannot_be_checked_keeps_its_journal() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    std::fs::remove_dir_all(&n.f.project).unwrap();
+    // Recorded on another volume (a drive that is not connected now).
+    let mut journal = only_journal(&n.f);
+    journal.volume_serial ^= 1;
+    n.f.ctx.write_journal(&journal).unwrap();
+    let error = detach_journal(&n.f.ctx, &mut journal.clone()).unwrap_err();
+    assert_eq!(error.code, "detach_failed");
+    assert!(
+        error.message.contains("cannot be checked")
+            && error.message.contains("--keep-unrestorable-attachments"),
+        "{}",
+        error.message
+    );
+    assert_eq!(only_journal(&n.f).status, AttachmentState::Attached);
+    assert_eq!(manifest_on_disk(&n.f).attachments.len(), 1);
+}
+
+#[test]
+fn inherited_sandbox_entries_name_the_parent_folder_that_passes_them_on() {
+    let n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    // The project's journal and record are lost: it is a leftover that passes its entries on.
+    std::fs::remove_file(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+    n.f.ctx.update_manifest(|m| m.attachments.clear()).unwrap();
+    let created = n.f.project.join("made-later");
+    std::fs::create_dir(&created).unwrap();
+    let existing = n.f.project.join("src");
+    let named = format!("ww sandbox detach \"{}\"", plain(&n.f.project).display());
+    for inner in [&created, &existing] {
+        assert!(sandbox_entries(inner) > 0);
+        let before = descriptor(inner);
+        let error = attach_with(&n.f.ctx, inner, &DenyList::default(), false).unwrap_err();
+        assert_eq!(error.code, "attach_sandbox_entries");
+        assert!(
+            error.message.contains(&named) && error.message.contains("inherits"),
+            "{}",
+            error.message
+        );
+        // Detach of the inner folder names the same parent instead of "not attached".
+        let error = detach_with(&n.f.ctx, inner).unwrap_err();
+        assert_eq!(error.code, "detach_failed");
+        assert!(error.message.contains(&named), "{}", error.message);
+        assert_eq!(descriptor(inner), before);
+    }
+    // The named step works: the entries are gone below it too, and the parent attaches again.
+    detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert_eq!(sandbox_entries(&created), 0);
+    assert_eq!(sandbox_entries(&existing), 0);
+    no_sandbox_entries_refusal(attach_with(&n.f.ctx, &created, &DenyList::default(), false));
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+}
+
+/// After a detach without journal only the Low label it cannot undo may still be in the way
+/// of an attach (documented); the sandbox entries no longer are.
+fn no_sandbox_entries_refusal(result: Result<AttachReport>) {
+    if let Err(error) = result {
+        assert!(
+            error.code == "attach_refused" && error.message.contains("integrity label"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_folder_inside_a_live_attachment_gets_the_overlap_reason_both_ways() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let created = n.f.project.join("made-later");
+    std::fs::create_dir(&created).unwrap();
+    assert!(!explicit_sandbox_entry(
+        &read_security(&open_object(&created, false).unwrap())
+            .unwrap()
+            .aces
+            .unwrap(),
+        &n.f.ctx.sids
+    ));
+    let attach = attach_with(&n.f.ctx, &created, &DenyList::default(), false).unwrap_err();
+    assert_eq!(attach.code, "attach_refused");
+    let detach = detach_with(&n.f.ctx, &created).unwrap_err();
+    assert_eq!(detach.code, "detach_failed");
+    for message in [&attach.message, &detach.message] {
+        assert!(message.contains("overlaps"), "{message}");
+    }
+}
+
+#[test]
+fn stale_inherited_entries_of_a_folder_moved_out_are_removed_by_its_own_detach() {
+    let n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let created = n.f.project.join("made-later");
+    std::fs::create_dir(&created).unwrap();
+    let out = n.a.join("moved-out");
+    std::fs::rename(&created, &out).unwrap();
+    assert!(
+        sandbox_entries(&out) > 0,
+        "a move keeps the inherited entries"
+    );
+    let error = attach_with(&n.f.ctx, &out, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_sandbox_entries");
+    assert!(
+        error
+            .message
+            .contains(&format!("ww sandbox detach \"{}\"", plain(&out).display())),
+        "{}",
+        error.message
+    );
+    let report = detach_with(&n.f.ctx, &out).unwrap();
+    assert!(report.journal_missing);
+    assert_eq!(sandbox_entries(&out), 0);
+    // The live attachment is untouched, and the folder attaches now.
+    assert!(sandbox_entries(&n.f.project) > 0);
+    assert_eq!(journal_paths(&n.f.ctx.root).len(), 1);
+    no_sandbox_entries_refusal(attach_with(&n.f.ctx, &out, &DenyList::default(), false));
+}
+
+#[test]
+fn only_an_explicit_sandbox_entry_counts_as_a_leftover() {
+    let sids = sids("S-1-5-21-1-2-3-1000");
+    let explicit = Ace::new(0, OI | CI, 0x1f01ff, ACCOUNT).unwrap();
+    let inherited = Ace::new(0, OI | CI | INH, 0x1f01ff, ACCOUNT).unwrap();
+    assert!(explicit_sandbox_entry(&[explicit], &sids));
+    assert!(!explicit_sandbox_entry(&[inherited], &sids));
+}
+
+#[test]
+fn a_parent_entry_that_cannot_be_removed_keeps_the_record() {
+    let n = nested();
+    // The identity of a folder that existed on this volume and was deleted: detach checks that
+    // a missing folder was not moved elsewhere.
+    let (volume_serial, file_id) = gone_identity(&n.outer);
+    let entry = |path: PathBuf| Attachment {
+        id: "0123456789ab".into(),
+        path,
+        volume_serial,
+        file_id: file_id.clone(),
+        deny_paths: Vec::new(),
+        state: AttachmentState::Attached,
+    };
+    // A parent that carries the entry but cannot be opened for writing keeps the record, and
+    // the message names exactly that parent with the manual command.
+    let sealed = n.outer.join("sealed");
+    std::fs::create_dir(&sealed).unwrap();
+    {
+        let file = open_object(&sealed, true).unwrap();
+        let security = read_security(&file).unwrap();
+        let mut aces = security.aces.clone().unwrap();
+        for sid in [ACCOUNT, PACKAGE] {
+            insert_explicit_allow(
+                &mut aces,
+                Ace::new(0, 0, ancestors::ANCESTOR_RIGHTS, sid).unwrap(),
+            );
+        }
+        write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+    }
+    deny_owner_write_dac(&sealed);
+    let error = detach_without_journal(&n.f.ctx, &entry(sealed.join("p")), false).unwrap_err();
+    assert_eq!(error.code, "detach_failed");
+    assert!(
+        error.message.contains("parent folder entries could not be"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("icacls"), "{}", error.message);
+    assert!(error.message.contains("sealed"), "{}", error.message);
+    assert_eq!(ancestor_entries(&sealed).len(), 2);
+    // A file at a parent position (the folder that got the entry was replaced) carries nothing
+    // of the sandbox's: noted, never a failure that a repeat could not get past.
+    let blocker = n.outer.join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    n.f.ctx
+        .update_manifest(|m| m.attachments.push(entry(blocker.join("p"))))
+        .unwrap();
+    let report = detach_without_journal(&n.f.ctx, &entry(blocker.join("p")), false).unwrap();
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains("blocker") && p.contains("no longer a plain folder")),
+        "{:?}",
+        report.problems
+    );
+    assert!(manifest_on_disk(&n.f).attachments.is_empty());
+    // One that no longer exists has nothing to clean.
+    n.f.ctx
+        .update_manifest(|m| m.attachments.push(entry(n.outer.join("gone").join("p"))))
+        .unwrap();
+    let report =
+        detach_without_journal(&n.f.ctx, &entry(n.outer.join("gone").join("p")), false).unwrap();
+    assert!(report.folder_missing && report.ancestors_removed.is_empty());
+    assert!(manifest_on_disk(&n.f).attachments.is_empty());
+}
+
+#[test]
+fn a_parent_another_journal_vouches_for_is_never_opened_for_writing() {
+    let n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(ancestor_entries(&n.b).len(), 2);
+    // Neither parent may be opened for writing: the live attachment's journal vouches for both,
+    // so the journal-less record beside it is detached without touching them.
+    deny_owner_write_dac(&n.a);
+    deny_owner_write_dac(&n.b);
+    let (volume_serial, file_id) = gone_identity(&n.outer);
+    let entry = Attachment {
+        id: "0123456789ab".into(),
+        path: n.b.join("gone"),
+        volume_serial,
+        file_id,
+        deny_paths: Vec::new(),
+        state: AttachmentState::Attached,
+    };
+    let report = detach_without_journal(&n.f.ctx, &entry, false).unwrap();
+    assert!(report.ancestors_removed.is_empty());
+    assert_eq!(report.ancestors_kept.len(), 2, "{:?}", report.problems);
+    assert_eq!(ancestor_entries(&n.a).len(), 2);
+    assert_eq!(ancestor_entries(&n.b).len(), 2);
+}
+
+#[test]
+fn detach_without_a_journal_lists_the_findings_it_removes() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let id = only_journal(&n.f).id;
+    write_findings(
+        &n.f.ctx.root,
+        &id,
+        &[Finding {
+            path: "x".into(),
+            kind: "k".into(),
+            owner: "you".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    std::fs::remove_file(n.f.ctx.journal_path(&id)).unwrap();
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains("was not reviewed")),
+        "{:?}",
+        report.problems
+    );
+    assert!(!findings_path(&n.f.ctx.root, &id).exists());
+}
+
+#[test]
+fn a_fresh_attach_refuses_a_folder_that_still_carries_sandbox_entries() {
+    let n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    // The journal and the record are gone, the entries stay.
+    let id = only_journal(&n.f).id;
+    std::fs::remove_file(n.f.ctx.journal_path(&id)).unwrap();
+    n.f.ctx.update_manifest(|m| m.attachments.clear()).unwrap();
+    let error = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_sandbox_entries");
+    assert!(journal_paths(&n.f.ctx.root).is_empty());
+    // Detach removes them (no record, but the folder holds the sandbox's entries) ...
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(report.journal_missing);
+    assert_eq!(sandbox_entries(&n.f.project), 0);
+    // ... after which the attach is accepted, and detach of a clean folder is refused.
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert_eq!(
+        detach_with(&n.f.ctx, &n.f.project).unwrap_err().code,
+        "detach_failed"
+    );
+}
+
+#[test]
+fn removal_strips_a_journal_less_record_instead_of_ignoring_it() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let id = only_journal(&n.f).id;
+    std::fs::remove_file(n.f.ctx.journal_path(&id)).unwrap();
+    let results = detach_all(&n.f.ctx);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1.is_ok(), "{results:?}");
+    assert_eq!(sandbox_entries(&n.f.project), 0);
+    assert!(manifest_on_disk(&n.f).attachments.is_empty());
+}
+
+#[test]
+fn the_removal_context_takes_the_parent_entries_of_a_journal_less_record() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    assert_eq!(ancestor_entries(&n.a).len(), 2);
+    assert_eq!(ancestor_entries(&n.b).len(), 2);
+    let id = only_journal(&n.f).id;
+    std::fs::remove_file(n.f.ctx.journal_path(&id)).unwrap();
+    // Built exactly as `ww sandbox remove` builds it. Its scope covers every parent (here also
+    // the real ones above the temporary tree, which carry no entry of these synthetic SIDs and
+    // are only read). Only the location rules and the file ACL are the fixture's: the real
+    // ones refuse a temporary folder below AppData and need an administrator to write.
+    let pin = Pinned::open(&n.f.ctx.root, "provisioning root").unwrap();
+    let mut removal = Context::from_verified_for_removal(&pin, &manifest_on_disk(&n.f)).unwrap();
+    assert_eq!(removal.ancestors, AncestorScope::All);
+    removal.locations = n.f.ctx.locations.clone();
+    removal.trusted_sddl = n.f.ctx.trusted_sddl.clone();
+    let results = detach_all(&removal);
+    assert_eq!(results.len(), 1);
+    let report = results[0].1.as_ref().unwrap();
+    assert_eq!(report.ancestors_removed.len(), 2, "{:?}", report.problems);
+    assert!(ancestor_entries(&n.a).is_empty());
+    assert!(ancestor_entries(&n.b).is_empty());
+    assert_eq!(sandbox_entries(&n.f.project), 0);
+    assert!(manifest_on_disk(&n.f).attachments.is_empty());
+}
+
+#[test]
+fn a_recorded_attachment_without_a_journal_is_never_attached_over() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let before = descriptor(&n.f.project);
+    std::fs::remove_file(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+    let error = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_journal_missing");
+    assert_eq!(descriptor(&n.f.project), before);
+    assert!(journal_paths(&n.f.ctx.root).is_empty());
+}
+
+#[test]
+fn a_repeated_attach_with_every_parent_entry_in_place_changes_nothing() {
+    let n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let before = (descriptor(&n.a), descriptor(&n.b), descriptor(&n.f.project));
+    let journal_before = std::fs::read(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+    let again = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert!(again.already_attached && again.ancestors_added.is_empty());
+    assert_eq!(again.warnings, ["Already attached; nothing was changed"]);
+    assert_eq!(
+        before,
+        (descriptor(&n.a), descriptor(&n.b), descriptor(&n.f.project))
+    );
+    let journal_after = std::fs::read(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+    assert_eq!(journal_before, journal_after);
+}
+
+#[test]
+fn a_repeated_attach_adds_only_the_missing_parent_entry_and_detach_removes_it() {
+    let n = nested();
+    let (original_a, original_b) = (descriptor(&n.a), descriptor(&n.b));
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let with_a = descriptor(&n.a);
+    let project = descriptor(&n.f.project);
+    lose_parent_entry(&n, &n.b);
+    assert_eq!(descriptor(&n.b), original_b);
+    assert_eq!(only_journal(&n.f).ancestor_grants.len(), 1);
+    let again = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert!(!again.already_attached, "{:?}", again.warnings);
+    assert_eq!(again.ancestors_added, [plain(&n.b).display().to_string()]);
+    assert_eq!(again.ancestor_grants.len(), 2);
+    // Only the missing entry was set; the other parent and the folder itself are untouched.
+    assert_eq!(ancestor_entries(&n.b).len(), 2);
+    assert_eq!(descriptor(&n.a), with_a);
+    assert_eq!(descriptor(&n.f.project), project);
+    // It is journalled, so detach takes it away again and restores the originals.
+    let journal = only_journal(&n.f);
+    assert_eq!(journal.ancestor_grants.len(), 2);
+    assert_eq!(journal.status, AttachmentState::Attached);
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert_eq!(report.ancestors_removed.len(), 2, "{:?}", report.problems);
+    assert_eq!(descriptor(&n.a), original_a);
+    assert_eq!(descriptor(&n.b), original_b);
+    // A further repeat is a no-op once everything is there.
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let steady = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert!(steady.already_attached);
+}
+
+#[test]
+fn a_recorded_but_absent_parent_entry_is_written_again_without_a_duplicate_record() {
+    let n = nested();
+    let (original_a, original_b) = (descriptor(&n.a), descriptor(&n.b));
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let with_a = descriptor(&n.a);
+    // The journal still records b, but the entry is gone from the folder (killed tool, icacls).
+    let file = open_object(&n.b, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let aces: Vec<Ace> = security
+        .aces
+        .clone()
+        .unwrap()
+        .iter()
+        .filter(|a| !(a.mask == ancestors::ANCESTOR_RIGHTS && a.flags == 0 && a.kind == 0))
+        .cloned()
+        .collect();
+    write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+    drop(file);
+    assert!(ancestor_entries(&n.b).is_empty());
+    assert_eq!(only_journal(&n.f).ancestor_grants.len(), 2);
+    let again = attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    assert_eq!(again.ancestors_added, [plain(&n.b).display().to_string()]);
+    assert_eq!(ancestor_entries(&n.b).len(), 2);
+    assert_eq!(descriptor(&n.a), with_a);
+    let journal = only_journal(&n.f);
+    assert_eq!(journal.ancestor_grants.len(), 2, "no duplicate record");
+    for grant in &journal.ancestor_grants {
+        assert_eq!(grant.sids, [ACCOUNT, PACKAGE]);
+    }
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert_eq!(report.ancestors_removed.len(), 2, "{:?}", report.problems);
+    assert_eq!(descriptor(&n.a), original_a);
+    assert_eq!(descriptor(&n.b), original_b);
+}
+
 #[test]
 fn remove_detaches_every_attachment_and_leaves_no_parent_entry() {
     let n = nested();
@@ -4638,4 +5538,890 @@ fn native_parent_entry_is_exact_local_and_restored_byte_for_byte() {
     assert_eq!(descriptor(&n.b), before_b);
     assert_eq!(descriptor(&child), before_child);
     assert_eq!(descriptor(&n.a), before_a);
+}
+
+#[test]
+fn run_probe_sees_a_held_invocation_lock_without_taking_it() {
+    let f = fixture();
+    let lock = f.ctx.root.join("invocation.lock");
+    let _ = std::fs::remove_file(&lock);
+    // No lock file: nothing can be running.
+    assert_eq!(run_active(&f.ctx.root), Some(false));
+    // An empty, unlocked file (the state of an idle provisioning).
+    std::fs::write(&lock, b"").unwrap();
+    assert_eq!(run_active(&f.ctx.root), Some(false));
+    // Held the way a launch or a session holds it.
+    let held = hold_invocation_lock(&f);
+    assert_eq!(run_active(&f.ctx.root), Some(true));
+    // The probe took nothing: the holder's lock is intact and nothing was left behind.
+    assert_eq!(run_active(&f.ctx.root), Some(true));
+    drop(held);
+    assert_eq!(run_active(&f.ctx.root), Some(false));
+    // Probing never blocks a lock taken right after it.
+    let again = hold_invocation_lock(&f);
+    drop(again);
+    // Not an ordinary file: unknown, not a guess.
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert_eq!(run_active(&f.ctx.root), None);
+    std::fs::remove_dir(&lock).unwrap();
+}
+
+#[test]
+fn removal_takes_the_invocation_lock_and_is_refused_while_a_run_holds_it() {
+    let f = fixture();
+    let _ = std::fs::remove_file(f.ctx.root.join("invocation.lock"));
+    // No lock file: nothing can be running, nothing to hold.
+    assert!(
+        hold_invocation_lock_for_removal(&f.ctx.root)
+            .unwrap()
+            .is_none()
+    );
+    let held = hold_invocation_lock(&f);
+    let error = hold_invocation_lock_for_removal(&f.ctx.root).unwrap_err();
+    assert_eq!(error.code, "sandbox_busy", "{error}");
+    assert!(error.message.contains("removing the sandbox is refused"));
+    // Attach and detach keep their own wording.
+    let error = super::hold_invocation_lock(&f.ctx.root).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("attaching or detaching a folder waits")
+    );
+    drop(held);
+    // Free: the removal holds it (a second taker is refused) until it drops it, which it
+    // must do before deleting the runtime folder.
+    let lock = hold_invocation_lock_for_removal(&f.ctx.root)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hold_invocation_lock_for_removal(&f.ctx.root)
+            .unwrap_err()
+            .code,
+        "sandbox_busy"
+    );
+    drop(lock);
+    hold_invocation_lock_for_removal(&f.ctx.root)
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn a_damaged_lock_file_never_blocks_the_removal_but_still_blocks_attach() {
+    let f = fixture();
+    let lock = f.ctx.root.join("invocation.lock");
+    let _ = std::fs::remove_file(&lock);
+    // A folder at the lock path: nothing can hold it, the removal goes ahead.
+    std::fs::create_dir(&lock).unwrap();
+    assert!(
+        hold_invocation_lock_for_removal(&f.ctx.root)
+            .unwrap()
+            .is_none()
+    );
+    check_invocation_lock_for_removal(&f.ctx.root).unwrap();
+    // Attach and detach still fail closed.
+    assert_eq!(
+        super::hold_invocation_lock(&f.ctx.root).unwrap_err().code,
+        "invocation_lock_unusable"
+    );
+    std::fs::remove_dir(&lock).unwrap();
+    // A junction (a reparse point) at the lock path is not followed: the target stays as it
+    // is, and the removal is not blocked.
+    let target = f._outer.path().join("junction-target");
+    std::fs::create_dir(&target).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&lock)
+        .arg(&target)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if made {
+        assert!(
+            hold_invocation_lock_for_removal(&f.ctx.root)
+                .unwrap()
+                .is_none()
+        );
+        check_invocation_lock_for_removal(&f.ctx.root).unwrap();
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        std::fs::remove_dir(&lock).unwrap();
+    }
+    // A plain file held by a run: busy. Free: held by the removal.
+    let held = hold_invocation_lock(&f);
+    assert_eq!(
+        hold_invocation_lock_for_removal(&f.ctx.root)
+            .unwrap_err()
+            .code,
+        "sandbox_busy"
+    );
+    drop(held);
+    assert!(
+        hold_invocation_lock_for_removal(&f.ctx.root)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn the_lock_guides_name_steps_that_work() {
+    let unusable = crate::error_guide::guide("invocation_lock_unusable");
+    assert!(unusable.known && unusable.next_step.contains("still works"));
+    let denied = crate::error_guide::guide("invocation_lock_denied");
+    assert!(denied.known && denied.next_step.contains("owner and permissions"));
+    // The removal-specific message is not the generic one and names the file and the fix.
+    let f = fixture();
+    let lock = f.ctx.root.join("invocation.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::write(&lock, b"").unwrap();
+    // Without a way to deny access here, only the plain-file path is exercised: it opens.
+    assert!(check_invocation_lock_for_removal(&f.ctx.root).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------
+// Entries of every kind and links inside the tree: a sandbox that creates an object chooses
+// its first descriptor itself (no WRITE_DAC needed), so detach judges every entry by its
+// trustees and takes links' own entries away too.
+// ---------------------------------------------------------------------------------------
+
+/// Puts the DACL of an SDDL string on one object, opened as itself (never followed).
+fn set_dacl_sddl(path: &Path, sddl: &str) {
+    let sd = super::super::descriptor(sddl).unwrap();
+    let file = open_object(path, true).unwrap();
+    let written =
+        unsafe { SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0) };
+    assert_ne!(written, 0, "{sddl}: {}", std::io::Error::last_os_error());
+}
+
+/// Every entry as (kind, trustees), in stored order.
+fn trustees_of(path: &Path) -> Vec<(u8, Vec<String>)> {
+    read_security(&open_object(path, false).unwrap())
+        .unwrap()
+        .aces
+        .unwrap()
+        .into_iter()
+        .map(|a| {
+            (
+                a.kind,
+                a.trustees.expect("every entry here has a known layout"),
+            )
+        })
+        .collect()
+}
+
+fn names_a_sandbox_sid(entries: &[(u8, Vec<String>)]) -> bool {
+    entries.iter().any(|(_, t)| {
+        t.iter()
+            .any(|s| [ACCOUNT, PACKAGE, WRITER].contains(&s.as_str()))
+    })
+}
+
+/// What a sandbox could give a file it creates: conditional (callback) allow and deny entries,
+/// object entries and a callback object entry, for all three principals, next to the user's
+/// own entries (one of them conditional too). Without a GUID the system stores an object
+/// entry as a plain one, so these carry one.
+fn planted_sddl(host: &str) -> String {
+    let when = "(Member_of {SID(BA)})";
+    let guid = "bf967aba-0de6-11d0-a285-00aa003049e2";
+    format!(
+        "D:(A;;FA;;;{host})(XA;;FA;;;{ACCOUNT};{when})(OA;;FA;{guid};;{PACKAGE})(XD;;FW;;;{WRITER};{when})(ZA;;FA;{guid};;{WRITER};{when})(OD;;FW;{guid};;{ACCOUNT})(A;;FR;;;{OTHER})(XA;;FR;;;{OTHER};{when})"
+    )
+}
+
+fn sid_bytes(text: &str) -> Vec<u8> {
+    let parts: Vec<u64> = text[2..].split('-').map(|p| p.parse().unwrap()).collect();
+    let mut bytes = vec![parts[0] as u8, (parts.len() - 2) as u8];
+    bytes.extend_from_slice(&parts[1].to_be_bytes()[2..]);
+    for sub in &parts[2..] {
+        bytes.extend_from_slice(&(*sub as u32).to_le_bytes());
+    }
+    bytes
+}
+
+fn raw_ace(kind: u8, body: &[u8]) -> Vec<u8> {
+    let size = (4 + body.len()) as u16;
+    let mut raw = vec![kind, 0];
+    raw.extend_from_slice(&size.to_le_bytes());
+    raw.extend_from_slice(body);
+    raw
+}
+
+#[test]
+fn the_trustees_of_every_entry_layout_are_found_and_unknown_layouts_are_not_guessed() {
+    let sid = sid_bytes(ACCOUNT);
+    let mask = 0x1f01ffu32.to_le_bytes();
+    let plain = [&mask[..], &sid].concat();
+    for kind in [0u8, 1, 2, 3, 17, 19] {
+        assert_eq!(
+            trustee_offsets(&raw_ace(kind, &plain)),
+            Some(vec![8]),
+            "{kind}"
+        );
+    }
+    // Callback forms carry application data after the SID.
+    let callback = [&mask[..], &sid, b"artx\x00\x00\x00\x00"].concat();
+    for kind in [9u8, 10, 13, 14] {
+        assert_eq!(
+            trustee_offsets(&raw_ace(kind, &callback)),
+            Some(vec![8]),
+            "{kind}"
+        );
+    }
+    // Object forms: the SID follows the GUIDs the flags announce.
+    let guid = [7u8; 16];
+    for (flags, guids, at) in [(0u32, 0, 12), (1, 1, 28), (2, 1, 28), (3, 2, 44)] {
+        let mut body = [&mask[..], &flags.to_le_bytes()].concat();
+        for _ in 0..guids {
+            body.extend_from_slice(&guid);
+        }
+        body.extend_from_slice(&sid);
+        for kind in [5u8, 6, 7, 8, 11, 12, 15, 16] {
+            assert_eq!(
+                trustee_offsets(&raw_ace(kind, &body)),
+                Some(vec![at]),
+                "{kind} {flags}"
+            );
+        }
+    }
+    // Compound: server and client SID.
+    let other = sid_bytes(OTHER);
+    let compound = [&mask[..], &[1, 0, 0, 0], &sid, &other].concat();
+    assert_eq!(
+        trustee_offsets(&raw_ace(4, &compound)),
+        Some(vec![12, 12 + sid.len()])
+    );
+    // Unknown types, unknown object flags and entries too short for their SID are not judged.
+    assert_eq!(trustee_offsets(&raw_ace(22, &plain)), None);
+    assert_eq!(trustee_offsets(&raw_ace(0xff, &plain)), None);
+    let bad_flags = [&mask[..], &4u32.to_le_bytes(), &sid].concat();
+    assert_eq!(trustee_offsets(&raw_ace(5, &bad_flags)), None);
+    assert_eq!(
+        trustee_offsets(&raw_ace(0, &plain[..plain.len() - 1])),
+        None
+    );
+    assert_eq!(
+        trustee_offsets(&raw_ace(4, &compound[..compound.len() - 4])),
+        None
+    );
+    let mut wrong_size = raw_ace(0, &plain);
+    wrong_size[2] += 4;
+    assert_eq!(trustee_offsets(&wrong_size), None);
+}
+
+#[test]
+fn entries_of_every_kind_naming_the_sandbox_go_on_detach_and_the_users_stay() {
+    let f = fixture();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    // Made by the sandbox while attached, with a descriptor of its own choosing.
+    let planted = f.project.join("src").join("build.rs");
+    std::fs::write(&planted, b"fn main() {}").unwrap();
+    set_dacl_sddl(&planted, &planted_sddl(&f.host));
+    let before = trustees_of(&planted);
+    assert!(names_a_sandbox_sid(&before), "{before:?}");
+    for kind in [9, 5, 10, 11, 6] {
+        assert!(before.iter().any(|(k, _)| *k == kind), "{kind}: {before:?}");
+    }
+    let control = read_security(&open_object(&planted, false).unwrap())
+        .unwrap()
+        .control;
+    detach_with(&f.ctx, &f.project).unwrap();
+    let after = trustees_of(&planted);
+    assert!(!names_a_sandbox_sid(&after), "{after:?}");
+    // Exactly the user's entries are left, in their order, with their kinds.
+    let users: Vec<_> = before
+        .into_iter()
+        .filter(|(_, t)| !names_a_sandbox_sid(&[(0, t.clone())]))
+        .collect();
+    assert_eq!(after, users);
+    assert!(after.contains(&(9, vec![OTHER.to_owned()])), "{after:?}");
+    let now = read_security(&open_object(&planted, false).unwrap())
+        .unwrap()
+        .control;
+    assert_eq!(
+        now & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED),
+        control & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED)
+    );
+}
+
+#[test]
+fn entries_of_every_kind_go_on_the_journal_less_route_too() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let planted = n.f.project.join("Cargo.toml");
+    set_dacl_sddl(&planted, &planted_sddl(&n.f.host));
+    assert!(names_a_sandbox_sid(&trustees_of(&planted)));
+    std::fs::remove_file(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+    let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+    assert!(report.journal_missing);
+    let after = trustees_of(&planted);
+    assert!(!names_a_sandbox_sid(&after), "{after:?}");
+    assert!(after.contains(&(9, vec![OTHER.to_owned()])), "{after:?}");
+    assert!(after.contains(&(0, vec![OTHER.to_owned()])), "{after:?}");
+}
+
+#[test]
+fn a_hard_linked_file_loses_every_kind_of_grant_but_keeps_its_denies() {
+    let f = fixture();
+    let file = f.project.join("shared.txt");
+    std::fs::write(&file, b"x").unwrap();
+    set_dacl_sddl(&file, &planted_sddl(&f.host));
+    assert!(
+        strip_sandbox_aces(&open_object(&file, true).unwrap(), &f.ctx.sids)
+            .unwrap()
+            .0
+    );
+    let after = trustees_of(&file);
+    // The deny forms stay (another attached name may rely on them); every grant form went.
+    let sandbox: Vec<u8> = after
+        .iter()
+        .filter(|(_, t)| names_a_sandbox_sid(&[(0, t.clone())]))
+        .map(|(kind, _)| *kind)
+        .collect();
+    assert_eq!(sandbox, [10, 6], "{after:?}");
+    assert!(after.contains(&(9, vec![OTHER.to_owned()])), "{after:?}");
+}
+
+#[test]
+fn links_inside_the_folder_lose_their_own_sandbox_entries_and_their_target_is_untouched() {
+    for journal_less in [false, true] {
+        let mut n = nested();
+        let target = n.outer.join("elsewhere");
+        mk(&target);
+        set_dacl_sddl(
+            &target,
+            &format!("D:(A;OICI;FA;;;{})(A;OICI;FA;;;{ACCOUNT})", n.f.host),
+        );
+        let target_before = descriptor(&target);
+        attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+        record_attached(&mut n);
+        // A junction the sandbox made inside the folder, with entries of its own choosing.
+        let link = n.f.project.join("src").join("out");
+        junction(&link, &target);
+        let when = "(Member_of {SID(BA)})";
+        set_dacl_sddl(
+            &link,
+            &format!(
+                "D:(A;;FA;;;{})(A;OICI;FA;;;{ACCOUNT})(XA;;FA;;;{PACKAGE};{when})(A;;FA;;;{WRITER})(A;;FR;;;{OTHER})",
+                n.f.host
+            ),
+        );
+        assert!(names_a_sandbox_sid(&trustees_of(&link)));
+        if journal_less {
+            std::fs::remove_file(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+        }
+        let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+        assert_eq!(report.journal_missing, journal_less);
+        assert!(report.links_skipped >= 1, "{report:?}");
+        let after = trustees_of(&link);
+        assert!(!names_a_sandbox_sid(&after), "{journal_less}: {after:?}");
+        assert!(after.contains(&(0, vec![OTHER.to_owned()])), "{after:?}");
+        assert!(after.contains(&(0, vec![n.f.host.clone()])), "{after:?}");
+        // Still a link, never followed: the target keeps exactly its descriptor.
+        let metadata = std::fs::symlink_metadata(&link).unwrap();
+        assert!(is_link(metadata.file_attributes()));
+        assert_eq!(descriptor(&target), target_before, "{journal_less}");
+        // A sandbox-owned link is judged by its own owner (here the test user plays the
+        // sandbox): left owned when it must be kept, as inside repository metadata.
+        let as_sandbox = playing_sandbox(&n.f);
+        let file = open_object(&link, true).unwrap();
+        let (_, reowned, left_owned, _) = strip_with(&file, &as_sandbox, true).unwrap();
+        assert!(!reowned && left_owned);
+    }
+}
+
+#[test]
+fn an_entry_whose_layout_is_unknown_is_reported_never_skipped() {
+    let mut odd = Ace::new(0, 0, 0x1f01ff, ACCOUNT).unwrap();
+    // A layout the parser does not know: whatever SID it might name, it is not judged.
+    odd.trustees = None;
+    let error = require_judgeable(&[Ace::new(0, 0, 0x1f01ff, OTHER).unwrap(), odd]).unwrap_err();
+    assert!(
+        error.message.contains("cannot be read"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn attach_planning_refuses_a_provisioning_that_cannot_launch_before_counting() {
+    let f = fixture();
+    for schema in [
+        7,
+        PROXY_AUTH_OLD_NETWORK_SCHEMA,
+        CONSOLE_POLICY_OLD_SCHEMA,
+        CONSOLE_POLICY_OLD_NETWORK_SCHEMA,
+    ] {
+        let mut m = manifest_on_disk(&f);
+        m.schema_version = schema;
+        write_trusted(
+            &f.ctx.root.join("provisioning.json"),
+            &serde_json::to_vec_pretty(&m).unwrap(),
+            &f.ctx.trusted_sddl,
+        )
+        .unwrap();
+        let mut counted = 0;
+        let error = plan_attachment(
+            &f.ctx.root.join("provisioning.json"),
+            &f.project,
+            &DenyList::default(),
+            &mut |n| counted = n,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code, "sandbox_reprovision_required",
+            "schema {schema}"
+        );
+        assert_eq!(counted, 0, "nothing counted for schema {schema}");
+    }
+}
+
+#[test]
+fn a_repeated_attach_plans_only_the_parents_whose_entry_is_missing() {
+    let n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let pending_now = |n: &Nested| {
+        let journal = only_journal(&n.f);
+        ancestors::pending(
+            &n.f.ctx,
+            &n.f.project,
+            &journal.id,
+            &journal.ancestor_grants,
+        )
+    };
+    // Every entry in place: the preview names no parent (its own journal is not "another's").
+    let (due, warnings) = pending_now(&n);
+    assert!(
+        due.is_empty() && warnings.is_empty(),
+        "{due:?} {warnings:?}"
+    );
+    lose_parent_entry(&n, &n.b);
+    let (due, _) = pending_now(&n);
+    assert_eq!(due, [plain(&n.b)]);
+}
+
+#[test]
+fn a_deny_file_on_a_repeated_attach_is_refused_never_ignored() {
+    let f = fixture();
+    refuse_deny_file_when_attached(&f.ctx, &f.project).unwrap();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    let error = refuse_deny_file_when_attached(&f.ctx, &f.project).unwrap_err();
+    assert_eq!(error.code, "attach_refused");
+    for needle in [
+        "already attached",
+        "would be ignored",
+        "ww sandbox detach",
+        "--deny-file",
+    ] {
+        assert!(
+            error.message.contains(needle),
+            "{needle}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn removal_routes_name_restore_strip_and_set_aside_journals() {
+    let mut n = nested();
+    attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+    let p2 = second_project(&n);
+    attach_with(&n.f.ctx, &p2, &DenyList::default(), false).unwrap();
+    record_attached(&mut n);
+    let kept = journal_of(&n.f, &n.f.project);
+    let lost = journal_of(&n.f, &p2);
+    std::fs::remove_file(n.f.ctx.journal_path(&lost.id)).unwrap();
+    let aside =
+        n.f.ctx
+            .root
+            .join(format!("attachment-{}.unreadable-1", lost.id));
+    std::fs::write(&aside, b"{ not json").unwrap();
+    let routes = removal_routes(&n.f.ctx.root);
+    assert_eq!(routes.restored, [plain(&n.f.project)]);
+    assert_eq!(routes.stripped, [plain(&p2)]);
+    assert_eq!(routes.set_aside_journals, [aside]);
+    assert_eq!(
+        saved_sddl_of(&n.f.ctx.root, &n.f.project),
+        Some(kept.original_sddl)
+    );
+    assert_eq!(saved_sddl_of(&n.f.ctx.root, &p2), None);
+}
+
+// ---------------------------------------------------------------------------------------
+// Objects the sandbox created with permissions only for itself: detach removes its entries,
+// the DACL is empty afterwards, and detach says so (informational, never a failure).
+// ---------------------------------------------------------------------------------------
+
+fn sandbox_only_sddl() -> String {
+    format!("D:P(A;;FA;;;{ACCOUNT})(A;;FA;;;{PACKAGE})(A;;FA;;;{WRITER})")
+}
+
+fn emptied_notes(report: &DetachReport) -> Vec<&String> {
+    report
+        .problems
+        .iter()
+        .filter(|p| p.contains("no permission entries") && !p.contains(" more objects"))
+        .collect()
+}
+
+/// A file as an object the sandbox made: `sddl` is put on it through a handle opened while the
+/// user still had access (the unelevated test process cannot open an object whose DACL names
+/// nobody but the sandbox; the elevated detach opens it with backup semantics).
+fn handle_with_dacl(path: &Path, sddl: &str) -> File {
+    std::fs::write(path, b"x").unwrap();
+    let file = open_object(path, true).unwrap();
+    let sd = super::super::descriptor(sddl).unwrap();
+    let written =
+        unsafe { SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0) };
+    assert_ne!(written, 0, "{sddl}: {}", std::io::Error::last_os_error());
+    file
+}
+
+#[test]
+fn an_object_left_with_no_permission_entries_is_reported_by_the_strip() {
+    let f = fixture();
+    let host = f.host.clone();
+    let dir = f.project.join("src");
+    // Only sandbox entries: nothing is kept, the owner can reset it.
+    let only = handle_with_dacl(&dir.join("only.txt"), &sandbox_only_sddl());
+    assert_eq!(
+        strip_with(&only, &f.ctx.sids, false).unwrap(),
+        (true, false, false, true)
+    );
+    assert!(trustees_of_handle(&only).is_empty());
+    // An entry for the user stays: not reported.
+    let kept = handle_with_dacl(
+        &dir.join("kept.txt"),
+        &format!("D:P(A;;FA;;;{host})(A;;FA;;;{ACCOUNT})"),
+    );
+    assert_eq!(
+        strip_with(&kept, &f.ctx.sids, false).unwrap(),
+        (true, false, false, false)
+    );
+    // Nothing of the sandbox: untouched, not reported.
+    let untouched = handle_with_dacl(&dir.join("untouched.txt"), &format!("D:P(A;;FA;;;{host})"));
+    assert_eq!(
+        strip_with(&untouched, &f.ctx.sids, false).unwrap(),
+        (false, false, false, false)
+    );
+    // Already empty and untouched by detach: not reported.
+    let empty = handle_with_dacl(&dir.join("empty.txt"), "D:P");
+    assert_eq!(
+        strip_with(&empty, &f.ctx.sids, false).unwrap(),
+        (false, false, false, false)
+    );
+    // A hard-linked file (shared descriptor): reported the same way.
+    let shared = handle_with_dacl(&dir.join("shared.txt"), &sandbox_only_sddl());
+    assert_eq!(
+        strip_sandbox_aces(&shared, &f.ctx.sids).unwrap(),
+        (true, Some(Emptied::Host))
+    );
+    let shared_kept = handle_with_dacl(
+        &dir.join("shared-kept.txt"),
+        &format!("D:P(A;;FA;;;{host})(A;;FA;;;{ACCOUNT})"),
+    );
+    assert_eq!(
+        strip_sandbox_aces(&shared_kept, &f.ctx.sids).unwrap(),
+        (true, None)
+    );
+}
+
+fn trustees_of_handle(file: &File) -> Vec<String> {
+    read_security(file)
+        .unwrap()
+        .aces
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|a| a.trustees.unwrap_or_default())
+        .collect()
+}
+
+#[test]
+fn a_link_left_with_no_permission_entries_is_counted_with_its_path() {
+    let f = fixture();
+    let target = f.project.join("src");
+    let link = f.project.join("lnk");
+    junction(&link, &target);
+    let file = open_object(&link, true).unwrap();
+    let sd = super::super::descriptor(&sandbox_only_sddl()).unwrap();
+    assert_ne!(
+        unsafe { SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0) },
+        0
+    );
+    let mut stats = WalkStats::default();
+    strip_link_object(
+        &link,
+        Path::new("lnk"),
+        &file,
+        &f.ctx.sids,
+        false,
+        false,
+        &mut stats,
+    )
+    .unwrap();
+    assert_eq!(stats.emptied, 1);
+    assert_eq!(stats.links_stripped, 1);
+    assert!(stats.emptied_notes[0].0.ends_with("lnk"), "{stats:?}");
+    assert_eq!(stats.emptied_notes[0].1, Emptied::Link);
+}
+
+#[test]
+fn the_emptied_objects_are_listed_with_the_icacls_command_and_the_rest_counted() {
+    let mut stats = WalkStats::default();
+    for i in 0..MAX_NOTES + 3 {
+        stats.emptied(
+            Path::new(&format!(r"\\?\C:\work\p1\sandbox-{i}.txt")),
+            Emptied::Host,
+        );
+    }
+    let mut report = DetachReport::default();
+    add_emptied_results(&mut report, &stats);
+    let notes = emptied_notes(&report);
+    assert_eq!(notes.len(), MAX_NOTES, "{:?}", report.problems);
+    assert_eq!(
+        notes[0].as_str(),
+        "C:\\work\\p1\\sandbox-0.txt: it had permissions only for the sandbox and now has no permission entries, so it cannot be opened (it can still be deleted). You own it: give it the folder's normal permissions (Explorer: Properties > Security > Advanced > Enable inheritance, or run icacls with /reset on that file in a terminal)"
+    );
+    assert!(
+        report.problems.iter().any(|p| p
+            .starts_with("3 more objects had permissions only for the sandbox")
+            && !p.contains("icacls \"")),
+        "{:?}",
+        report.problems
+    );
+    // No such object: no note.
+    let mut quiet = DetachReport::default();
+    add_emptied_results(&mut quiet, &WalkStats::default());
+    assert!(quiet.problems.is_empty());
+}
+
+#[test]
+fn detach_reports_nothing_for_objects_that_keep_an_entry_for_the_user() {
+    for journal_less in [false, true] {
+        let mut n = nested();
+        attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+        record_attached(&mut n);
+        let host = n.f.host.clone();
+        let kept = n.f.project.join("kept.txt");
+        let untouched = n.f.project.join("untouched.txt");
+        for file in [&kept, &untouched] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        set_dacl_sddl(&kept, &format!("D:P(A;;FA;;;{host})(A;;FA;;;{ACCOUNT})"));
+        set_dacl_sddl(&untouched, &format!("D:P(A;;FA;;;{host})"));
+        if journal_less {
+            std::fs::remove_file(n.f.ctx.journal_path(&only_journal(&n.f).id)).unwrap();
+        }
+        let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+        assert_eq!(report.journal_missing, journal_less);
+        assert!(emptied_notes(&report).is_empty(), "{:?}", report.problems);
+        assert!(!trustees_of(&kept).is_empty());
+        assert!(!trustees_of(&untouched).is_empty());
+    }
+}
+
+#[test]
+fn no_note_contains_a_command_with_a_path_chosen_by_the_sandbox() {
+    for name in [
+        "C:\\proj\\$(saps calc).txt",
+        "C:\\proj\\back`tick.txt",
+        "C:\\proj\\100%.txt",
+        "C:\\proj\\a;b.txt",
+        "C:\\proj\\q\u{201c}x\u{201d}.txt",
+        "C:\\proj\\bidi\u{202e}txt.exe",
+        "C:\\proj\\ctl\u{1b}[0m.txt",
+        "C:\\proj\\plain.txt",
+        "C:\\proj\\dot.",
+    ] {
+        for kind in [Emptied::Host, Emptied::Sandbox, Emptied::Link] {
+            let note = emptied_note(name, kind);
+            assert!(!note.contains("icacls \""), "{note}");
+            assert!(!note.contains("takeown /f"), "{note}");
+            assert!(!note.contains("/reset\""), "{note}");
+            assert!(!note.chars().any(|c| c.is_control()), "{note:?}");
+            // The path is data at the start of the note; the rest does not repeat it.
+            let advice = note.split_once(": ").unwrap().1;
+            assert!(!advice.contains("proj"), "{note}");
+        }
+    }
+    // The host advice is generic; the sandbox-owned one needs an elevated terminal; neither says
+    // that nobody can delete the object.
+    let host = emptied_note("C:\\p\\a.txt", Emptied::Host);
+    assert!(
+        host.contains("You own it") && host.contains("Enable inheritance"),
+        "{host}"
+    );
+    let owned = emptied_note("C:\\p\\a.txt", Emptied::Sandbox);
+    assert!(
+        owned.contains("elevated terminal") && !owned.contains("You own it"),
+        "{owned}"
+    );
+    for kind in [Emptied::Host, Emptied::Sandbox, Emptied::Link] {
+        assert!(!emptied_note("C:\\p\\a.txt", kind).contains("nobody can delete"));
+    }
+}
+
+#[test]
+fn a_link_gets_no_reset_advice_whoever_owns_it() {
+    let link = emptied_note("C:\\p\\out", Emptied::Link);
+    assert!(link.contains("a link created by the sandbox"), "{link}");
+    assert!(link.contains("do not reset it"), "{link}");
+    assert!(link.contains("delete the link"), "{link}");
+    for word in ["icacls", "takeown", "Enable inheritance", "You own it"] {
+        assert!(!link.contains(word), "{link}");
+    }
+}
+
+#[test]
+fn names_that_most_windows_tools_misread_are_flagged() {
+    for (path, odd) in [
+        ("C:\\p\\name.", true),
+        ("C:\\p\\name ", true),
+        ("C:\\p\\...", true),
+        ("C:\\p\\ . ", true),
+        ("C:\\p\\name.txt", false),
+        ("C:\\p\\.gitignore", false),
+        ("C:\\p\\dir.d\\file", false),
+        ("C:\\p\\dir.\\file", false),
+        ("C:\\p\\name.\\", true),
+        ("", false),
+    ] {
+        assert_eq!(odd_final_name(path), odd, "{path:?}");
+        let note = emptied_note(path, Emptied::Host);
+        assert_eq!(
+            note.contains("its name ends with a dot or a space, which most Windows tools ignore"),
+            odd,
+            "{note}"
+        );
+    }
+}
+
+#[test]
+fn only_an_allow_entry_for_the_object_itself_counts_as_access() {
+    let host = "S-1-5-21-1-2-3-1000";
+    let allow = Ace::new(0, 0, 0x1f01ff, host).unwrap();
+    let inherit_only = Ace::new(0, 0x08 | 0x03, 0x1f01ff, host).unwrap();
+    let deny = Ace::new(DENY_ACE, 0, 0x1, host).unwrap();
+    assert!(!grants_access_to_itself(&[]));
+    assert!(!grants_access_to_itself(std::slice::from_ref(&deny)));
+    assert!(!grants_access_to_itself(&[
+        inherit_only.clone(),
+        deny.clone()
+    ]));
+    assert!(grants_access_to_itself(&[deny, inherit_only, allow]));
+    // A zero access mask grants nothing.
+    let zero = Ace::new(0, 0, 0, host).unwrap();
+    assert!(!grants_access_to_itself(&[zero]));
+    // CREATOR OWNER and CREATOR GROUP never apply to the object they sit on.
+    for placeholder in ["S-1-3-0", "S-1-3-1"] {
+        let ace = Ace::new(0, 0, 0x1f01ff, placeholder).unwrap();
+        assert!(!grants_access_to_itself(&[ace]), "{placeholder}");
+    }
+    // OWNER RIGHTS still counts (conservative), like any ordinary trustee.
+    let owner_rights = Ace::new(0, 0, 0x1f01ff, "S-1-3-4").unwrap();
+    assert!(grants_access_to_itself(&[owner_rights]));
+    let everyone = Ace::new(0, 0, 0x1, "S-1-1-0").unwrap();
+    assert!(grants_access_to_itself(&[everyone]));
+}
+
+#[test]
+fn the_owner_decides_between_the_two_notes() {
+    let host = "S-1-5-21-1-2-3-1000";
+    let sids = sids(host);
+    let deny = Ace::new(DENY_ACE, 0, 0x1, host).unwrap();
+    let allow = Ace::new(0, 0, 0x1f01ff, host).unwrap();
+    // Host-owned: the user can reset it. Sandbox-owned (a shared descriptor is never reowned):
+    // the user cannot.
+    assert_eq!(emptied_outcome(&[], host, &sids), Some(Emptied::Host));
+    assert_eq!(
+        emptied_outcome(&[deny], ACCOUNT, &sids),
+        Some(Emptied::Sandbox)
+    );
+    assert_eq!(emptied_outcome(&[], PACKAGE, &sids), Some(Emptied::Sandbox));
+    assert_eq!(emptied_outcome(&[], WRITER, &sids), Some(Emptied::Sandbox));
+    assert_eq!(emptied_outcome(&[allow], ACCOUNT, &sids), None);
+}
+
+#[test]
+fn a_shared_object_owned_by_a_sandbox_principal_is_reported_as_sandbox_owned() {
+    let mut stats = WalkStats::default();
+    stats.emptied(Path::new(r"C:\work\a.txt"), Emptied::Sandbox);
+    stats.emptied(Path::new(r"C:\work\b.txt"), Emptied::Host);
+    stats.emptied(Path::new(r"C:\work\c"), Emptied::Link);
+    let mut report = DetachReport::default();
+    add_emptied_results(&mut report, &stats);
+    assert!(
+        report.problems[0].contains("still owned by the sandbox account"),
+        "{:?}",
+        report.problems
+    );
+    assert!(!report.problems[0].contains("You own it"));
+    assert!(
+        report.problems[1].contains("You own it"),
+        "{:?}",
+        report.problems
+    );
+    assert!(
+        report.problems[2].contains("do not reset it"),
+        "{:?}",
+        report.problems
+    );
+}
+
+// The walk-level positive case. An unelevated test process cannot open an object whose DACL
+// names only a principal outside its token, so the "sandbox" account of this fixture is the
+// token's own LOCAL group (S-1-2-0): a file whose only entry is for it can be opened by the
+// production walk (Full control includes WRITE_DAC and WRITE_OWNER), detach strips the entry
+// and must say that nobody can open the file now.
+const IN_TOKEN: &str = "S-1-2-0";
+
+/// A handle that asks for READ_CONTROL only.
+fn read_control_only(path: &Path) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+fn detach_lists_objects_left_with_no_permission_entries_on_both_routes() {
+    for journal_less in [false, true] {
+        let mut n = nested();
+        attach_with(&n.f.ctx, &n.f.project, &DenyList::default(), false).unwrap();
+        record_attached(&mut n);
+        let only = n.f.project.join("only.txt");
+        let kept = n.f.project.join("kept.txt");
+        for file in [&only, &kept] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        set_dacl_sddl(&only, &format!("D:P(A;;FA;;;{IN_TOKEN})"));
+        set_dacl_sddl(
+            &kept,
+            &format!("D:P(A;;FA;;;{IN_TOKEN})(A;;FA;;;{})", n.f.host),
+        );
+        let reader = read_control_only(&only);
+        // The sandbox account of this detach is the in-token group (a full attach with it would
+        // deny the test process itself).
+        let mut journal = only_journal(&n.f);
+        if journal_less {
+            std::fs::remove_file(n.f.ctx.journal_path(&journal.id)).unwrap();
+        } else {
+            journal.account_sid = IN_TOKEN.into();
+            n.f.ctx.write_journal(&journal).unwrap();
+        }
+        n.f.ctx.sids.account = IN_TOKEN.into();
+        let report = detach_with(&n.f.ctx, &n.f.project).unwrap();
+        assert_eq!(report.journal_missing, journal_less);
+        let notes = emptied_notes(&report);
+        assert_eq!(notes.len(), 1, "{:?}", report.problems);
+        let note = notes[0];
+        assert!(note.contains("only.txt: it had permissions only"), "{note}");
+        assert!(!note.contains("icacls \""), "{note}");
+        assert!(!note.contains(r"\\?\"), "{note}");
+        // Nobody can open it now; the handle taken before detach still reads its descriptor.
+        assert!(trustees_of_handle(&reader).is_empty());
+        // The file that keeps the user's entry is not listed.
+        assert_eq!(trustees_of(&kept).len(), 1);
+    }
 }

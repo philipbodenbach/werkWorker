@@ -266,6 +266,36 @@ pub fn plan(
     (grants, warnings)
 }
 
+/// For a repeated attach: the parents it would really write (read-only), that is the planned
+/// grants where an entry of a planned principal is not in place, and a warning for each parent
+/// that cannot be read. A parent whose permissions cannot be read now is listed too, because
+/// the elevated step may still need to change it.
+pub fn pending(
+    ctx: &Context,
+    folder: &Path,
+    own_id: &str,
+    recorded: &[AncestorGrant],
+) -> (Vec<PathBuf>, Vec<String>) {
+    let (planned, warnings) = plan(ctx, folder, own_id, recorded, false);
+    let due = planned
+        .into_iter()
+        .filter(|grant| {
+            open_checked(&grant.path, false)
+                .and_then(|opened| read_security(&opened.file))
+                .map_or(true, |security| {
+                    security.aces.is_some_and(|aces| {
+                        grant
+                            .sids
+                            .iter()
+                            .any(|sid| !aces.iter().any(|a| is_our_entry(a, sid)))
+                    })
+                })
+        })
+        .map(|grant| grant.path)
+        .collect();
+    (due, warnings)
+}
+
 fn is_our_entry(ace: &Ace, sid: &str) -> bool {
     ace.kind == 0 && ace.flags == 0 && ace.mask == ANCESTOR_RIGHTS && ace.sid == sid
 }
@@ -273,24 +303,33 @@ fn is_our_entry(ace: &Ace, sid: &str) -> bool {
 /// Adds the recorded entries (idempotent). Returns the grants that are now in place and a
 /// warning for each ancestor that could not be changed; those are dropped from the record.
 pub fn apply(grants: &[AncestorGrant]) -> (Vec<AncestorGrant>, Vec<String>) {
-    let (mut applied, mut warnings) = (Vec::new(), Vec::new());
+    let (applied, _, warnings) = apply_reporting(grants);
+    (applied, warnings)
+}
+
+/// [`apply`], plus the grants (and principals) that really needed a write.
+pub fn apply_reporting(
+    grants: &[AncestorGrant],
+) -> (Vec<AncestorGrant>, Vec<AncestorGrant>, Vec<String>) {
+    let (mut applied, mut written, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
     for grant in grants {
-        let outcome = (|| -> Result<()> {
+        let outcome = (|| -> Result<Vec<String>> {
             let opened = open_checked(&grant.path, true)?;
             if (opened.volume_serial, &opened.file_id) != (grant.volume_serial, &grant.file_id) {
                 return Err(refuse("it was replaced or moved since it was planned"));
             }
             let security = read_security(&opened.file)?;
             let Some(mut aces) = security.aces.clone() else {
-                return Ok(());
+                return Ok(Vec::new());
             };
-            let before = aces.len();
+            let mut added = Vec::new();
             for sid in &grant.sids {
                 if !aces.iter().any(|a| is_our_entry(a, sid)) {
                     insert_explicit_allow(&mut aces, Ace::new(0, 0, ANCESTOR_RIGHTS, sid)?);
+                    added.push(sid.clone());
                 }
             }
-            if aces.len() != before {
+            if !added.is_empty() {
                 write_dacl(
                     &opened.file,
                     &aces,
@@ -299,10 +338,18 @@ pub fn apply(grants: &[AncestorGrant]) -> (Vec<AncestorGrant>, Vec<String>) {
                     None,
                 )?;
             }
-            Ok(())
+            Ok(added)
         })();
         match outcome {
-            Ok(()) => applied.push(grant.clone()),
+            Ok(added) => {
+                applied.push(grant.clone());
+                if !added.is_empty() {
+                    written.push(AncestorGrant {
+                        sids: added,
+                        ..grant.clone()
+                    });
+                }
+            }
             Err(error) => warnings.push(format!(
                 "{}: parent folder entry not added, git may not work inside the attached folder ({})",
                 grant.path.display(),
@@ -310,7 +357,7 @@ pub fn apply(grants: &[AncestorGrant]) -> (Vec<AncestorGrant>, Vec<String>) {
             )),
         }
     }
-    (applied, warnings)
+    (applied, written, warnings)
 }
 
 /// What detaching one attachment did to the parent folders.
@@ -320,6 +367,9 @@ pub struct Removal {
     /// Entries another attachment of the provisioning still records: left in place.
     pub kept: Vec<PathBuf>,
     pub problems: Vec<String>,
+    /// `remove_orphan` only: why the entry could not be removed from a parent, one per parent
+    /// (not repeated in `problems`).
+    pub failed: Vec<String>,
 }
 
 /// Removes exactly the entries this attachment added, except those another attachment still
@@ -404,6 +454,154 @@ pub fn remove(ctx: &Context, journal: &AttachJournal) -> Removal {
         }
     }
     report
+}
+
+/// Detaching an attachment whose journal is gone: nothing records which parents it changed, so
+/// the metadata-only entries of the two principals are taken from every parent in scope
+/// unless another attachment's journal records that parent. When a journal of another
+/// attachment cannot be read it cannot vouch either way, so every parent is left and named.
+/// What is due is decided from a read-only look: only a parent with an entry that really goes
+/// is opened for writing, and a link or a file at a parent position (the folder that got the
+/// entry was replaced) carries nothing of the sandbox's and is only noted.
+pub fn remove_orphan(ctx: &Context, folder: &Path, own_id: &str) -> Removal {
+    let mut report = Removal::default();
+    let unreadable = std::fs::read_dir(&ctx.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("attachment-")
+                && name.ends_with(".json")
+                && name != journal_name(own_id)
+                && read_journal_file(&e.path()).is_err()
+        })
+        .count();
+    let others = recorded_by_others(ctx, own_id);
+    for path in ancestor_dirs(folder) {
+        if !in_scope(&path, &ctx.ancestors) {
+            continue;
+        }
+        match orphan_parent(ctx, &path, &others, unreadable > 0) {
+            Ok(OrphanParent { changed, left }) => {
+                if changed {
+                    report.removed.push(path.clone());
+                }
+                if left {
+                    report.kept.push(path);
+                }
+            }
+            Err(OrphanFailure::Gone) => {}
+            Err(OrphanFailure::Replaced) => report.problems.push(format!(
+                "{} is no longer a plain folder (a link or a file); it carries no parent folder entry of the sandbox and was not changed",
+                path.display()
+            )),
+            Err(OrphanFailure::Failed(error)) => report.failed.push(format!(
+                "{}: the parent folder entry could not be removed ({})",
+                path.display(),
+                error.message
+            )),
+        }
+    }
+    if unreadable > 0 {
+        report.problems.push(format!(
+            "{unreadable} other attachment journal(s) cannot be read, so parent folder entries that may be shared were left in place"
+        ));
+    }
+    report
+}
+
+struct OrphanParent {
+    changed: bool,
+    left: bool,
+}
+
+enum OrphanFailure {
+    /// The parent no longer exists: nothing to remove.
+    Gone,
+    /// A link or a non-directory at the parent position.
+    Replaced,
+    Failed(WorkerError),
+}
+
+fn orphan_parent(
+    ctx: &Context,
+    path: &Path,
+    others: &[(u64, String, String)],
+    unreadable: bool,
+) -> std::result::Result<OrphanParent, OrphanFailure> {
+    let failed = |error: WorkerError| {
+        if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            OrphanFailure::Gone
+        } else {
+            OrphanFailure::Failed(error)
+        }
+    };
+    // Read-only first: what is due is decided here, so a parent without an entry that goes
+    // (none of ours, or one another journal vouches for) needs no write access at all.
+    let peek = open_ancestor(path, false).map_err(failed)?;
+    let metadata = peek.metadata().map_err(|e| failed(WorkerError::from(e)))?;
+    if !metadata.is_dir() || is_link(metadata.file_attributes()) {
+        return Err(OrphanFailure::Replaced);
+    }
+    let identity_of_peek = identity(&peek).map_err(failed)?;
+    let aces = read_security(&peek)
+        .map_err(failed)?
+        .aces
+        .unwrap_or_default();
+    let (mut due, mut left) = (Vec::new(), false);
+    for sid in [&ctx.sids.account, &ctx.sids.package] {
+        if !aces.iter().any(|a| is_our_entry(a, sid)) {
+            continue;
+        }
+        let vouched = others
+            .iter()
+            .any(|(s, f, o)| (*s, f) == (identity_of_peek.0, &identity_of_peek.1) && o == sid);
+        if vouched || unreadable {
+            left = true;
+        } else {
+            due.push(sid.clone());
+        }
+    }
+    drop(peek);
+    if due.is_empty() {
+        return Ok(OrphanParent {
+            changed: false,
+            left,
+        });
+    }
+    let opened = open_checked(path, true).map_err(failed)?;
+    if (opened.volume_serial, &opened.file_id) != (identity_of_peek.0, &identity_of_peek.1) {
+        return Err(OrphanFailure::Failed(refuse(
+            "it was replaced while it was being handled; repeat the command",
+        )));
+    }
+    let security = read_security(&opened.file).map_err(OrphanFailure::Failed)?;
+    let Some(mut aces) = security.aces.clone() else {
+        return Ok(OrphanParent {
+            changed: false,
+            left,
+        });
+    };
+    let mut changed = false;
+    for sid in &due {
+        if let Some(at) = aces.iter().position(|a| is_our_entry(a, sid)) {
+            aces.remove(at);
+            changed = true;
+        }
+    }
+    if changed {
+        write_dacl(
+            &opened.file,
+            &aces,
+            security.control,
+            security.revision,
+            None,
+        )
+        .map_err(OrphanFailure::Failed)?;
+    }
+    Ok(OrphanParent { changed, left })
 }
 
 #[cfg(test)]

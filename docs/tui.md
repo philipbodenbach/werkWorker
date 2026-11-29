@@ -239,7 +239,7 @@ panel, a progress gauge with elapsed time and a live-output panel.
 | Setup 3 Administrator | one row per step (account, toolchain copy i/n, network filters, verify), spinner, bar |
 | Setup 4 Self-check | doctor summary: green ready, amber needs attention |
 | Setup 5 Done | next steps, `ww --workspace "<workspace>"` |
-| Remove | what will be removed; the workspace checkbox starts unticked (kept); progress; report |
+| Remove | what will be removed; the workspace checkbox starts unticked (kept); one row per attached folder with how it is detached (permissions restored, or only the sandbox's entries removed when its journal is missing) and what happens if a detach fails (`--keep-unrestorable-attachments`); progress; report |
 | Status | read-only facts; `r` checks again, `q` quits |
 
 Keys: arrows, PgUp/PgDn, Home/End select; Tab moves between the folder fields; Space

@@ -958,6 +958,7 @@ fn protect(
                 inherit_deny(file, is_dir, mask, sids, stats)
             },
             None,
+            None,
         );
         for (found, label) in unopened.into_inner() {
             behind.push(found);

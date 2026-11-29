@@ -243,7 +243,7 @@ outbound-only datagram to a truly external address whose reply is blocked cannot
 the probe. The probe is a canary; the fence itself is the WFP filter set, which every launch
 verifies exactly against the manifest. The host decoys observe outbound UDP directly for loopback
 and the host's own address. Network schema 11 (filters identical to schema 10) carries the probe
-that does this (schema 15 since the git settings and crash mode below); provisionings of schema 10 are refused
+that does this (schema 18 since the git settings, crash mode, proxy auth method and single-process mode below); provisionings of schema 10 are refused
 with `sandbox_reprovision_required` and must be re-created.
 
 ### Git in an attached folder (parent entries, payload git settings)
@@ -261,7 +261,18 @@ the attach preview before the administrator prompt, recorded in the journal befo
 and removed on detach (also by `ww sandbox remove`) unless another attachment still records it.
 Nothing else on a parent changes: the entry is written through a handle on the exact directory
 (never propagated to children) after its identity was checked, and the original DACL comes back
-byte for byte.
+byte for byte. A parent that could not be changed only costs a warning; running `ww sandbox attach` again
+on the already attached folder retries exactly the missing entries (journalled first, like the first
+attach) and changes nothing else; with nothing missing it reports that nothing was changed.
+
+Objects the sandbox created with permissions only for itself are handed back with no permission
+entries (they cannot be opened, but can be deleted): detach lists each one, showing the path only
+as sanitized data (the name is chosen by the sandbox, so no note contains a command with a path),
+with generic advice to give it the folder's normal permissions, and does not re-inherit from a
+parent that may still carry sandbox entries. An object the sandbox account still owns (a
+hard-linked file) is listed with the note that taking ownership needs an elevated terminal. A
+junction or symbolic link gets no reset advice (permission tools would act on its target): review
+it and delete it if it is not needed.
 
 The host also passes the payload one `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`
 list (never a config file the payload could write): `credential.helper` empty (the copied Git's
@@ -269,10 +280,12 @@ system config would otherwise start `git credential-manager` as an msys shell, w
 the sandbox: an AppContainer may not create objects in the global namespace, so no msys `sh` or
 `bash` runs there), for an attached workspace `safe.directory` = that folder and that folder `/*`
 (not `*`, not other folders; the host-owned repository would otherwise be "dubious ownership"),
-and with the network option `http.sslBackend=openssl`. The runner accepts exactly this shape.
-`.git` stays write-denied for the sandbox; `safe.directory` only lets git read it. Schemas 14 and
-15 (the current ones) carry the runner that accepts these keys; provisionings of schema 8, 11, 12 and 13 are refused with
-`sandbox_reprovision_required` and must be re-created.
+and with the network option `http.sslBackend=openssl` and `http.proxyAuthMethod=basic`. The runner accepts exactly this shape.
+`.git` stays write-denied for the sandbox; `safe.directory` only lets git read it. Schemas 17 and
+18 (the current ones: 17 without, 18 with the network option) carry the runner that accepts these keys; every provisioning of an older schema (5 to 16) is refused with
+`sandbox_reprovision_required`, each with the reason of its own schema (filters that did not cover the app
+container, a proxy permit that never matched, a network self-check that misread blocked UDP, a runner that cannot pass git
+settings, a runner whose crash opens an error dialog, (schema 15) a runner that rejects `http.proxyAuthMethod`, or (schemas 14 and 16) a runner whose single-process mode blocked the payload's console host), and must be re-created; only the removal tools still read them.
 
 Known limits: AppContainer processes may not create objects in `\BaseNamedObjects`, so msys
 (Git for Windows) `sh.exe` and `bash.exe` fail to start in the sandbox (`NtCreateDirectoryObject`,
@@ -398,7 +411,8 @@ alone, on a machine with a JIT debugger registered (`AeDebug`), the live test st
 box. No breakaway flag is added.
 
 Because the runner is copied into the provisioning at setup, provisionings of schema 12 and 13
-(runner without the mode) are refused with `sandbox_reprovision_required`; schemas 14 and 15 carry
+(runner without the mode) are refused with `sandbox_reprovision_required`; schemas 14 and 16 carry
+that runner but are refused as well (see "Payload console"); schemas 17 and 18 carry
 the new runner (which also gives the payload its own hidden console, see "Payload console" below).
 
 Residual risk: a payload can clear its own error mode (`SetErrorMode(0)`) and then crash on
@@ -423,13 +437,57 @@ redirection arrives in the captured stdout.
 Where it lives: the console window is created on the payload's private, noninteractive desktop
 only and hidden, so it never appears on the user's desktop. The console host (`conhost.exe`) that
 serves it is started inside the run's Job under the payload's token (the live cell `console-host`
-checks this) and is a Job member like any other process: it counts against the process limit (one
-slot, next to the trusted runner), the Job's kill-on-close and the cleanup confirmation end it,
-and the smallest valid limit is three (runner, payload, console host). At exactly three the
-payload may not create any child; every larger limit leaves `limit - 3` processes for
+checks this) and is a full Job member: it is under the Job's memory, CPU-time and UI limits, and
+the Job's kill-on-close and the cleanup confirmation end it. The process limit does not refuse the
+console host that the system starts for a console; the host is still included in the Job's
+`ActiveProcesses` accounting. The limit's creation gate refuses the trusted runner's and the payload's own process creations.
+Every console a member opens adds at most one host, so the live members are at most twice the
+limit. The smallest valid limit is three (the runner and the payload root, with the leaf Job
+below). At exactly three the payload may not create any child, because the host binds its root,
+while it is still suspended, to a one-process leaf Job (`ActiveProcessLimit` 1, verified before
+the payload is resumed) that refuses further programs. This is a resource limit, not a
+confinement boundary: the system-started console host is exempt from the Job's `ActiveProcessLimit`
+creation gate (not from its accounting). Measured (Windows 11 26200, limit 3, below): the payload
+cannot obtain that exemption for an image it creates itself. The live cell `console-exemption`
+(`NATIVE_TREE_CONSOLE_EXEMPTION_OK`) measures this at limit 3: from inside the sandbox it attempts to
+start `conhost.exe` directly (headless and plain, with and without `CREATE_NEW_CONSOLE`), a renamed byte
+copy of it, the payload's own code and the system bytes under the name `conhost.exe` outside
+System32, two ConPTYs with a client, and it attempts a write to `HKCU\Console\%%Startup`. After each
+attempt the host records every Job member (pid, parent, image, whether it is a system console host)
+next to the Job's `ActiveProcesses`. It asserts only the invariant: every process the payload tree
+started is provably a Job member, at limit 3 no process of a non-console-host image runs beyond the
+runner and the payload root (the one-process leaf Job leaves no room, so such a process would be an
+exemption for a foreign image), the Job's accounting covers every gated member, and nothing
+survives the cell; which attempt succeeds, and which image is exempt, is evidence in the run log
+(`NATIVE_TREE_CONSOLE_EXEMPTION_STEP`). Measured (Windows 11 26200, limit 3, 15 steps): the Job
+had three members, the runner, the payload and the `C:\Windows\System32\conhost.exe` that the system
+started for the payload's own console, and its `ActiveProcesses` was 3, so the host is counted
+although the payload's leaf Job refuses every other process. Every process creation the payload
+attempted failed with Win32 error 1816 (`ERROR_NOT_ENOUGH_QUOTA`), with and without
+`CREATE_NEW_CONSOLE`: the System32 `conhost.exe` directly, a byte copy under another name, the
+payload's own executable named `conhost.exe`, and the System32 bytes named `conhost.exe` outside
+System32. So the exemption is not granted by image name, bytes or path to a process the payload
+creates itself. `CreatePseudoConsole` failed with `0x80070718` (1816), so ConPTY is gated too;
+`RegCreateKeyExW` on `HKCU\Console\%%Startup` returned 5 (access denied); the cells `console-alloc`
+(`AllocConsole`, error 5) and `console-child` (error 1816) agree. No process ran outside the Job,
+no new `OpenConsole.exe` or `WindowsTerminal.exe` appeared, and nothing survived. Not measured:
+larger limits, where the payload may start up to `limit - 2` processes anyway and each console a
+member owns adds at most one host, and the kernel's internal criterion for the system-started host.
+The detection follows the payload's own lineage and its
+reports; a process started through a broker (COM/DCOM, for example a default-terminal handoff) has a
+service as parent and is only listed as evidence (new `OpenConsole.exe` or `WindowsTerminal.exe`
+processes that are not Job members). Such a process would still run with
+the same token, AppContainer, Job (memory, CPU time, UI limits, kill-on-close) and WFP filters. At
+limit 3 the one-process Job is created, bound and verified by the host; the runner cannot observe
+it.
+The runner sets no child-process restriction (`PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`) at any
+limit: that restriction also blocks the start of the payload's own console host, and the payload
+died in DLL initialisation (`0xC0000142`). Every larger limit leaves `limit - 2` processes for
 descendants. The creation flags never include `CREATE_DEFAULT_ERROR_MODE`, so the silent error
-mode of the previous section is still inherited. Schemas 14 and 15 carry this runner; older
-provisionings are refused as described there.
+mode of the previous section is still inherited. Schemas 17 and 18 carry this runner; older
+provisionings (schemas 14 and 16 are the "runner whose single-process mode blocked the payload's
+console host") are refused as described there, and the user re-provisions with `ww sandbox remove`,
+then `ww sandbox setup` (`--network` for the network option) and attaches the folders again.
 
 ## Win32k decision
 

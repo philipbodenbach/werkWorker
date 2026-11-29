@@ -672,6 +672,7 @@ DIAGNOSTIC_CELL_MARKERS = {
     "console-git": "NATIVE_TREE_CONSOLE_GIT_OK",
     "console-child": "NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK",
     "console-host": "NATIVE_TREE_CONSOLE_HOST_OK",
+    "console-exemption": "NATIVE_TREE_CONSOLE_EXEMPTION_OK",
     "crash": "NATIVE_TREE_CRASH_SILENT_OK",
 }
 
@@ -693,7 +694,7 @@ def required_markers(diagnostic, networked):
         "NATIVE_TREE_CONSOLE_BUDGET_OK console-alloc",
         "NATIVE_TREE_CONSOLE_BUDGET_OK console-child",
         "NATIVE_TREE_CONSOLE_GIT_OK", "NATIVE_TREE_CONSOLE_CHILD_OUTPUT_OK",
-        "NATIVE_TREE_CONSOLE_HOST_OK",
+        "NATIVE_TREE_CONSOLE_HOST_OK", "NATIVE_TREE_CONSOLE_EXEMPTION_OK",
         "NATIVE_TREE_UI_BOUNDARIES_OK", "NATIVE_TREE_DNS_BROKER_DENIED_OK",
         "NATIVE_TREE_THREAD_IDENTITY_NETWORK_MATRIX_OK",
         "NATIVE_TREE_HOST_LOGON_SID_BOUNDARY_OK",
@@ -1192,7 +1193,7 @@ def main():
     parser.add_argument("--installed-bin", type=Path)
     parser.add_argument("--rust-probe", type=Path, help="Original acceptance probe, verified by SHA-256")
     parser.add_argument("--bind-address", help="Explicit assigned non-loopback IPv4 address for the controlled witness")
-    parser.add_argument("--diagnostic", choices=["boundaries", "inbound", "resources", "output", "cargo", "console", "console-git", "console-child", "console-host", "ui", "crash", "dns", "network-token", "network-loopback"])
+    parser.add_argument("--diagnostic", choices=["boundaries", "inbound", "resources", "output", "cargo", "console", "console-git", "console-child", "console-host", "console-exemption", "ui", "crash", "dns", "network-token", "network-loopback"])
     args = parser.parse_args()
     args.source = args.source.resolve(strict=True)
     args.manifest = args.manifest.resolve(strict=True)

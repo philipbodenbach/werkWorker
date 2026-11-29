@@ -177,6 +177,7 @@ fn status(healthy: bool) -> Status {
         workspace: Some(PathBuf::from(r"C:\w")),
         workspace_stats: TreeStats::default(),
         receipt_present: false,
+        run_active: None,
         config_path: Some(PathBuf::from(r"C:\cfg.json")),
         config_error: None,
     }
@@ -861,6 +862,34 @@ fn remove_review_escape_quits_without_elevating_and_failure_leaves_with_an_error
     assert!(quit_of(wizard.update(key(KeyCode::Enter))).failed);
 }
 
+#[test]
+fn declined_administrator_prompt_names_the_cancelled_action_in_every_wizard() {
+    let declined = || WorkerError::new("sandbox_setup_cancelled", "declined");
+    let (_dir, plan) = remove_plan();
+    let mut wizard = RemoveWizard::new(plan, PathBuf::from("x.exe"));
+    wizard.update(key(KeyCode::Enter));
+    wizard.update(key(KeyCode::Enter));
+    wizard.update(Msg::AdminDone(Err(declined())));
+    assert_eq!(wizard.step, RemoveStep::Failed);
+    let screen = render(&mut wizard, 120, 30);
+    assert!(
+        screen.contains("ww sandbox remove") && !screen.contains("ww sandbox setup"),
+        "{screen}"
+    );
+    for (attach, command) in [(true, "ww sandbox attach"), (false, "ww sandbox detach")] {
+        let mut wizard = FolderWizard::new(folder_plan(attach));
+        wizard.update(key(KeyCode::Enter));
+        wizard.update(key(KeyCode::Char('y')));
+        wizard.update(Msg::AdminDone(Err(declined())));
+        assert_eq!(wizard.step, FolderStep::Failed);
+        let screen = render(&mut wizard, 120, 30);
+        assert!(
+            screen.contains(command) && !screen.contains("ww sandbox setup"),
+            "{screen}"
+        );
+    }
+}
+
 // ----- status ---------------------------------------------------------------------------
 
 #[test]
@@ -959,6 +988,80 @@ fn folder_plan(attach: bool) -> FolderPlan {
         state: attach.then_some(String::new()).or(Some("attached".into())),
         ..FolderPlan::default()
     }
+}
+
+#[test]
+fn an_already_attached_folder_says_so_instead_of_listing_a_fresh_attach() {
+    let mut plan = folder_plan(true);
+    plan.already_attached = true;
+    plan.directories = 0;
+    plan.files = 0;
+    plan.links = 0;
+    plan.deny.clear();
+    plan.git_dirty = None;
+    plan.warnings.clear();
+    let mut wizard = FolderWizard::new(plan);
+    let wide = render(&mut wizard, 140, 30);
+    for needle in [
+        "Already attached",
+        "only missing parent-folder entries are retried",
+        "Parent folders",
+        r"C:\Users\me\code",
+    ] {
+        assert!(wide.contains(needle), "missing {needle}\n{wide}");
+    }
+    for absent in ["0 files", "Write-denied", "Secret files", "Low integrity"] {
+        assert!(!wide.contains(absent), "unexpected {absent}\n{wide}");
+    }
+    assert!(wizard.update(key(KeyCode::Enter)).is_empty());
+    let modal = render(&mut wizard, 140, 30);
+    assert!(modal.contains("is already attached"), "{modal}");
+    assert!(!modal.contains("Can modify and delete"), "{modal}");
+}
+
+#[test]
+fn a_journal_less_detach_says_the_permissions_cannot_be_restored() {
+    let mut plan = folder_plan(false);
+    plan.journal_less = Some("unreadable".into());
+    let mut wizard = FolderWizard::new(plan);
+    let wide = render(&mut wizard, 160, 30);
+    assert!(wide.contains("Will be removed"), "{wide}");
+    assert!(wide.contains("cannot be restored"), "{wide}");
+    assert!(!wide.contains("exactly its original permissions"), "{wide}");
+    assert!(wizard.update(key(KeyCode::Enter)).is_empty());
+    let modal = render(&mut wizard, 160, 30);
+    assert!(modal.contains("cannot be restored"), "{modal}");
+}
+
+#[test]
+fn a_journal_less_detach_names_the_journal_file_like_the_cli_preview() {
+    let file = PathBuf::from(r"C:\r\attachment-0123456789ab.json");
+    for (reason, note) in [
+        ("unreadable", "unreadable-<time>"),
+        ("missing", "it is missing"),
+    ] {
+        let mut plan = folder_plan(false);
+        plan.journal_less = Some(reason.into());
+        plan.journal_file = Some(file.clone());
+        let mut wizard = FolderWizard::new(plan);
+        let rows = wizard.rows();
+        let row = rows
+            .iter()
+            .find(|r| r.0 == "Journal file")
+            .unwrap_or_else(|| panic!("{reason}: {rows:?}"));
+        assert_eq!(row.1, file.display().to_string());
+        assert!(row.2.contains(note), "{reason}: {}", row.2);
+        let wide = render(&mut wizard, 200, 40);
+        assert!(wide.contains("Journal file"), "{wide}");
+        assert!(wide.contains(r"attachment-0123456789ab.json"), "{wide}");
+        // The confirmation names it too.
+        assert!(wizard.update(key(KeyCode::Enter)).is_empty());
+        let modal = render(&mut wizard, 200, 40);
+        assert!(modal.contains("attachment-0123456789ab.json"), "{modal}");
+    }
+    // A normal detach (journal readable) has no such row.
+    let wizard = FolderWizard::new(folder_plan(false));
+    assert!(wizard.rows().iter().all(|r| r.0 != "Journal file"));
 }
 
 #[test]
@@ -1075,5 +1178,85 @@ fn detach_wizard_and_failures_never_claim_success() {
     let stop = running.update(ctrl('c'));
     assert!(
         matches!(stop.first(), Some(Effect::Quit(q)) if q.message.as_deref().is_some_and(|m| m.contains("keeps running")))
+    );
+}
+
+#[test]
+fn an_active_run_is_not_shown_as_a_crash_and_blocks_the_review_with_a_note() {
+    // Status screen: the receipt of a running sandbox is healthy and carries no advice.
+    let mut running = status(true);
+    running.receipt_present = true;
+    running.run_active = Some(true);
+    let mut view = StatusView::new();
+    view.update(Msg::StatusRead(Box::new(running)));
+    let screen = render(&mut view, 140, 30);
+    assert!(screen.contains("Provisioned and verified"), "{screen}");
+    assert!(!screen.contains("needs attention"), "{screen}");
+    assert!(!screen.contains("sandbox remove"), "{screen}");
+    let mut crashed = status(true);
+    crashed.receipt_present = true;
+    crashed.run_active = Some(false);
+    view.update(Msg::StatusRead(Box::new(crashed)));
+    let screen = render(&mut view, 140, 30);
+    assert!(screen.contains("needs attention"), "{screen}");
+    // Review screens name the refusal while a run is active.
+    let mut plan = folder_plan(false);
+    plan.run_active = Some(true);
+    let rows = FolderWizard::new(plan).rows();
+    assert!(
+        rows.iter()
+            .any(|row| row.0 == "Run active" && row.1.contains("`sandbox_busy`")),
+        "{rows:?}"
+    );
+    let rows = FolderWizard::new(folder_plan(false)).rows();
+    assert!(rows.iter().all(|row| row.0 != "Run active"));
+    let (_dir, mut plan) = remove_plan();
+    plan.run_active = Some(true);
+    let wizard = RemoveWizard::new(plan, PathBuf::from("x.exe"));
+    assert!(
+        wizard
+            .rows()
+            .iter()
+            .any(|row| row.1[0] == "Run active" && row.1[1].contains("`sandbox_busy`"))
+    );
+}
+
+#[test]
+fn the_remove_review_lists_each_attached_folder_with_its_route_and_the_keep_flag() {
+    let (_dir, mut plan) = remove_plan();
+    let rows = RemoveWizard::new(plan.clone(), PathBuf::from("x.exe")).rows();
+    assert!(rows.iter().all(|row| row.1[0] != "Attached folder"));
+    assert!(rows.iter().all(|row| row.1[0] != "If a detach fails"));
+    plan.attachments = vec![PathBuf::from(r"C:\p\kept"), PathBuf::from(r"C:\p\lost")];
+    plan.journal_less = vec![PathBuf::from(r"C:\p\lost")];
+    let mut wizard = RemoveWizard::new(plan.clone(), PathBuf::from("x.exe"));
+    let rows = wizard.rows();
+    let folder = |path: &str| {
+        rows.iter()
+            .find(|row| row.1[0] == "Attached folder" && row.1[1] == path)
+            .map(|row| row.1[2].clone())
+            .unwrap_or_else(|| panic!("{path} missing: {rows:?}"))
+    };
+    assert!(folder(r"C:\p\kept").contains("permissions are restored first"));
+    assert!(folder(r"C:\p\lost").contains("the original permissions cannot be restored"));
+    assert!(
+        rows.iter().any(|row| row.1[0] == "If a detach fails"
+            && row.1[1] == "the sandbox is not removed"
+            && row.1[2].contains("could be detached stay detached")),
+        "{rows:?}"
+    );
+    // The workspace row keeps its place, and every row can be reached.
+    assert_eq!(rows[WORKSPACE_ROW].1[0], "Workspace (user data)");
+    for _ in 0..rows.len() + 2 {
+        wizard.update(key(KeyCode::Down));
+    }
+    assert_eq!(wizard.selected, rows.len() - 1);
+    plan.keep_unrestorable_attachments = true;
+    let rows = RemoveWizard::new(plan, PathBuf::from("x.exe")).rows();
+    assert!(
+        rows.iter().any(|row| row.1[0] == "If a detach fails"
+            && row.1[1] == "--keep-unrestorable-attachments"
+            && row.1[2].contains("keep their sandbox entries")),
+        "{rows:?}"
     );
 }

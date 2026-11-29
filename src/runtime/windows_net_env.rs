@@ -66,6 +66,7 @@ fn parse_proxy_url(url: &str) -> Result<u16, &'static str> {
 fn plain_absolute(path: &str) -> bool {
     let p = Path::new(path);
     p.is_absolute()
+        && !path.starts_with(r"\\")
         && !path.contains([';', '"', '\0', '/', '%'])
         && p.components().all(|c| {
             matches!(
@@ -150,6 +151,16 @@ pub fn validate_runner(values: &BTreeMap<String, String>) -> Result<(), &'static
     validate(values, None, None, None)
 }
 
+/// The workspace's parent in the ordinary spelling git expects (never `\\?\`), checked to be
+/// the same directory.
+fn ceiling_directory(workspace: &Path) -> Result<PathBuf, &'static str> {
+    let parent = workspace
+        .parent()
+        .ok_or("The workspace has no parent directory")?;
+    super::windows_process_tree::ordinary_spelling(parent)
+        .ok_or("The workspace's parent changes identity under Windows path normalization")
+}
+
 /// The host's check against what it provisioned and started.
 pub fn validate_host(
     values: &BTreeMap<String, String>,
@@ -158,10 +169,8 @@ pub fn validate_host(
     workspace: &Path,
 ) -> Result<(), &'static str> {
     // Without a parent (a drive root) no ceiling can be set, and no network is offered.
-    let ceiling = workspace
-        .parent()
-        .ok_or("The workspace has no parent directory")?;
-    validate(values, Some(ports), Some(ca), Some(ceiling))
+    let ceiling = ceiling_directory(workspace)?;
+    validate(values, Some(ports), Some(ca), Some(&ceiling))
 }
 
 /// Builds the environment for one run and validates it before it is used.
@@ -180,10 +189,7 @@ pub fn build(
     for key in CA_KEYS {
         values.insert(key.to_owned(), ca_bundle.to_string_lossy().into_owned());
     }
-    let ceiling: PathBuf = workspace
-        .parent()
-        .ok_or("The workspace has no parent directory")?
-        .to_path_buf();
+    let ceiling = ceiling_directory(workspace)?;
     values.insert(CEILING.into(), ceiling.to_string_lossy().into_owned());
     for (key, value) in FIXED {
         values.insert(key.into(), value.into());
@@ -357,5 +363,27 @@ mod tests {
         assert!(!token_ok(&TOKEN[1..]) && !token_ok(&TOKEN.replace('0', "g")));
         assert!(!is_network_environment_key("https_proxy"));
         assert!(!is_network_environment_key("PATH"));
+    }
+
+    #[test]
+    fn the_ceiling_directory_uses_the_ordinary_spelling() {
+        // A canonical (verbatim) workspace still yields a plain ceiling.
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        let workspace = parent.join("proj");
+        std::fs::create_dir(&workspace).unwrap();
+        assert!(workspace.to_string_lossy().starts_with(r"\\?\"));
+        let env = build(60081, TOKEN, (60080, 60089), Path::new(CA), &workspace).unwrap();
+        let ceiling = &env["GIT_CEILING_DIRECTORIES"];
+        assert!(!ceiling.starts_with(r"\\"), "{ceiling}");
+        assert_eq!(ceiling.as_str(), &parent.to_string_lossy()[4..]);
+        // Neither side accepts a verbatim ceiling.
+        let mut verbatim = env.clone();
+        verbatim.insert(CEILING.into(), parent.to_string_lossy().into_owned());
+        assert!(validate_runner(&verbatim).is_err());
+        assert!(validate_host(&verbatim, (60080, 60089), Path::new(CA), &workspace).is_err());
+        assert!(!plain_absolute(r"\\?\C:\work\"));
+        assert!(!plain_absolute(r"\\server\share"));
+        assert!(plain_absolute(r"C:\work"));
     }
 }

@@ -91,10 +91,10 @@ ww sandbox net list
 
 In `ww`, jeweils mit process.run:
 
-1. `git clone https://github.com/rust-lang/rustlings.git C:\Temp\ww-live\proj\tmp-clone` → erwartet: klappt (ebenso mit relativem Ziel `tmp-clone`, und `git init -q tmp-g1`; außerdem `git -C . status` im angehängten Repo ohne „dubious ownership“, kein `git credential-manager`-Versuch). Setzt Schema 14/15 und ein erneutes `ww sandbox attach` des Ordners voraus.
+1. `git clone https://github.com/rust-lang/rustlings.git C:\Temp\ww-live\proj\tmp-clone` → erwartet: klappt (ebenso mit relativem Ziel `tmp-clone`, und `git init -q tmp-g1`; außerdem `git -C . status` im angehängten Repo ohne „dubious ownership“, kein `git credential-manager`-Versuch). Setzt Schema 17/18 und ein erneutes `ww sandbox attach` des Ordners voraus.
 2. `python -m pip download --no-deps -d C:\Temp\ww-live\proj\tmp-pip requests` → erwartet: abgelehnt; die Quittung zeigt „Denied: pypi.org …“ mit fertigem `ww sandbox net allow`-Befehl.
 3. Den angezeigten Befehl ausführen (oder `--preset python --yes --project`), dann Schritt 2 wiederholen → erwartet: klappt.
-4. Konsole der Nutzlast (Schema 14/15, eigene verdeckte Konsole): `cmd /d /c git --version` → erwartet: Exit 0 und „git version …“ in der Ausgabe (früher Absturz 0xC0000008); `python -c "import subprocess; subprocess.run(['git','--version'])"` → erwartet: Exit 0, die Git-Ausgabe steht in der erfassten Ausgabe. Es erscheint kein Konsolenfenster auf deinem Desktop. Ein Prozess mehr im Job ist normal (`conhost.exe`); das Prozesslimit muss mindestens 3 sein.
+4. Konsole der Nutzlast (Schema 17/18, eigene verdeckte Konsole): `cmd /d /c git --version` → erwartet: Exit 0 und „git version …“ in der Ausgabe (früher Absturz 0xC0000008); `python -c "import subprocess; subprocess.run(['git','--version'])"` → erwartet: Exit 0, die Git-Ausgabe steht in der erfassten Ausgabe. Es erscheint kein Konsolenfenster auf deinem Desktop. Ein Prozess mehr im Job ist normal (`conhost.exe`); das Prozesslimit muss mindestens 3 sein.
 
 Während eines Laufs in einer zweiten PowerShell:
 

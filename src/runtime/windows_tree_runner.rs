@@ -36,13 +36,26 @@ pub(super) const EVERYONE: &str = "S-1-1-0";
 /// The payload tree owns a console of its own: a payload without one hands every console
 /// program it starts a brand-new console whose handles are its standard handles (their output is
 /// lost and git for Windows dies with 0xC0000008 under the AppContainer's strict handle checks).
-/// The console host (`conhost.exe`) of that console is a member of the run's Job like any other
-/// process, so it takes one slot of the process limit.
+/// The console host (`conhost.exe`) of that console is a full member of the run's Job (memory,
+/// CPU-time and UI limits, kill-on-close), but Windows does not count it against the process
+/// limit: the limit gates the runner and the payload's processes, and each console adds at most
+/// one host, so live members are at most twice the limit. The constant is the payload's own
+/// console host, reported as evidence and added to the minimum below (the constants are fixed by
+/// the provisioned runner).
 pub(super) const CONSOLE_HOST_PROCESSES: u64 = 1;
-/// The smallest Job limit: the trusted runner, the payload and its console host.
+/// The smallest Job limit (three): the trusted runner and the payload root, with the host's
+/// one-process leaf Job below.
 pub(super) const MIN_PROCESS_LIMIT: u64 = 2 + CONSOLE_HOST_PROCESSES;
-/// At exactly this limit the payload may not create any child process (the three slots are
-/// taken); every larger limit admits `limit - MIN_PROCESS_LIMIT` descendants.
+/// At exactly this limit the host binds the payload to a one-process leaf Job
+/// (`ActiveProcessLimit` 1) before it is resumed, and that Job refuses further programs. The Job
+/// and the limit are resource limits, not a confinement boundary: Windows exempts console hosts
+/// from the gate, how the kernel identifies a console host is not characterised, and it is not
+/// verified that a payload cannot obtain the same exemption for another image; such a process
+/// would still run with the same token, AppContainer, Job (memory, CPU time, UI limits,
+/// kill-on-close) and WFP filters. The leaf Job is created, bound and verified by the host; the
+/// runner cannot observe it. The payload carries no child-process restriction attribute: that restriction also blocks the start of the payload's
+/// own console host and the payload dies in DLL initialisation (0xC0000142). Every larger limit
+/// admits `limit - 2` descendants.
 pub(super) const FULL_PROCESS_BUDGET: u64 = MIN_PROCESS_LIMIT;
 /// `SW_HIDE` (WindowsAndMessaging is not a feature of this crate).
 const SW_HIDE: u16 = 0;
@@ -475,18 +488,6 @@ struct Attributes {
     pointer: LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 impl Attributes {
-    fn for_payload(other_attributes: u32, process_limit: u64) -> io::Result<Self> {
-        use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-        // UpdateProcThreadAttribute can retain its value until process creation.
-        static DENY_CHILDREN: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-        // The trusted runner and the console host stay alive until the root payload exits.
-        let full = process_limit == FULL_PROCESS_BUDGET;
-        let mut attributes = Self::with_capacity(other_attributes + u32::from(full))?;
-        if full {
-            attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &DENY_CHILDREN)?;
-        }
-        Ok(attributes)
-    }
     fn with_capacity(count: u32) -> io::Result<Self> {
         let mut size = 0;
         unsafe {
@@ -529,26 +530,6 @@ impl Drop for Attributes {
             DeleteProcThreadAttributeList(self.pointer);
         }
     }
-}
-pub(super) fn child_processes_blocked(process: HANDLE) -> io::Result<bool> {
-    use windows_sys::Win32::System::SystemServices::PROCESS_MITIGATION_CHILD_PROCESS_POLICY;
-    let mut policy = PROCESS_MITIGATION_CHILD_PROCESS_POLICY::default();
-    if unsafe {
-        GetProcessMitigationPolicy(
-            process,
-            ProcessChildProcessPolicy,
-            (&mut policy as *mut PROCESS_MITIGATION_CHILD_PROCESS_POLICY).cast(),
-            size_of::<PROCESS_MITIGATION_CHILD_PROCESS_POLICY>(),
-        )
-    } == 0
-    {
-        return Err(native_error("Read suspended payload child-process policy"));
-    }
-    // Named winnt.h bitfields are exposed as a flags word by windows-sys.
-    const NO_CHILD_PROCESS_CREATION: u32 = 1;
-    const ALLOW_SECURE_PROCESS_CREATION: u32 = 1 << 2;
-    let flags = unsafe { policy.Anonymous.Flags };
-    Ok(flags & NO_CHILD_PROCESS_CREATION != 0 && flags & ALLOW_SECURE_PROCESS_CREATION == 0)
 }
 struct Payload {
     process: OwnedHandle,
@@ -1246,7 +1227,9 @@ fn execute(
         return Err(invalid("Native command line exceeds 32767 UTF-16 units"));
     }
     let handles = [raw(&input), raw(&output), errors.as_raw_handle()];
-    let mut attributes = Attributes::for_payload(2, request.approved_process_limit)?;
+    // No child-process restriction at any limit: at the smallest one the host's one-process leaf
+    // Job refuses every further program (see `FULL_PROCESS_BUDGET`).
+    let mut attributes = Attributes::with_capacity(2)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
     let startup = payload_startup(desktop.as_mut_ptr(), handles, attributes.pointer);
@@ -1276,13 +1259,6 @@ fn execute(
     };
     let payload_token = open_payload_token(raw(&payload.process))?;
     verify_payload_token(raw(&payload_token), raw(&token), &request.writer_sid)?;
-    if request.approved_process_limit == FULL_PROCESS_BUDGET
-        && !child_processes_blocked(raw(&payload.process))?
-    {
-        return Err(invalid(
-            "Child creation is allowed at the full process budget",
-        ));
-    }
     verify_appcontainer_token(
         raw(&payload_token),
         &request.user_sid,
@@ -1567,11 +1543,13 @@ mod restricted_token_tests {
             ("SSL_CERT_FILE", ca),
             ("GIT_CEILING_DIRECTORIES", r"C:\work"),
             ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_COUNT", "3"),
             ("GIT_CONFIG_KEY_0", "credential.helper"),
             ("GIT_CONFIG_VALUE_0", ""),
             ("GIT_CONFIG_KEY_1", "http.sslBackend"),
             ("GIT_CONFIG_VALUE_1", "openssl"),
+            ("GIT_CONFIG_KEY_2", "http.proxyAuthMethod"),
+            ("GIT_CONFIG_VALUE_2", "basic"),
             ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
         ] {
             full.insert(k.into(), v.into());
@@ -1825,7 +1803,7 @@ mod restricted_token_tests {
     }
 
     #[test]
-    fn native_saturated_payload_child_policy() {
+    fn native_restricted_payload_starts_at_every_limit() {
         for limit in [FULL_PROCESS_BUDGET, 8] {
             restricted_process_creation(false, limit);
         }
@@ -1969,7 +1947,7 @@ mod restricted_token_tests {
         };
         let inherited = [raw(&nul)];
         let jobs = [raw(&job)];
-        let mut attributes = Attributes::for_payload(3, process_limit).unwrap();
+        let mut attributes = Attributes::with_capacity(3).unwrap();
         attributes
             .set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)
             .unwrap();
@@ -2031,12 +2009,6 @@ mod restricted_token_tests {
         };
         let payload_token = open_payload_token(raw(&payload.process)).unwrap();
         verify_payload_token(raw(&payload_token), raw(&token), TEST_WRITER).unwrap();
-        if process_limit >= FULL_PROCESS_BUDGET {
-            assert_eq!(
-                child_processes_blocked(raw(&payload.process)).unwrap(),
-                process_limit == FULL_PROCESS_BUDGET,
-            );
-        }
         let mut member = 0;
         assert_ne!(
             unsafe { IsProcessInJob(raw(&payload.process), raw(&job), &mut member) },
@@ -2055,19 +2027,28 @@ mod restricted_token_tests {
             0
         );
         assert_eq!(exit, 23);
+        // The job's process count can lag a moment behind the exit of its last process
+        // (seen under heavy load), so it is polled against a deadline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
-        assert_ne!(
-            unsafe {
-                QueryInformationJobObject(
-                    raw(&job),
-                    JobObjectBasicAccountingInformation,
-                    (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    null_mut(),
-                )
-            },
-            0
-        );
+        loop {
+            assert_ne!(
+                unsafe {
+                    QueryInformationJobObject(
+                        raw(&job),
+                        JobObjectBasicAccountingInformation,
+                        (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            if accounting.ActiveProcesses == 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert_eq!(accounting.ActiveProcesses, 0);
     }
 }
@@ -2125,13 +2106,15 @@ mod console_tests {
     }
     #[test]
     fn process_budget_reserves_one_slot_for_the_console_host() {
-        // Runner, payload and the console host the payload's console needs.
+        // The minimum is three: runner, payload root and one spare slot at exactly three that the
+        // host's one-process leaf Job closes (the console host is a Job member outside the
+        // limit's gate).
         assert_eq!(MIN_PROCESS_LIMIT, 3);
         assert_eq!(FULL_PROCESS_BUDGET, MIN_PROCESS_LIMIT);
         assert_eq!(CONSOLE_HOST_PROCESSES, 1);
     }
     /// The console host of a `CREATE_NEW_CONSOLE` process starts inside the creator's Job and
-    /// counts as a member of it (the reason for `MIN_PROCESS_LIMIT`). Runs hidden, as
+    /// is a full member of it, outside the process limit's gate. Runs hidden, as
     /// the current user, with a private Job; no sandbox, no provisioning.
     #[test]
     fn native_console_host_joins_the_job() {
@@ -2219,5 +2202,102 @@ mod console_tests {
                 );
             }
         }
+    }
+    /// Runs `cmd.exe /d /c <script>` the way the runner starts the payload at the smallest
+    /// limit: a hidden `CREATE_NEW_CONSOLE` process, suspended, in an outer Job of limit three
+    /// (the Job list attribute), with no child-process restriction, optionally bound to a
+    /// one-process leaf Job while suspended. Returns its exit code. Plain user, no sandbox.
+    fn run_at_full_budget(script: &str, leaf: bool) -> u32 {
+        let new_job = |limit: u32| {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.BasicLimitInformation.ActiveProcessLimit = limit;
+            let job = unsafe { owned(CreateJobObjectW(null(), null())).unwrap() };
+            assert_ne!(
+                unsafe {
+                    SetInformationJobObject(
+                        raw(&job),
+                        JobObjectExtendedLimitInformation,
+                        (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                        size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    )
+                },
+                0
+            );
+            job
+        };
+        let outer = new_job(FULL_PROCESS_BUDGET as u32);
+        let jobs = [raw(&outer)];
+        let mut attributes = Attributes::with_capacity(1).unwrap();
+        attributes
+            .set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)
+            .unwrap();
+        let mut startup = payload_startup(null_mut(), [null_mut(); 3], attributes.pointer);
+        startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+        let system_root = std::env::var("SystemRoot").unwrap();
+        let exe = Path::new(&system_root).join("System32").join("cmd.exe");
+        let mut command = quote_arg(exe.as_os_str());
+        command.extend(format!(" /d /c {script}").encode_utf16());
+        command.push(0);
+        let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+        assert_ne!(
+            unsafe {
+                CreateProcessW(
+                    wide(&exe).unwrap().as_ptr(),
+                    command.as_mut_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    PAYLOAD_CREATION_FLAGS,
+                    null(),
+                    null(),
+                    &startup.StartupInfo,
+                    &mut info,
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        let payload = Payload {
+            process: unsafe { owned(info.hProcess).unwrap() },
+            thread: unsafe { owned(info.hThread).unwrap() },
+            finished: false,
+        };
+        let leaf_job = leaf.then(|| new_job(1));
+        if let Some(leaf_job) = &leaf_job {
+            assert_ne!(
+                unsafe { AssignProcessToJobObject(raw(leaf_job), raw(&payload.process)) },
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+        }
+        assert_eq!(unsafe { ResumeThread(raw(&payload.thread)) }, 1);
+        assert_eq!(
+            unsafe { WaitForSingleObject(raw(&payload.process), 20_000) },
+            WAIT_OBJECT_0
+        );
+        let mut exit = 0;
+        assert_ne!(
+            unsafe { GetExitCodeProcess(raw(&payload.process), &mut exit) },
+            0
+        );
+        exit
+    }
+
+    /// LT14: with the child-process restriction the payload's own console host could not start
+    /// and the payload died with 0xC0000142; without it the payload starts, and the leaf Job
+    /// alone refuses every further (non-console) program.
+    #[test]
+    fn native_full_budget_payload_starts_and_the_leaf_job_refuses_children() {
+        let child = r#""%SystemRoot%\System32\whoami.exe" >nul 2>nul && exit 5 || exit 9"#;
+        // Both the outer limit of three and the console host are present in every run.
+        assert_eq!(run_at_full_budget("exit 23", true), 23);
+        // Positive control: the outer Job's gate leaves the spare slot, so the child starts.
+        assert_eq!(run_at_full_budget(child, false), 5);
+        // The one-process leaf Job refuses the child; the payload itself still runs.
+        assert_eq!(run_at_full_budget(child, true), 9);
     }
 }

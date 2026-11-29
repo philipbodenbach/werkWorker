@@ -183,7 +183,7 @@ Options:
 
 ```text
 ww sandbox setup  [--workspace DIR] [--yes] [--dry-run [--json]] [--network [--network-ports START-END] [--ca-bundle FILE] [--with-git|--no-git] [--with-python|--no-python]]
-ww sandbox remove [--remove-workspace | --keep-workspace] [--yes] [--dry-run] [--json]
+ww sandbox remove [--remove-workspace | --keep-workspace] [--keep-unrestorable-attachments] [--runtime DIR] [--yes] [--dry-run] [--json]
 ww sandbox status [--json]
 ww sandbox attach <FOLDER> [--deny-file FILE] [--yes] [--dry-run] [--json]
 ww sandbox detach <FOLDER> [--yes] [--dry-run] [--json]
@@ -204,11 +204,29 @@ Afterwards it saves the trusted host configuration
 `--workspace` names a new directory (default `%USERPROFILE%\werkworker-workspace`);
 `--dry-run` prints the preview and a short request summary (trees and excluded paths) and changes
 nothing; `--dry-run --json` prints the complete request. `remove`, `attach` and `detach` print a short
-summary of the elevated step's result; `--json` prints its full JSON report instead. Without a
+summary of the elevated step's result; `--json` prints its full JSON report instead, and with it the
+preview, the question and the progress text go to stderr, so stdout carries only the JSON. Repeating
+`attach` depends on the folder's recorded state. `attached`: accepted, the preview says "Already attached", the folder is not counted or changed, and only parent-folder entries that are missing now are retried (the preview names exactly those, or says that all are in place); `--deny-file` is refused for an attached folder before the administrator prompt (a repeated attach never changes its protections: detach and attach again to change them). `attaching` (an interrupted attach): counted, confirmed and completed like a new attach. `detaching`: refused before the administrator prompt (`attach_pending`; finish with `detach`). Recorded without a readable journal: refused before the prompt (`attach_journal_missing`). Not recorded but still carrying permission entries of the sandbox: refused (`attach_sandbox_entries`), already in the preview, before the administrator prompt; the message names the folder to detach: the folder itself (its own entries, or inherited ones no parent passes on, as after moving it out of an attached folder) or the parent folder that passes them on. A folder inside or around an attached one (or the workspace) is always refused with that reason, by `attach` and `detach` alike. `detach` of a folder whose attach journal is missing or unreadable removes every permission entry of the sandbox from the folder and everything in it (allow and deny of every kind, including object and conditional entries; links are never followed, but their own entries are removed too), then the parent-folder entries nobody else records, and only then drops the record; the original permissions cannot be restored and the report and preview say so (the Low integrity label and the folders attach created stay). If anything fails the record is kept. An unreadable journal is never deleted: it is kept in the provisioning root as `attachment-<id>.unreadable-<time>` (restore it from a backup first if you have one; a read error that may be temporary makes detach refuse and keep everything; `ww sandbox remove` deletes it with the rest). Parent-folder entries that cannot be removed keep the record, and the message gives the `icacls` command for exactly those folders (a parent another attachment's journal still records is never opened for writing, and a link or a file at a parent position is only noted). The same route serves a folder that is not recorded but carries sandbox entries of its own, only if it passes every location rule (workspace and attached folders included) and is not a recorded or journalled folder under another name (then it is refused, the journal and record are kept, and the message says to rename or move it back to the recorded path and detach or attach there). A recorded folder whose path no longer exists loses its journal and record only when it no longer exists anywhere on its volume (it is looked up by its identity, before the administrator prompt too); a folder that was moved, renamed or deleted to the Recycle Bin keeps them and the message names its current path, and one whose drive is not connected keeps them too (connect it and repeat, or `ww sandbox remove --keep-unrestorable-attachments` for a folder lost for good). An object with a permission entry whose kind cannot be read makes `detach` fail and keep the record; the message names it: delete it, or reset its permissions from an elevated terminal (`icacls "<path>" /reset /L`), and repeat (or, if neither is possible, `ww sandbox remove --keep-unrestorable-attachments`). `ww sandbox remove` handles such records the same way and does not ignore them; its preview and dry run name the route of each folder (permissions restored, or only the sandbox's entries removed). While a sandbox run is active, `attach`, `detach` and `remove` are refused with `sandbox_busy` before the administrator prompt. When any of these commands fails, `--json` or not, the error text goes to stderr, stdout stays empty and the exit code is 1 (3 when the sandbox is not set up, `sandbox_unavailable`). Without a
 terminal and without `--yes` they fail before printing the preview. A workspace kept by
 `ww sandbox remove` stays; the next `setup` needs it gone or another `--workspace` (`ww data list`
 shows it as `sandbox-workspace`). On other
 systems the command reports that it is not supported yet.
+
+`remove --dry-run --json`, `attach --dry-run --json` and `detach --dry-run --json` print one JSON
+document on stdout describing the plan (the human preview goes to stderr; nothing else reaches
+stdout). Common keys: `action` (`remove`, `attach`, `detach`), `dry_run` (true), `runtime_root`,
+`run_active` (`true` while a sandbox run is active, `false`, or `null` when that cannot be told),
+`would_be_refused` (true when `run_active` is true: the real command would stop with
+`sandbox_busy` until the run has finished), `provisioner` and `elevated_arguments` (the
+elevated step). `attach` and `detach` add `folder`, `already_attached`, `state`, `directories`,
+`files`, `links`, `large`, `deny` (`path`, `dir`, `secret`), `parent_folders`, `deny_file`,
+`git_uncommitted_changes`, `warnings`, and the journal-less detach routes: `journal_less`
+(`missing`, `unreadable`, `unrecorded` or `null`), `journal_missing`, `journal_unreadable`,
+`journal_file` and `original_permissions_restorable`. `remove` adds `account`, `workspace`,
+`remove_workspace`, `runtime_bytes`, `runtime_files`, `workspace_bytes`, `workspace_files`,
+`networked`, `attached_folders`, `keep_unrestorable_attachments` and `settings_file`.
+`ww sandbox status --json` has `crash_receipt_present` and `run_active`; the receipt exists while
+a run is active, so it means a crash only when `run_active` is not `true`.
 
 `ww sandbox setup --network` (or the checkbox "Allow network for approved hosts (git, pip)
 through a local proxy" in the wizard) also sets up the optional network: four permit filters that
@@ -247,13 +265,24 @@ line say "Network: only approved hosts through the local proxy (N hosts approved
 confirmation. The workspace is user data and is kept by default: after the removal
 itself is confirmed, a separate question "Also delete the workspace ...? [y/N]"
 (default No) decides. `--remove-workspace` opts in without the question,
-`--keep-workspace` skips it, and `--yes` alone keeps the workspace. It uses one
+`--keep-workspace` skips it, and `--yes` alone keeps the workspace. A kept workspace gets normal
+user permissions back: every entry naming the sandbox principals is removed, of any kind and also on
+links inside it (opened as themselves, never followed); an object that cannot be restored is named
+in the warnings and the report then does not say the permissions were restored. It uses one
 administrator prompt, shows the progress of the elevated step live (Ctrl-C only stops
 waiting; the step keeps running, check it with `ww sandbox status`), prints the removal
 report in plain words and deletes the configuration entry (the file when nothing else
-is in it). `--dry-run` shows the plan
-without elevating; the elevated tool offers a stricter check with
-`ww-windows-provision --deprovision ROOT --dry-run`.
+is in it). While a sandbox run is active (a `ww run`, a sandboxed tool call of a session, or
+`ww sandbox fetch`) the removal is refused with `sandbox_busy` before the prompt, and the
+elevated step refuses the same way after taking the sandbox's invocation lock, before it
+changes anything. A lock file that cannot be opened is named before the prompt
+(`invocation_lock_denied`, with the fix); a missing lock, or a folder or link in its place,
+never blocks the removal. If an attached folder cannot be detached, the sandbox is not removed: the
+folders that could be detached stay detached, and the sandbox account is enabled again. `--dry-run` shows the plan and every refusal the real removal
+would meet (`--dry-run --json`: `would_be_refused` and `refusal`) without elevating; the
+elevated tool offers a stricter check with `ww-windows-provision --deprovision ROOT --dry-run`
+(it lists the attached folders, those without a readable journal, and set-aside unreadable
+journals).
 
 `ww sandbox fetch` loads a project's dependencies into the sandbox's private cargo cache
 (`{private temp}\cargo`), because builds in the sandbox run offline and the cache of your own
@@ -265,7 +294,7 @@ dependencies are refused for now (vendor them or use path dependencies), as are 
 registries, ssh, http and file sources, and any `git`, `registry` or `registry-index` key in
 the manifests; the manifests must agree with the lock. All of this is checked before cargo starts. Only `Cargo.lock`
 and the `Cargo.toml` files of workspace members and path dependencies (plus empty target
-stubs) are copied into a fresh `ww-fetch-<id>` folder below `%LOCALAPPDATA%\werkWorkeretch` (created
+stubs) are copied into a fresh `ww-fetch-<id>` folder below `%LOCALAPPDATA%\werkWorker\fetch` (created
 host-only by `ww`, never TEMP; listed as `fetch-work`, leftovers older than 24 hours are removed
 automatically), which must have no `.cargo\config` or parent `Cargo.toml` in any ancestor; sources, `build.rs` and `.cargo` are never copied. The real toolchain
 `cargo fetch --locked` runs there as your user with a cleaned environment and a timeout,
@@ -283,7 +312,11 @@ without deprovisioning (it also refuses while a run is active).
 or no, account, runtime and workspace folders with sizes, the last change in the
 workspace, an unfinished-run receipt, every attached folder with its state, and an
 explanation with the next step when the sandbox belongs to another Windows sign-in
-session. `--json` prints the same facts.
+session. The receipt exists for the whole duration of every run, so status tells a run in
+progress ("present (a sandbox run is active right now; it is removed when the run ends)", no
+advice) from a crashed one (`PRESENT (blocks new runs)`, with `ww sandbox remove` and `setup`);
+when it cannot tell, it says a run may still be active and to wait for it first. `--json` prints
+the same facts, including `run_active`.
 
 `ww sandbox attach <FOLDER>` uses an existing project folder instead of the fresh
 workspace; `ww sandbox detach <FOLDER>` undoes it. Both show a review, ask once (`--yes`
@@ -319,10 +352,17 @@ a link in its place is rejected.
 `ww sandbox doctor` prints a short summary: active profile, what programs may
 write (workspace and private temp only), network, process limits in plain units,
 provisioning state (Windows process tree: provisioned yes/no, manifest path and
-whether an unfinished-run receipt `incomplete-run.json` blocks new runs) and, for
+whether an unfinished-run receipt `incomplete-run.json` blocks new runs; the receipt exists
+while a run is active, so the doctor says "present (a sandbox run is active right now...)" and
+gives no recovery advice then) and, for
 each problem, a title with the next step. `--verbose` adds identifiers (accounts,
-containers, paths) and error details. `--json` prints the unchanged
-machine-readable report and always exits 0.
+containers, paths) and error details. `--json` prints the
+machine-readable report (plus a top-level `run_active`) and always exits 0. During a run the doctor's own
+check cannot start a program in the busy sandbox and reports `sandbox_busy`; `ww sandbox status` is the
+read-only way to see that a run is active.
+Run from a folder the process tree profile is not set up for, it says so and names the
+provisioned workspace and the folders attached to it (the human summary only; `--json` is the
+machine report plus a top-level `run_active`: `true`, `false` or `null`).
 The summary exits with status 3 when the process capability is unavailable, so
 scripts can test it.
 

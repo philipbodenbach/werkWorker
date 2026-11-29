@@ -40,8 +40,12 @@ pub struct DeprovisionReport {
     /// A kept workspace got its normal user permissions back (provisioning ACEs, owner and
     /// integrity label removed, inheritance re-enabled).
     pub workspace_permissions_restored: bool,
-    /// Attached project folders that were detached (permissions restored) first.
+    /// Attached project folders that were detached first (permissions restored, or for those in
+    /// `attachments_stripped` the sandbox's entries removed).
     pub attachments_detached: Vec<PathBuf>,
+    /// Of those, the ones without a readable journal: the sandbox's permission entries were
+    /// removed, the original permissions could not be restored.
+    pub attachments_stripped: Vec<PathBuf>,
     /// Objects deliberately left alone because they could not be verified.
     pub warnings: Vec<String>,
 }
@@ -726,8 +730,14 @@ pub struct DeprovisionPlan {
     pub workspace_would_be_removed: bool,
     /// A kept workspace passed verification and would get its normal permissions back.
     pub workspace_permissions_would_be_restored: bool,
-    /// Attached project folders a real run would detach first.
+    /// Attached project folders a real run would detach first (all of them).
     pub attachments: Vec<PathBuf>,
+    /// Of those, the records whose journal is missing or unreadable: their sandbox permission
+    /// entries are removed, their original permissions cannot be restored.
+    pub attachments_without_journal: Vec<PathBuf>,
+    /// Unreadable journals an earlier detach set aside (`attachment-<id>.unreadable-<time>`);
+    /// deleted with the runtime folder.
+    pub set_aside_journals: Vec<PathBuf>,
     pub warnings: Vec<String>,
 }
 
@@ -923,6 +933,9 @@ pub fn deprovision_dry_run(
     let manifest = &verified.manifest;
     let plan = plan_network(&Engine::open()?, manifest)?;
     let running_processes = account_processes(&manifest.user_sid)?;
+    let routes = attach::removal_routes(&verified.root.path);
+    let mut attachments = routes.restored.clone();
+    attachments.extend(routes.stripped.iter().cloned());
     Ok(DeprovisionPlan {
         dry_run: true,
         username: manifest.username.clone(),
@@ -940,7 +953,9 @@ pub fn deprovision_dry_run(
         workspace_exists: manifest.workspace.exists(),
         workspace_would_be_removed: verified.workspace.is_some(),
         workspace_permissions_would_be_restored: verified.kept_workspace.is_some(),
-        attachments: attach::journal_paths(&verified.root.path),
+        attachments,
+        attachments_without_journal: routes.stripped,
+        set_aside_journals: routes.set_aside_journals,
         warnings: verified.warnings,
     })
 }
@@ -948,9 +963,11 @@ pub fn deprovision_dry_run(
 /// Remove the provisioning rooted at `provisioning_root`. Requires an elevated
 /// administrator token and refuses while the dedicated account still runs code.
 ///
-/// Attached project folders are detached first (verified, permissions restored). If one cannot
-/// be detached the removal is refused, unless `keep_unrestorable_attachments` is set: that
-/// folder then keeps its sandbox entries and the warning names it with its original SDDL.
+/// Attached project folders are detached first (verified, permissions restored; a record without
+/// a readable journal has the sandbox's entries removed instead). If one cannot be detached the
+/// removal is refused and the account is enabled again, unless `keep_unrestorable_attachments`
+/// is set: that folder then keeps its sandbox entries and the warning names it, with its
+/// original SDDL when its journal saved one.
 pub fn deprovision(
     provisioning_root: &Path,
     remove_workspace: bool,
@@ -970,6 +987,10 @@ pub fn deprovision(
         kept_workspace,
         ..
     } = verify_provisioning(provisioning_root, remove_workspace)?;
+    // 1b. No sandbox run may be active: the lock is the same one a launch, a session, attach
+    // and detach take. Refused before anything is changed (the account stays enabled).
+    // Released before the runtime folder, which holds the lock file, is deleted.
+    let invocation_lock = attach::hold_invocation_lock_for_removal(&root.path)?;
     // 2. Disable first so no new process can start, then look for survivors.
     progress("Disabling account...");
     if account_exists {
@@ -987,8 +1008,10 @@ pub fn deprovision(
     }
     // 2b. Attached project folders get their permissions back before the account goes away.
     let mut attachments_detached = Vec::new();
+    let mut attachments_stripped = Vec::new();
     {
         progress("Detaching attached folders...");
+        let without_journal = attach::removal_routes(&root.path).stripped;
         let context = attach::Context::from_verified_for_removal(&root, &manifest)?;
         let mut stuck = Vec::new();
         for (path, outcome) in attach::detach_all(&context) {
@@ -1000,6 +1023,9 @@ pub fn deprovision(
                             .iter()
                             .map(|p| format!("{}: {p}", path.display())),
                     );
+                    if report.journal_missing {
+                        attachments_stripped.push(path.clone());
+                    }
                     attachments_detached.push(path);
                 }
                 Err(error) => stuck.push((path, error)),
@@ -1012,10 +1038,19 @@ pub fn deprovision(
                 .collect::<Vec<_>>()
                 .join("; ");
             if !keep_unrestorable_attachments {
+                // Nothing is removed, so the sandbox stays usable: the account disabled in step
+                // 2 is enabled again (the folders that were detached stay detached).
+                let account = if !account_exists {
+                    String::new()
+                } else if enable_account(&manifest.username, true).is_ok() {
+                    " The sandbox account was enabled again.".to_owned()
+                } else {
+                    " The sandbox account stays disabled until the removal is repeated.".to_owned()
+                };
                 return Err(WorkerError::new(
                     "detach_failed",
                     format!(
-                        "Attached folders could not be detached, so nothing was removed: {text}. Fix the cause and repeat, or pass --keep-unrestorable-attachments to remove the sandbox anyway and leave those folders with their sandbox entries."
+                        "Attached folders could not be detached, so the sandbox was not removed: {text}. Folders that could be detached are detached.{account} Fix the cause and repeat, or pass --keep-unrestorable-attachments to remove the sandbox anyway and leave those folders with their sandbox entries."
                     ),
                 ));
             }
@@ -1032,8 +1067,18 @@ pub fn deprovision(
                         parents.join(", ")
                     )
                 };
+                let saved = if without_journal.iter().any(|p| p == path) {
+                    "its journal was missing or unreadable, so no copy of its original permissions exists".to_owned()
+                } else {
+                    match attach::saved_sddl_of(&root.path, path) {
+                        Some(sddl) => format!(
+                            "its original permissions (SDDL, from its journal, which is deleted with the runtime folder): {sddl}"
+                        ),
+                        None => "its journal, which held its original permissions, is deleted with the runtime folder".to_owned(),
+                    }
+                };
                 format!(
-                    "KEPT with sandbox permissions: {} ({}). The sandbox SIDs' entries stay as orphaned entries; the original permissions were saved in its journal, which is deleted with the runtime folder{parents}",
+                    "KEPT with sandbox permissions: {} ({}). The sandbox SIDs' entries stay as orphaned entries; {saved}{parents}",
                     path.display(),
                     error.message
                 )
@@ -1082,18 +1127,17 @@ pub fn deprovision(
     let workspace_permissions_restored = match kept_workspace {
         Some(pinned) => {
             progress("Restoring workspace permissions...");
-            let targets = [
-                manifest.user_sid.as_str(),
-                manifest.appcontainer_sid.as_str(),
-                manifest.writer_sid.as_str(),
-            ];
-            match restore_workspace_permissions(&pinned.path, &manifest.host_sid, &targets) {
-                Ok(0) => true,
-                Ok(skipped) => {
-                    warnings.push(format!(
-                        "Workspace permissions restored, but {skipped} entries below it could not be changed"
-                    ));
-                    true
+            let sids = attach::SandboxSids::from_manifest(&manifest);
+            match restore_workspace_permissions(&pinned.path, &sids) {
+                Ok(outcome) => {
+                    if outcome.skipped > 0 {
+                        warnings.push(format!(
+                            "Workspace permissions restored, but {} folders below it could not be read",
+                            outcome.skipped
+                        ));
+                    }
+                    warnings.extend(outcome.warnings());
+                    outcome.unjudged.is_empty()
                 }
                 Err(error) => {
                     warnings.push(format!(
@@ -1107,6 +1151,7 @@ pub fn deprovision(
         None => false,
     };
     // Manifest(s) last: until then `--deprovision` can be repeated.
+    drop(invocation_lock);
     progress("Removing runtime folder...");
     root.clear(&MANIFESTS)?;
     root.finish(&MANIFESTS)?;
@@ -1125,6 +1170,7 @@ pub fn deprovision(
         workspace_removed,
         workspace_permissions_restored,
         attachments_detached,
+        attachments_stripped,
         warnings,
     })
 }
@@ -1146,12 +1192,27 @@ fn verify_workspace(manifest: &ProvisionManifest, root: &Pinned) -> Result<Pinne
 /// One DACL entry copied out of a security descriptor.
 struct AceCopy {
     bytes: Vec<u8>,
-    /// Principal of allow/deny entries; empty for other entry kinds.
-    sid: String,
+    /// Every trustee the entry names, whatever its kind (allow, deny, object, callback,
+    /// compound); `None` when its layout is not known, so it cannot be judged.
+    trustees: Option<Vec<String>>,
     inherited: bool,
+}
+impl AceCopy {
+    fn names(&self, targets: &[&str]) -> bool {
+        self.trustees
+            .iter()
+            .flatten()
+            .any(|t| targets.contains(&t.as_str()))
+    }
 }
 
 fn read_workspace_security(path: &Path) -> Result<(String, Vec<AceCopy>)> {
+    read_workspace_security_with_revision(path).map(|(owner, entries, _)| (owner, entries))
+}
+
+/// Owner, DACL entries and the DACL's revision (kept when the DACL is written again: object
+/// entries need the directory-service revision).
+fn read_workspace_security_with_revision(path: &Path) -> Result<(String, Vec<AceCopy>, u8)> {
     let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
     status("Read workspace security", unsafe {
         GetNamedSecurityInfoW(
@@ -1168,7 +1229,9 @@ fn read_workspace_security(path: &Path) -> Result<(String, Vec<AceCopy>)> {
     let _sd = Local(sd);
     let owner = sid_text(owner)?;
     let mut entries = Vec::new();
+    let mut revision = ACL_REVISION as u8;
     if !dacl.is_null() {
+        revision = unsafe { (*dacl).AclRevision };
         for index in 0..unsafe { (*dacl).AceCount } as u32 {
             let mut ace = null_mut();
             if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
@@ -1178,36 +1241,43 @@ fn read_workspace_security(path: &Path) -> Result<(String, Vec<AceCopy>)> {
             let bytes =
                 unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), header.AceSize as usize) }
                     .to_vec();
-            // Types 0 (allow) and 1 (deny) share one layout; anything else is kept verbatim.
-            let sid = if header.AceType <= 1 {
-                let entry = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                sid_text(std::ptr::addr_of!(entry.SidStart).cast_mut().cast())?
-            } else {
-                String::new()
+            // Types 0 (allow) and 1 (deny) share one layout and must be readable; every other
+            // kind is judged by the trustees its layout holds, or left unknown.
+            let trustees = match attach::trustee_offsets(&bytes) {
+                Some(offsets) => offsets
+                    .iter()
+                    .map(|&at| sid_text(unsafe { ace.cast::<u8>().add(at) }.cast()))
+                    .collect::<Result<Vec<String>>>()
+                    .ok(),
+                None => None,
             };
+            if header.AceType <= 1 && trustees.is_none() {
+                return Err(fail("Read workspace ACE: invalid allow or deny entry"));
+            }
             entries.push(AceCopy {
+                trustees,
                 bytes,
-                sid,
                 inherited: header.AceFlags & INHERITED_ACE as u8 != 0,
             });
         }
     }
-    Ok((owner, entries))
+    Ok((owner, entries, revision))
 }
 
-/// ACL holding exactly `entries` (in order), as aligned bytes.
-fn build_acl(entries: &[&AceCopy]) -> Result<Vec<u32>> {
+/// ACL holding exactly `entries` (in order), as aligned bytes, of `revision`.
+fn build_acl(entries: &[&AceCopy], revision: u8) -> Result<Vec<u32>> {
     let size = 8 + entries.iter().map(|e| e.bytes.len()).sum::<usize>();
     let mut buffer = vec![0u32; size.div_ceil(4) + 1];
     let acl = buffer.as_mut_ptr().cast::<ACL>();
-    if unsafe { InitializeAcl(acl, (buffer.len() * 4) as u32, ACL_REVISION) } == 0 {
+    let revision = u32::from(revision).max(ACL_REVISION);
+    if unsafe { InitializeAcl(acl, (buffer.len() * 4) as u32, revision) } == 0 {
         return Err(last("Build workspace ACL"));
     }
     for entry in entries {
         if unsafe {
             AddAce(
                 acl,
-                ACL_REVISION,
+                revision,
                 u32::MAX,
                 entry.bytes.as_ptr().cast(),
                 entry.bytes.len() as u32,
@@ -1259,19 +1329,27 @@ fn strip_provisioning_acl(
     owner: Option<&str>,
     drop_label: bool,
 ) -> Result<bool> {
-    let (current_owner, entries) = read_workspace_security(path)?;
-    let hit = entries
-        .iter()
-        .any(|e| !e.inherited && targets.contains(&e.sid.as_str()));
+    let (current_owner, entries, revision) = read_workspace_security_with_revision(path)?;
+    // An explicit entry whose layout is not known could name a sandbox principal: the object
+    // is reported (counted as not restored) instead of being judged clean.
+    if entries.iter().any(|e| !e.inherited && e.trustees.is_none()) {
+        return Err(fail(format!(
+            "{} has a permission entry of a kind that cannot be read; it was not changed",
+            path.display()
+        )));
+    }
+    // Every explicit entry naming a target goes, of any kind (allow, deny, object, callback,
+    // compound): a sandbox that created an object chose its first descriptor itself.
+    let hit = entries.iter().any(|e| !e.inherited && e.names(targets));
     if !hit && !drop_label {
         return Ok(false);
     }
     // Explicit entries of other principals stay; inherited ones are recomputed by Windows.
     let kept: Vec<&AceCopy> = entries
         .iter()
-        .filter(|e| !e.inherited && !targets.contains(&e.sid.as_str()))
+        .filter(|e| !e.inherited && !e.names(targets))
         .collect();
-    let acl = build_acl(&kept)?;
+    let acl = build_acl(&kept, revision)?;
     let new_owner = match owner {
         Some(sid) if sid != current_owner => Some(parse_sid(sid)?),
         _ => None,
@@ -1295,7 +1373,7 @@ fn strip_provisioning_acl(
     })?;
     if drop_label {
         // An ACL without a label entry removes the Low label set by provisioning.
-        let empty = build_acl(&[])?;
+        let empty = build_acl(&[], ACL_REVISION as u8)?;
         status("Remove workspace integrity label", unsafe {
             SetNamedSecurityInfoW(
                 wide(path)?.as_ptr(),
@@ -1311,62 +1389,269 @@ fn strip_provisioning_acl(
     Ok(true)
 }
 
+/// What restoring a kept workspace left undone.
+#[derive(Debug, Default)]
+struct WorkspaceRestore {
+    /// Folders whose content could not be listed.
+    skipped: usize,
+    /// Objects that may still carry entries of the sandbox (path and reason): an entry that
+    /// cannot be read, a link that cannot be opened as itself, a write that failed.
+    unjudged: Vec<String>,
+    /// Links left with no permission entries (they had entries only for the sandbox).
+    emptied: Vec<String>,
+}
+impl WorkspaceRestore {
+    const LISTED: usize = 20;
+    fn warnings(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .unjudged
+            .iter()
+            .take(Self::LISTED)
+            .map(|u| format!("Workspace permissions NOT restored for {u}"))
+            .collect();
+        if self.unjudged.len() > Self::LISTED {
+            out.push(format!(
+                "Workspace permissions NOT restored for {} more objects",
+                self.unjudged.len() - Self::LISTED
+            ));
+        }
+        out.extend(
+            self.emptied
+                .iter()
+                .take(Self::LISTED)
+                .map(|path| attach::emptied_note(path, attach::Emptied::Link)),
+        );
+        if self.emptied.len() > Self::LISTED {
+            out.push(format!(
+                "{} more links in the workspace now have no permission entries; do not reset them (that would act on what they point to), review them and delete the ones you do not need",
+                self.emptied.len() - Self::LISTED
+            ));
+        }
+        out
+    }
+}
+
+/// A link inside a kept workspace, as detach treats links: opened as itself (never followed),
+/// every entry of any kind naming a sandbox principal removed, a sandbox-owned link handed
+/// back to the host. The link's target is never opened.
+fn restore_workspace_link(path: &Path, sids: &attach::SandboxSids) -> Result<bool> {
+    let file = attach::open_object(path, true)?;
+    if !file
+        .metadata()
+        .is_ok_and(|m| attach::is_link(m.file_attributes()))
+    {
+        return Err(fail("it is no longer a link; it was not changed"));
+    }
+    attach::strip_with(&file, sids, false).map(|(_, _, _, emptied)| emptied)
+}
+
 /// Turns a kept workspace back into a normal user folder: owner is the host, the entries for
 /// the account, package and writer group and the provisioning label are gone, and inheritance
-/// from the parent is on again. Children that carry exactly such explicit entries are
-/// restored too; inherited entries follow automatically. Returns the number of children that
-/// could not be read or changed.
+/// from the parent is on again. Children that carry such explicit entries (of any kind) are
+/// restored too; inherited entries follow automatically. Links are handled as themselves and
+/// never followed. What could not be restored is returned.
 fn restore_workspace_permissions(
     workspace: &Path,
-    host_sid: &str,
-    targets: &[&str],
-) -> Result<usize> {
+    sids: &attach::SandboxSids,
+) -> Result<WorkspaceRestore> {
     enable_restore_privilege();
-    strip_provisioning_acl(workspace, targets, Some(host_sid), true)?;
-    let mut skipped = 0;
+    let (host_sid, targets) = (
+        sids.host.as_str(),
+        [
+            sids.account.as_str(),
+            sids.package.as_str(),
+            sids.writer.as_str(),
+        ],
+    );
+    strip_provisioning_acl(workspace, &targets, Some(host_sid), true)?;
+    let mut outcome = WorkspaceRestore::default();
     let mut pending = vec![workspace.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
-            skipped += 1;
+            outcome.skipped += 1;
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            // Links are never followed or modified.
+            // Links are opened as themselves and never followed; nothing below one is walked.
             if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                match restore_workspace_link(&path, sids) {
+                    Ok(true) => outcome.emptied.push(path.display().to_string()),
+                    Ok(false) => {}
+                    Err(error) => outcome.unjudged.push(format!(
+                        "{} (a link: {})",
+                        path.display(),
+                        error.message
+                    )),
+                }
                 continue;
             }
             if metadata.is_dir() {
-                pending.push(entry.path());
+                pending.push(path.clone());
             }
-            let owner = read_workspace_security(&entry.path())
+            let owner = read_workspace_security(&path)
                 .ok()
                 .map(|(owner, _)| owner)
                 .filter(|owner| targets.contains(&owner.as_str()) || trusted_owner(owner));
-            if strip_provisioning_acl(
-                &entry.path(),
-                targets,
-                owner.as_deref().map(|_| host_sid),
-                false,
-            )
-            .is_err()
+            if let Err(error) =
+                strip_provisioning_acl(&path, &targets, owner.as_deref().map(|_| host_sid), false)
             {
-                skipped += 1;
+                outcome
+                    .unjudged
+                    .push(format!("{} ({})", path.display(), error.message));
             }
         }
     }
-    Ok(skipped)
+    Ok(outcome)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_cleanup;
     use super::*;
 
     #[test]
+    fn a_kept_workspace_loses_entries_of_every_kind_that_name_the_sandbox() {
+        let outer = test_cleanup::scratch_dir();
+        let host = current_sid().unwrap();
+        let (user, package, writer, other) = (
+            "S-1-5-21-1-2-3-1001",
+            "S-1-15-2-1-2-3-4-5-6-7",
+            "S-1-5-21-1-2-3-1003",
+            "S-1-5-21-1-2-3-2001",
+        );
+        let file = outer.path().join("planted.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let when = "(Member_of {SID(BA)})";
+        let guid = "bf967aba-0de6-11d0-a285-00aa003049e2";
+        set_acl(
+            &file,
+            &format!(
+                "O:{host}D:P(A;;FA;;;{host})(XA;;FA;;;{user};{when})(OA;;FA;{guid};;{package})(XD;;FW;;;{writer};{when})(A;;FR;;;{other})(XA;;FR;;;{other};{when})"
+            ),
+        )
+        .unwrap();
+        let targets = [user, package, writer];
+        let (_, before) = read_workspace_security(&file).unwrap();
+        assert!(before.iter().any(|e| e.names(&targets)));
+        assert!(strip_provisioning_acl(&file, &targets, None, false).unwrap());
+        let (_, after) = read_workspace_security(&file).unwrap();
+        assert!(after.iter().all(|e| !e.names(&targets)));
+        assert_eq!(after.iter().filter(|e| e.names(&[other])).count(), 2);
+        assert!(after.iter().any(|e| e.names(&[&host])));
+    }
+
+    /// Puts the DACL of an SDDL string on one object, opened as itself (never followed).
+    fn set_own_dacl(path: &Path, sddl: &str) {
+        let sd = descriptor(sddl).unwrap();
+        let file = attach::open_object(path, true).unwrap();
+        let written = unsafe {
+            SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0)
+        };
+        assert_ne!(written, 0, "{sddl}: {}", std::io::Error::last_os_error());
+    }
+
+    #[test]
+    fn a_link_in_a_kept_workspace_loses_its_own_sandbox_entries_and_is_never_followed() {
+        let outer = test_cleanup::scratch_dir();
+        let workspace = outer.path().join("ws");
+        let target = outer.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let host = current_sid().unwrap();
+        let sids = attach::SandboxSids {
+            host: host.clone(),
+            account: "S-1-5-21-1-2-3-1001".into(),
+            package: "S-1-15-2-1-2-3-4-5-6-7".into(),
+            writer: "S-1-5-21-1-2-3-1003".into(),
+        };
+        let targets = [
+            sids.account.as_str(),
+            sids.package.as_str(),
+            sids.writer.as_str(),
+        ];
+        let junction = |link: &Path| {
+            let made = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        let (account, package) = (&sids.account, &sids.package);
+        let other = "S-1-5-21-1-2-3-2001";
+        set_own_dacl(
+            &target,
+            &format!("D:(A;OICI;FA;;;{host})(A;OICI;FA;;;{account})"),
+        );
+        let target_before = read_workspace_security(&target).unwrap().1.len();
+        // A junction the sandbox made, with entries of its own choosing (one conditional).
+        let link = workspace.join("out");
+        junction(&link);
+        set_own_dacl(
+            &link,
+            &format!(
+                "D:(A;;FA;;;{host})(A;OICI;FA;;;{account})(XA;;FA;;;{package};(Member_of {{SID(BA)}}))(A;;FR;;;{other})"
+            ),
+        );
+        let entries = |path: &Path| {
+            let file = attach::open_object(path, false).unwrap();
+            attach::entry_trustees(&file)
+        };
+        assert!(
+            entries(&link)
+                .iter()
+                .flatten()
+                .any(|t| targets.contains(&t.as_str()))
+        );
+        let outcome = match restore_workspace_permissions(&workspace, &sids) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("skipped: changing this ACL needs more rights here ({error})");
+                return;
+            }
+        };
+        assert!(outcome.unjudged.is_empty(), "{outcome:?}");
+        let after = entries(&link);
+        assert!(
+            !after
+                .iter()
+                .flatten()
+                .any(|t| targets.contains(&t.as_str())),
+            "{after:?}"
+        );
+        assert!(after.iter().flatten().any(|t| t == other), "{after:?}");
+        assert!(after.iter().flatten().any(|t| *t == host), "{after:?}");
+        let metadata = std::fs::symlink_metadata(&link).unwrap();
+        assert!(attach::is_link(metadata.file_attributes()), "still a link");
+        // Never followed: the target keeps its own entries, the sandbox one included.
+        let (_, target_after) = read_workspace_security(&target).unwrap();
+        assert_eq!(target_after.len(), target_before);
+        assert!(target_after.iter().any(|e| e.names(&[account.as_str()])));
+        // A link that cannot be opened as itself is reported by path and is not called restored.
+        let sealed = workspace.join("sealed");
+        junction(&sealed);
+        set_own_dacl(
+            &sealed,
+            &format!("D:(D;;WD;;;OW)(A;;FA;;;{host})(A;;FA;;;{account})"),
+        );
+        let outcome = restore_workspace_permissions(&workspace, &sids).unwrap();
+        assert_eq!(outcome.unjudged.len(), 1, "{outcome:?}");
+        assert!(outcome.unjudged[0].contains("sealed"), "{outcome:?}");
+        assert!(
+            outcome.warnings()[0].starts_with("Workspace permissions NOT restored for"),
+            "{:?}",
+            outcome.warnings()
+        );
+    }
+
+    #[test]
     fn restore_turns_a_provisioned_workspace_back_into_a_user_folder() {
-        let outer = tempfile::tempdir().unwrap();
+        let outer = test_cleanup::scratch_dir();
         let workspace = outer.path().join("ws");
         let host = current_sid().unwrap();
         let (user, package, writer) = (
@@ -1384,9 +1669,18 @@ mod tests {
         std::fs::write(workspace.join("child.txt"), b"x").unwrap();
         let targets = [user, package, writer];
         let (_, before) = read_workspace_security(&workspace).unwrap();
-        assert!(before.iter().any(|e| e.sid == user && !e.inherited));
-        match restore_workspace_permissions(&workspace, &host, &targets) {
-            Ok(skipped) => assert_eq!(skipped, 0),
+        assert!(before.iter().any(|e| e.names(&[user]) && !e.inherited));
+        let sids = attach::SandboxSids {
+            host: host.clone(),
+            account: user.into(),
+            package: package.into(),
+            writer: writer.into(),
+        };
+        match restore_workspace_permissions(&workspace, &sids) {
+            Ok(outcome) => assert!(
+                outcome.skipped == 0 && outcome.unjudged.is_empty(),
+                "{outcome:?}"
+            ),
             Err(error) => {
                 eprintln!("skipped: changing this ACL needs more rights here ({error})");
                 return;
@@ -1394,11 +1688,14 @@ mod tests {
         }
         let (owner, after) = read_workspace_security(&workspace).unwrap();
         assert_eq!(owner, host);
-        assert!(after.iter().all(|e| !targets.contains(&e.sid.as_str())));
-        assert!(after.iter().any(|e| e.sid == host), "other principals stay");
+        assert!(after.iter().all(|e| !e.names(&targets)));
+        assert!(
+            after.iter().any(|e| e.names(&[&host])),
+            "other principals stay"
+        );
         // Inherited entries of the child follow automatically.
         let (_, child) = read_workspace_security(&workspace.join("child.txt")).unwrap();
-        assert!(child.iter().all(|e| !targets.contains(&e.sid.as_str())));
+        assert!(child.iter().all(|e| !e.names(&targets)));
         // The Low label is gone.
         let (mut sacl, mut sd) = (null_mut(), null_mut());
         assert_eq!(
@@ -1422,10 +1719,8 @@ mod tests {
             "label removed"
         );
         // Running it again changes nothing and still succeeds.
-        assert_eq!(
-            restore_workspace_permissions(&workspace, &host, &targets).unwrap(),
-            0
-        );
+        let again = restore_workspace_permissions(&workspace, &sids).unwrap();
+        assert!(again.skipped == 0 && again.unjudged.is_empty(), "{again:?}");
     }
 
     #[test]
@@ -1556,14 +1851,17 @@ mod tests {
             expected_condition_bytes(&new, ConditionKind::Deny).unwrap(),
             new_bytes
         );
-        // Schemas 8 and 11 (runner without git settings), 12 and 13 (runner without crash mode) and 14 and 15 share the condition of
+        // Schemas 8 and 11 (runner without git settings), 12 and 13 (runner without crash mode) and 14 to 18 share the condition of
         // schema 8; every one of them is removable, none accepts the pre-8 condition.
         for schema in [
             GIT_OLD_SCHEMA,
             GIT_OLD_NETWORK_SCHEMA,
             CRASH_OLD_SCHEMA,
             CRASH_OLD_NETWORK_SCHEMA,
+            CONSOLE_POLICY_OLD_SCHEMA,
             SCHEMA,
+            PROXY_AUTH_OLD_NETWORK_SCHEMA,
+            CONSOLE_POLICY_OLD_NETWORK_SCHEMA,
             NETWORK_SCHEMA,
         ] {
             new.schema_version = schema;
@@ -1612,7 +1910,7 @@ mod tests {
         for path in paths {
             assert!(Pinned::open(Path::new(&path), "test").is_err(), "{path}");
         }
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_cleanup::scratch_dir();
         let nested = directory.path().join("provision");
         std::fs::create_dir(&nested).unwrap();
         assert!(Pinned::open(&nested, "test").is_ok());
@@ -1638,7 +1936,7 @@ mod tests {
 
     #[test]
     fn rejects_junctions_in_the_path_or_as_the_target() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_cleanup::scratch_dir();
         let real = directory.path().join("real");
         std::fs::create_dir_all(real.join("child")).unwrap();
         let link = directory.path().join("link");
@@ -1655,7 +1953,7 @@ mod tests {
 
     #[test]
     fn owner_must_be_administrators_or_system() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_cleanup::scratch_dir();
         let path = directory.path().join("owned");
         std::fs::create_dir(&path).unwrap();
         let pinned = Pinned::open(&path, "test").unwrap();
@@ -1674,7 +1972,7 @@ mod tests {
 
     #[test]
     fn acl_and_marker_requirements() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_cleanup::scratch_dir();
         let path = directory.path().join("ws");
         std::fs::create_dir(&path).unwrap();
         let host = current_sid().unwrap();
@@ -1697,7 +1995,7 @@ mod tests {
 
     #[test]
     fn removal_unlinks_junctions_and_deletes_the_manifest_last() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_cleanup::scratch_dir();
         let outside = directory.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("keep.txt"), b"not ours").unwrap();
@@ -1721,7 +2019,7 @@ mod tests {
 
     #[test]
     fn missing_manifest_is_reported_and_non_files_refused() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_cleanup::scratch_dir();
         let error = read_manifest(directory.path()).unwrap_err();
         assert!(
             error.to_string().contains("No provisioning.json"),
@@ -1733,7 +2031,7 @@ mod tests {
 
     #[test]
     fn pending_manifest_is_readable_for_recovery() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_cleanup::scratch_dir();
         let bytes = serde_json::to_vec(&manifest()).unwrap();
         std::fs::write(directory.path().join("provisioning.pending"), bytes).unwrap();
         let (read, name) = read_manifest(directory.path()).unwrap();
@@ -1811,7 +2109,7 @@ mod tests {
         assert!(workspace_refusal(true, false, false).is_some());
         assert!(workspace_refusal(true, true, false).is_none());
         assert!(workspace_refusal(true, false, true).is_none());
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_cleanup::scratch_dir();
         let path = directory.path().join("ws");
         std::fs::create_dir(&path).unwrap();
         let host = current_sid().unwrap();

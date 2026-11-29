@@ -262,7 +262,7 @@ not modified.
 | Empty writer group | `wwrite_<same 12 hex>` |
 | User profile with AppContainer registration | `C:\Users\wwbox_…`; the private temp is the package's `AC\Temp` |
 | WFP sublayer and seven filters | Keys recorded in `provisioning.json` |
-| Optional: four proxy permit filters, two listen blocks, loopback exemption, network tree | Only with `--network` (see "Network for approved hosts"); keys and tree recorded in `provisioning.json` (schema 15) |
+| Optional: four proxy permit filters, two listen blocks, loopback exemption, network tree | Only with `--network` (see "Network for approved hosts"); keys and tree recorded in `provisioning.json` (schema 18) |
 | Provisioning root | Runner copy, toolchain copies, credential, manifest, lock |
 | Workspace | Modify access for account, package and writer; inheritable Low label |
 | Attached project folders | Optional; Modify entries added to the existing DACL, hard denies, journal (see "Attaching an existing project folder") |
@@ -311,8 +311,8 @@ the deny descriptor every token of the account, the permit descriptor the plain,
 payload tokens of the manifest's package only, and nothing matches a descriptor of another user.
 `a_lowbox_token_needs_the_package_grant_in_the_wfp_condition` is the original proof.
 
-The manifest schema carries the condition: schemas 8 and later (14 without, 15 with the network
-option; 8 to 13 are the older spellings and are refused, see below) use the descriptors above; schemas 5 to
+The manifest schema carries the condition: schemas 8 and later (17 without, 18 with the network
+option; 8 to 16 are the older spellings and are refused, see below) use the descriptors above; schemas 5 to
 7 carry the old account-only descriptor. A provisioning of an
 older schema installed filters that did not match the payload: a launch and `ww sandbox doctor`
 refuse it with `sandbox_reprovision_required`, `ww sandbox attach` refuses it too, and the next
@@ -378,8 +378,13 @@ otherwise it is reported under `warnings` and left), the account, the writer
 group, the workspace (only on request) and the provisioning root. The root's
 other entries are deleted first and the manifest last, and already absent
 objects count as removed, so an interrupted run can simply be repeated. The
-workspace holds user data and is deleted only with `--remove-workspace`. A JSON
-report of every step is printed.
+workspace holds user data and is deleted only with `--remove-workspace`. A kept workspace
+gets normal user permissions back: owner, label and every entry of any kind naming the three
+sandbox SIDs are removed from it and from every object below it; links are opened as
+themselves (`FILE_FLAG_OPEN_REPARSE_POINT`), never followed, lose their own sandbox entries and
+are handed back to the user. An object with an entry that cannot be read, or a link that
+cannot be opened as itself, is named in `warnings`, and `workspace_permissions_restored` is then
+false. A JSON report of every step is printed.
 
 ## Attaching an existing project folder
 
@@ -476,6 +481,23 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     so detach does NOT hand such objects (or anything below them, at any depth) to the user: they
     stay owned by the sandbox account and are listed in `problems` ("created by the sandbox, left
     owned by the sandbox account; review before use", `left_sandbox_owned`).
+  - **Sandbox-created objects with permissions only for the sandbox.** A program in the sandbox
+    can create a file or folder whose permission list names only the sandbox principals. Detach
+    removes those entries and hands the object to the user, but no allow entry that applies to
+    the object itself is left (denies, inherit-only entries, entries without access and CREATOR
+    OWNER / CREATOR GROUP placeholders do not count), so it cannot be opened (it can still be
+    deleted). Detach does not guess new permissions (it never re-inherits from a parent that may
+    still carry sandbox entries); it succeeds and lists each such object in `problems` (after 20
+    paths one "N more objects" line). The path is shown only as sanitized data, because the name
+    is chosen by the sandbox: no note contains a command with a path. The advice is generic (give
+    the object the folder's normal permissions: Explorer, Properties, Security, Advanced, Enable
+    inheritance, or `icacls` with `/reset` on that file). A hard-linked file or a link with
+    several names keeps its owner (the descriptor is shared): when the sandbox account still owns
+    it, the note says so and that taking ownership needs an elevated terminal (`takeown`, then
+    `icacls /reset`). A junction or symbolic link, whoever owns it, gets no reset advice at all
+    (permission tools would act on its target): the note says to review it and delete the link if
+    it is not needed. A name that ends with a dot or a space (which most Windows tools ignore) is
+    flagged in the note. Links inside a kept workspace on removal get the same link note.
   - **Size limits.** The protected-path list is refused above 4000 entries or 512 KiB of journal
     JSON; the manifest keeps only the first 20 paths plus "... and N more" (the journal is the
     authority).
@@ -696,7 +718,7 @@ the first ACL change:
 | `ancestor_grants` | Per parent folder that got the metadata-only entry git needs (`path`, `volume_serial`, `file_id`, `sids`); detach removes exactly these (see "Git in an attached folder"). Default empty and not written when empty (older journals detach as before) |
 | `phase`, `objects_total`, `objects_done` | Progress |
 
-The manifest (schema 6 introduced attachments; the current schemas are 14 and 15) lists `attachments: [{id,
+The manifest (schema 6 introduced attachments; the current schemas are 17 and 18) lists `attachments: [{id,
 path, volume_serial, file_id, deny_paths, state}]`. Both files are writable by the host user,
 so neither is trusted by itself.
 
@@ -709,9 +731,35 @@ by the host, journal SIDs equal to the manifest's), strips only the three sandbo
 every descendant (entries of any other principal stay), removes the deny entries it added,
 hands objects owned by a sandbox SID back to the host, restores the root's saved descriptor
 (byte-identical when nothing else changed it; the report says so) and deletes the journal
-last. A replaced or moved folder is refused; a deleted folder only loses its journal.
-`--deprovision` detaches every attachment first and refuses when one cannot be detached unless
-`--keep-unrestorable-attachments` is passed.
+last. A replaced or moved folder is refused (the message says where the attached folder is now,
+when it can be found by its identity). When the recorded path no longer exists, the folder is
+looked up by its (volume serial, file id) on the volume of the nearest parent that can be opened
+(`OpenFileById`, read-only, also before the administrator prompt): only a folder that no longer
+exists anywhere on that volume loses its journal and record. A folder that was moved, renamed or
+deleted to the Recycle Bin keeps them (`attach_identity_mismatch`, naming its current path: move
+it back, then detach or attach there), and so does one whose volume is not there or cannot be
+checked (`detach_failed`: connect the drive and repeat; `ww sandbox remove
+--keep-unrestorable-attachments` is the way out for a folder lost for good). The journal-less
+route and `--deprovision` apply the same check.
+Without a readable journal (missing, or present but unreadable; also a folder that carries sandbox entries but has no record) `detach` cannot restore the root: it checks the same preconditions (identity from the manifest record, owned by the host), runs the repository-metadata report and the pending run comparison with no known deny targets (so everything is judged), removes every ACE of any kind (allow and deny, also object, conditional and compound entries) that names one of the three verified sandbox SIDs from the root and every descendant (links never followed but stripped as themselves, sandbox-owned objects handed back, hard-linked files lose only grants, never deny entries), removes the parent-folder entries of the account and package unless another attachment's journal records that parent (all are left when another journal cannot be read), lists unreviewed findings, and only then drops the record, the pending marker part and the findings file; an unreadable journal (a parse, schema or size failure) is moved to `attachment-<id>.unreadable-<time>` in the provisioning root, never deleted (a transient read error makes detach refuse), and `ww sandbox remove` deletes it with the root. Any failure, including a parent entry that cannot be removed, keeps the record, so launches stay blocked. The no-record variant needs sandbox entries of the folder's own: an explicit one, or inherited ones that no parent passes on any more (a folder moved out of an attached one keeps them); the parents are read (read-only, links never followed) and when the nearest parent with an explicit inheritable allow entry of the sandbox passes them on, that parent is named instead (`detach` of the parent removes them; a parent whose permissions cannot be read is named and nothing is changed). It also needs the full location rules (workspace and attached folders included; a folder inside one gets the overlap reason) and an identity that no record or journal owns. The Low label and the placeholder folders are not undone, and the report says so. A fresh `attach` of a folder that still carries entries of the sandbox is refused (`attach_sandbox_entries`, in the unelevated preview as well) so they are never saved as "original"; the message names the folder whose `detach` removes them (the folder itself, or the parent that passes them on), the same one `detach` accepts. `attach` on a recorded folder: `attached` retries the parent entries only; `attaching` resumes after the normal count and confirmation; `detaching` and a missing journal are refused before the administrator prompt.
+Entries are judged by their trustee SIDs whatever their kind: a sandbox that creates an object
+chooses its first descriptor itself (no `WRITE_DAC` is needed for that), so it can give it
+conditional (callback), object or compound entries as well as plain allow and deny entries.
+Both routes remove every entry of any kind that names one of the three verified sandbox SIDs;
+an entry whose layout is not known cannot be judged, and the object is reported as a failure
+instead of being handed back (delete it, or reset its permissions from an elevated terminal with
+`icacls "<path>" /reset /L`, and repeat; `--keep-unrestorable-attachments` is the way out when
+neither is possible). Links (junctions, symbolic links and other reparse points) inside
+the folder are opened as themselves (`FILE_FLAG_OPEN_REPARSE_POINT`), never followed: their own
+entries for the sandbox SIDs are removed and a sandbox-owned link is handed back like any other
+object the sandbox created (one inside repository metadata stays sandbox-owned and is listed);
+the link target is never opened or changed, and nothing below a link is walked.
+`--deprovision` detaches every attachment first, each by the route its journal allows, with the
+parent folders in scope exactly as for `detach` (a journal-less record loses its parent-folder
+entries too), and refuses when one cannot be detached unless `--keep-unrestorable-attachments`
+is passed. A refusal removes nothing: the account it disabled first is enabled again (the
+folders that were detached stay detached). With the flag, the warning names each kept folder
+with its original SDDL when its journal saved one, or says that none exists.
 
 ### Launch check
 
@@ -783,7 +831,9 @@ apply to another.
   not ready (unplugged, removable media) counts as missing, not as invalid. A launch that finds every
   attached folder missing leaves the marker closed.
 - Attach and detach (elevated) take the provisioning's invocation lock and refuse with
-  `sandbox_busy` while a sandbox run is active; attach also refuses while a crash receipt
+  `sandbox_busy` while a sandbox run is active (`ww sandbox status` and `doctor` show this as
+  `run_active`; the `--dry-run` preview of attach, detach and remove says that the real command
+  would be refused right now); attach also refuses while a crash receipt
   (`incomplete-run.json`, `cleanup_required`) or an open scan marker (`attach_run_unchecked`:
   the check after the last run has not run) exists, because that run's checks would not cover
   the new folder. Completing an interrupted attach of an already journalled folder is not
@@ -871,13 +921,26 @@ read-only downgrade.
 }
 ```
 
-The process ceiling counts every live Job member, including the trusted runner
-and console hosts (`conhost.exe`) that Windows starts for console children.
-The payload tree's own hidden console takes one slot for its console host (next
-to the runner), so the smallest valid limit is three. Leave headroom for Cargo,
-which runs rustc and the linker in parallel; 64 is a reasonable start. At exactly
-three the payload root gets the child-process restriction at creation (one
-runner, one single process and its console host).
+The process ceiling gates the trusted runner and the payload's own processes.
+The limit does not refuse the console hosts (`conhost.exe`, including those the system starts
+for console children and the payload tree's own hidden console), which are still included in
+the Job's `ActiveProcesses` accounting; they are full Job members: they are under the memory, CPU-time and UI limits and
+die with the Job (kill-on-close). Each console adds at most one host, so the live
+members are at most twice the limit. The smallest valid limit is three (the runner
+and the payload root). Leave headroom for Cargo, which runs rustc and the linker
+in parallel; 64 is a reasonable start. At exactly three the host binds the
+payload root, while it is still suspended, to a one-process leaf Job (verified before the
+payload is resumed), which refuses further programs. This is a resource limit, not a
+confinement boundary: the system-started console host is exempt from the creation gate, not from the
+accounting. Measured by the live cell `console-exemption` (Windows 11 26200, limit 3): every process
+creation the payload attempted (`conhost.exe` directly, copies and renamed images, ConPTY) failed
+with error 1816, so the exemption is not granted by image name, bytes or path to a process the
+payload creates itself; larger limits and the kernel's internal criterion were not measured (details
+in [security](security.md)). Any process that did escape the gate would still run with the same token,
+AppContainer, Job (memory, CPU time, UI limits, kill-on-close) and WFP filters. The one-process
+Job is created, bound and verified by the host; the runner cannot observe it. The runner sets no child-process restriction
+at any limit, because that restriction also blocks the start of the payload's own console host
+(the payload died with `0xC0000142`).
 Memory and user CPU time are aggregate Job limits. The full backend descriptor,
 manifest digest, account, runtime roots, environment and effective limits are
 part of the approval hash and are rechecked before dispatch. `process.run`,
@@ -888,10 +951,22 @@ and starts `cmd.exe /c exit 0` through the complete path.
 
 By default the doctor prints a short summary (`--verbose` adds the account and
 container identifiers; `--json` prints the full report). It also reports whether
-an unfinished-run receipt `incomplete-run.json` exists next to the manifest; that
-receipt blocks new runs until the provisioning is removed with
-`ww-windows-provision --deprovision <root>` and created again. The summary exits
-with status 3 when process tools are unavailable.
+an unfinished-run receipt `incomplete-run.json` exists next to the manifest. The
+receipt exists for the whole duration of every run (it is written before the first
+process starts and removed only when cleanup is confirmed), so the doctor and
+`ww sandbox status` tell the two cases apart by asking whether a run is active right
+now: with an active run the receipt is reported as expected ("present (a sandbox run
+is active right now; it is removed when the run ends)") and no recovery is suggested;
+without one it blocks new runs until the provisioning is removed with
+`ww-windows-provision --deprovision <root>` and created again; when that cannot be
+told, the receipt is reported with the advice to wait for a possibly active run
+first. The probe is read-only: it never takes the invocation lock (it tries to read the
+first byte of `invocation.lock`, which Windows refuses while a launch or session holds
+its exclusive range lock), so it cannot make a launch, attach or detach fail or wait.
+The JSON reports (`ww sandbox status --json`, and `ww sandbox doctor --json`
+as an added top-level key) carry `run_active`: `true`, `false` or `null` (cannot be told,
+or no provisioning). The summary exits with status 3 when process tools are
+unavailable.
 
 ## Verification
 
@@ -979,7 +1054,21 @@ breakaway authority.
 Before the first process is created, the host flushes a protected
 `incomplete-run.json` receipt. Only confirmed cleanup removes it, so after a
 host crash further tool calls fail with `cleanup_required` instead of reusing a
-workspace whose cleanup is uncertain. Stop all hosts, verify that no process of
+workspace whose cleanup is uncertain. The receipt therefore exists while a run is
+active too; `ww sandbox status` and `doctor` report it as a crash only when no run is
+active (they say so, without the remove-and-setup advice, while one is).
+Inside a werkWorker session whose own background process (`process.start`) is still running,
+further sandboxed tool calls fail with `background_process_active` (wait for it with
+`process.wait`, check `process.status`, or stop it with `process.cancel`), not with
+`cleanup_required`: only a receipt this session does not hold open is a crash. `ww sandbox
+remove` (and the elevated `--deprovision`) take the invocation lock before they change
+anything and are refused with `sandbox_busy` while a run is active, before the administrator
+prompt and again in the elevated step; the lock is released before the runtime folder is deleted. A damaged lock
+path never blocks the removal: a missing file, a folder or a link/reparse point there (checked
+without following it) counts as not held and is removed with the runtime folder; only a lock
+file that exists but cannot be opened is refused (`invocation_lock_denied`, checked before the
+prompt, naming the file and the fix). Attach, detach and launches still refuse an unusable lock
+(`invocation_lock_unusable`). Stop all hosts, verify that no process of
 the account remains, and use `--deprovision` plus a new provision if the
 original state cannot be restored. Workspace and private temp keep their build
 outputs and caches until removed.
@@ -1157,12 +1246,12 @@ The layer choice (in particular whether the exemption is enough without `interne
 follows from the documentation and is confirmed by the startup probe and the live test, not by
 this document. The resource assignment permit was corrected by the live test (see above).
 
-The manifest becomes schema 15 and gains `network_proxy` (ports, the six filter keys (four permits, two listen blocks),
+The manifest becomes schema 18 (15 before the git proxy-authentication entry was added, 16 before the single-process mode was fixed) and gains `network_proxy` (ports, the six filter keys (four permits, two listen blocks),
 `loopback_exempt`, the network tree, the CA bundle hash). Without the option the manifest is
-schema 14. Schemas 5 to 7 belong to filters that did not match the AppContainer payload; they are
+schema 17. Schemas 5 to 7 belong to filters that did not match the AppContainer payload; they are
 refused at launch (`sandbox_reprovision_required`) and only readable for removal and detaching.
 
-Schemas 12 to 15 have exactly the filters of schemas 8 and 11 (13 and 15: those of 10 and 11, account-only
+Schemas 12 to 18 have exactly the filters of schemas 8 and 11 (13, 15, 16 and 18: those of 10 and 11, account-only
 assign permits). They exist because the sandbox runner (copied into the provisioning at setup)
 learned to pass the payload's git settings (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
 `GIT_CONFIG_VALUE_n`: no credential helper, `safe.directory` for the attached folder, OpenSSL for
@@ -1171,14 +1260,23 @@ those keys. Provisionings of schema 8 and 11 are therefore refused at launch, do
 audit and attach with `sandbox_reprovision_required` ("set up by an older version whose sandbox
 runner cannot pass git settings (git in attached folders fails)"); the next step is
 `ww sandbox remove` (it detaches attached folders itself), then `ww sandbox setup` (with `--network` if
-it had the network option) and attach the folders again. Schemas 12 and 13 were the first with the git settings; schemas 14 and
-15 add a runner that sets `SEM_NOGPFAULTERRORBOX` for the payload (a crash opens no error dialog
+it had the network option) and attach the folders again. Schemas 12 and 13 were the first with the git settings; schemas 14, 15 and
+16 add a runner that sets `SEM_NOGPFAULTERRORBOX` for the payload (a crash opens no error dialog
 on the user's desktop, see [security](security.md)) and gives the payload tree its own hidden
 console on the private desktop (console programs started without redirection work and their
-output is captured; the console host takes one Job slot, see "Payload console" in
+output is captured; the console host is a Job member that the process limit does not refuse, see "Payload console" in
 [security](security.md)). Provisionings of schema 12 and 13 are refused
 the same way ("whose sandbox runner lets a crashing program open an error dialog on your
-desktop") and must be re-created. Removal and detaching accept 8, 11, 12, 13, 14 and 15 (and the
+desktop") and must be re-created. Schema 15 (network, runner without `http.proxyAuthMethod`) is refused the same way (it would fail every run with the network option) and must be re-created: `ww sandbox remove`, then `ww sandbox setup --network`.
+Schemas 17 and 18 add the single-process fix: the runner of schemas 14 and 16 gave the payload the
+child-process restriction at the smallest process limit (three), and that restriction also blocked
+the start of the payload's own console host, so every program run at that limit died in DLL
+initialisation (`0xC0000142`). The runner of schemas 17 and 18 sets no child-process restriction at
+any limit; at limit three the host's one-process leaf Job (verified before the payload is resumed)
+refuses every child. Provisionings of schema 14 and 16 are refused the same way ("whose sandbox
+runner cannot start a program with the single-process limit (its child-process restriction blocked
+the program's console host)"); re-create them with `ww sandbox remove`, then `ww sandbox setup`
+(`--network` if it had the network option) and attach the folders again. Removal and detaching accept 8, 11, 12, 13, 14, 15, 16, 17 and 18 (and the
 older removable schemas) with exact filter matching; cross combinations are rejected as before. A
 provisioning is never upgraded in place.
 
@@ -1262,9 +1360,9 @@ least one approved host (`net.proxy` grants). It then:
 | `HTTPS_PROXY`, `HTTP_PROXY`, `PIP_PROXY` | `http://run:<token>@127.0.0.1:<port>` (loopback only, 64 hex digits token, port 1024+; names are upper case because Windows folds case) |
 | `NO_PROXY` | empty: no host bypasses the proxy (the only variable allowed to be empty) |
 | `GIT_SSL_CAINFO`, `PIP_CERT`, `SSL_CERT_FILE` | the CA bundle in the read-only network tree |
-| `GIT_CEILING_DIRECTORIES` | the parent of the workspace (git never probes folders the account cannot read) |
+| `GIT_CEILING_DIRECTORIES` | the parent of the workspace in the ordinary spelling (`C:\...`, never `\\?\C:\...`, which git does not match; the host checks that it names the same folder, and both sides refuse a `\\` spelling); git never probes folders the account cannot read |
 | `GIT_TERMINAL_PROMPT=0` | no prompts |
-| `GIT_CONFIG_*` | the git settings list every run gets (below); with the network option it ends in `http.sslBackend=openssl`, because Schannel fails under the restricted token |
+| `GIT_CONFIG_*` | the git settings list every run gets (below); with the network option it ends in `http.sslBackend=openssl` (Schannel fails under the restricted token) and `http.proxyAuthMethod=basic` (curl would otherwise first send a request without proxy credentials, which the proxy rightly answers with 407 and counts as a denied connection) |
 | `PIP_DISABLE_PIP_VERSION_CHECK=1` | no self-check traffic |
 
    The CA bundle lives in the read-only network tree rather than in the private temp (which the
@@ -1299,7 +1397,7 @@ The payload token's default DACL already grants the account, the package and the
 
 Two things made git unusable inside an attached folder (live test of the schema 11 sandbox):
 
-- **Parent folders (F13).** Git's `safe_create_leading_directories` stats every component of the
+- **Parent folders.** Git's `safe_create_leading_directories` stats every component of the
   absolute path it is about to create, so `git init` and `git clone` fail with "unable to create
   directory" when one component is unreadable. The sandbox could stat the attached folder but not
   its parents (`C:\Temp` has no entry for the AppContainer package; `C:\Users\<host>` has none for
@@ -1315,15 +1413,36 @@ Two things made git unusable inside an attached folder (live test of the schema 
   parent that vanished or was replaced is reported, and a replaced one is never changed. Journals
   written before this change have no such field and detach as before; re-attach the folder to get
   the entries.
-- **Dubious ownership and the credential helper (F14, F15).** The host builds one
+- **Dubious ownership and the credential helper.** The host builds one
   `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` list for every tree run:
   `credential.helper` = empty (resets the helper list; the copied Git's system config would
   otherwise start `git credential-manager`, an msys shell that cannot run in the sandbox), for an
   attached workspace `safe.directory` = the folder (forward slashes, no trailing slash) and the
-  same with `/*` (repositories below it), and with the network option `http.sslBackend=openssl`.
-  Never `*`, never another folder, never a config file. The runner (schema 12 and later) accepts
-  exactly this shape and nothing else. `.git` stays write-denied for the sandbox; `safe.directory`
+  same with `/*` (repositories below it), and with the network option `http.sslBackend=openssl`
+  followed by `http.proxyAuthMethod=basic`.
+  Never `*`, never another folder, never a config file. The runner accepts exactly this shape and
+  nothing else (schema 17, or 18 with the network option; the `http.proxyAuthMethod` entry made
+  schema 15 obsolete). `.git` stays write-denied for the sandbox; `safe.directory`
   only lets git read it.
+- **Ordinary path spelling.** The host resolves the program, the working directory and
+  `GIT_CEILING_DIRECTORIES` to their canonical form first; the program and the working directory
+  are checked against every allowed root on that form. Only then does it pass the ordinary
+  spelling (`C:\...`) instead of `\\?\C:\...`, and only if that spelling resolves back to the
+  same path. Otherwise the program and the working directory are refused with `path_denied`; for
+  the ceiling (which has no allowed-root check of its own) the run gets no network
+  (`network_unavailable`). A `\\?\` program
+  path made `cmd.exe` set `COMSPEC` to that spelling, so every `cmd /c` pipe failed with "path not
+  found", and programs that read their own module path saw it too. The program keeps the
+  `\\?\` spelling only when the ordinary one would not fit `MAX_PATH` (the launch would fail
+  otherwise); `cmd` then still derives a `\\?\` COMSPEC. The runner needs no change for the
+  program path (it still requires an absolute `.exe`); the git config and ceiling checks did change,
+  which is why the network schema became 16 at that time (see "What the filters match" for the current schemas 17 and 18).
+- **Known limitations of cmd inside the sandbox.** `dir` and `vol` print "Access is denied" and
+  list nothing. Observed, not proven: they query the volume information of the drive root, which
+  the zero-capability AppContainer cannot open, and nothing is granted on a drive root for it.
+  Use `git ls-files`, Git's `ls`, or the agent's file tools. `PATH` holds only the toolchain roots
+  (not System32), so System32 tools such as `where` or `findstr` are not found by name inside
+  `cmd`; a bare program name given to `ww` itself still resolves in System32 as before.
 
 msys shells (`sh`, `bash`) still do not run in the sandbox (an AppContainer may not create objects
 in the global namespace); that is a limit of the sandbox, not something these settings change.

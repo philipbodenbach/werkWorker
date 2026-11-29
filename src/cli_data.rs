@@ -1388,13 +1388,22 @@ impl Collector<'_> {
     }
 }
 
+/// Only "not found" means a file is absent; any other error (access denied, ...) leaves it
+/// unknown, which callers treat as present.
+fn absent(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// Informational read of `native-sandbox.json` (the host loads it with full trust checks).
 /// Whether the saved sandbox settings use `path` as the provisioned workspace. Fails closed:
 /// a settings file or a provisioning manifest that exists but cannot be read or parsed counts
 /// as "in use" (the folder is then neither listed nor purged), because the sandbox may still
 /// need it. Paths compare canonically and case-insensitively (Windows paths are).
 fn workspace_in_use(host_config: &Path, path: &Path) -> bool {
-    if fs::symlink_metadata(host_config).is_err() {
+    if absent(host_config) {
         return false;
     }
     let Ok(config) = read_host_config(host_config) else {
@@ -1403,7 +1412,7 @@ fn workspace_in_use(host_config: &Path, path: &Path) -> bool {
     let Some(tree) = &config.windows_process_tree else {
         return false;
     };
-    if fs::symlink_metadata(&tree.provisioning).is_err() {
+    if absent(&tree.provisioning) {
         return false;
     }
     let Some(workspace) = provisioned_workspace(&config) else {
@@ -1509,24 +1518,43 @@ pub async fn collect_all(loc: &Locations, only: Option<DataKind>) -> Vec<KindRep
     reports
 }
 
-fn print_kinds(reports: &[KindReport], entries: bool) {
-    println!(
-        "{:<13} {:<16} {:>8} {:>10}  {:<16}  PATH",
+/// The KIND column is as wide as the longest kind name (at least its header).
+fn kind_width(reports: &[KindReport]) -> usize {
+    reports
+        .iter()
+        .map(|r| r.kind.name().len())
+        .chain(["KIND".len()])
+        .max()
+        .unwrap_or(4)
+}
+
+fn kind_header(width: usize) -> String {
+    format!(
+        "{:<width$} {:<16} {:>8} {:>10}  {:<16}  PATH",
         "KIND", "STATE", "ITEMS", "SIZE", "LAST CHANGE"
-    );
+    )
+}
+
+fn kind_row(report: &KindReport, width: usize) -> String {
+    format!(
+        "{:<width$} {:<16} {:>8} {:>10}  {:<16}  {}",
+        report.kind.name(),
+        report.state,
+        report.items,
+        human_size(report.bytes),
+        report.last_change.as_deref().unwrap_or("-"),
+        report
+            .path
+            .as_ref()
+            .map_or("-".to_owned(), |p| p.display().to_string())
+    )
+}
+
+fn print_kinds(reports: &[KindReport], entries: bool) {
+    let width = kind_width(reports);
+    println!("{}", kind_header(width));
     for report in reports {
-        println!(
-            "{:<13} {:<16} {:>8} {:>10}  {:<16}  {}",
-            report.kind.name(),
-            report.state,
-            report.items,
-            human_size(report.bytes),
-            report.last_change.as_deref().unwrap_or("-"),
-            report
-                .path
-                .as_ref()
-                .map_or("-".to_owned(), |p| p.display().to_string())
-        );
+        println!("{}", kind_row(report, width));
         if report.state != "absent" || report.note.is_some() {
             if let Some(note) = &report.note {
                 println!("    {note}");
@@ -1980,11 +2008,89 @@ fn net_hosts(file: &serde_json::Value) -> usize {
 mod tests {
     use super::*;
 
+    fn kind_report(kind: DataKind) -> KindReport {
+        KindReport {
+            kind,
+            path: None,
+            items: 1,
+            files: 1,
+            bytes: 10,
+            last_change_ms: None,
+            last_change: None,
+            state: "present".into(),
+            remove_with: "x",
+            note: None,
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_kind_column_fits_the_longest_kind_name() {
+        let reports: Vec<_> = DataKind::LISTED.iter().map(|k| kind_report(*k)).collect();
+        let width = kind_width(&reports);
+        assert_eq!(width, "sandbox-cargo-cache".len());
+        // Every row's STATE column starts at the same offset as the header's.
+        let offset = |line: &str, needle: &str| line.find(needle).unwrap();
+        let header = kind_header(width);
+        let state = offset(&header, "STATE");
+        assert_eq!(state, width + 1);
+        for report in &reports {
+            let row = kind_row(report, width);
+            assert_eq!(&row[state..state + 7], "present", "{row}");
+            assert!(row[..width].trim_end() == report.kind.name());
+        }
+        // A short list keeps at least the header's width.
+        assert_eq!(kind_width(&[kind_report(DataKind::Temp)]), 4);
+    }
+
     #[test]
     fn utc_formatting_matches_known_dates() {
         assert_eq!(format_utc(0), "1970-01-01 00:00");
         assert_eq!(format_utc(1_700_000_000_000), "2023-11-14 22:13");
         assert_eq!(format_utc(951_782_400_000), "2000-02-29 00:00");
+    }
+
+    /// A path the file system rejects with an error other than "not found" (an embedded NUL).
+    fn unreadable_path(dir: &Path) -> PathBuf {
+        dir.join("a\0b")
+    }
+
+    #[test]
+    fn only_not_found_means_a_file_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(absent(&dir.path().join("missing.json")));
+        assert!(!absent(dir.path()));
+        assert!(!absent(&unreadable_path(dir.path())));
+    }
+
+    #[test]
+    fn workspace_in_use_fails_closed_on_errors_other_than_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        // No settings file: not in use.
+        assert!(!workspace_in_use(&dir.path().join("none.json"), &ws));
+        // A settings path that cannot be examined: in use.
+        assert!(workspace_in_use(&unreadable_path(dir.path()), &ws));
+        // Settings without a provisioning, or whose manifest is really absent: not in use.
+        let config = dir.path().join("native-sandbox.json");
+        fs::write(&config, "{}").unwrap();
+        assert!(!workspace_in_use(&config, &ws));
+        let write_config = |manifest: &Path| {
+            let json = serde_json::json!({"windows_process_tree": {"provisioning": manifest}});
+            fs::write(&config, json.to_string()).unwrap();
+        };
+        write_config(&dir.path().join("provisioning.json"));
+        assert!(!workspace_in_use(&config, &ws));
+        // A manifest path that cannot be examined: in use.
+        write_config(&unreadable_path(dir.path()));
+        assert!(workspace_in_use(&config, &ws));
+        // A readable manifest still decides by workspace.
+        let manifest = dir.path().join("provisioning.json");
+        fs::write(&manifest, serde_json::json!({"workspace": ws}).to_string()).unwrap();
+        write_config(&manifest);
+        assert!(workspace_in_use(&config, &ws));
+        assert!(!workspace_in_use(&config, &dir.path().join("other")));
     }
 
     #[test]

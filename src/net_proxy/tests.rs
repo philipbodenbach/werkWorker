@@ -426,12 +426,38 @@ async fn telemetry_is_content_free_and_receipt_is_bounded() {
     assert_eq!(p.totals().connections_denied["not_allowed"], 41);
 }
 
+/// The first port of 21 consecutive loopback ports (both families) that are free right now,
+/// from a band below the default ephemeral ranges (Linux 32768+, Windows 49152+) and below the
+/// band of the proxy tests in `runtime::windows_net_run` (30000+). Ports handed out by
+/// `bind(:0)` or taken by outgoing connections of the tests running in parallel therefore do
+/// not normally land inside a range chosen here (a machine can configure other ephemeral
+/// ranges); every port is bound for real, so one that is excluded or busy (for example a
+/// Windows excluded port range) fails the bind and that start is skipped. The counter keeps
+/// two tests of this file apart.
+fn free_range_start() -> u16 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let v6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+    for _ in 0..2000 {
+        // The process id spreads concurrent test processes over the band.
+        let step = NEXT.fetch_add(32, Ordering::SeqCst) + std::process::id() as usize * 32 * 37;
+        let start = 20_000 + (step % 9_000) as u16;
+        let free = (start..=start + 20).all(|port| {
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+                && (!v6 || std::net::TcpListener::bind(("::1", port)).is_ok())
+        });
+        if free {
+            return start;
+        }
+    }
+    panic!("no free test port range");
+}
+
 #[tokio::test]
 async fn binds_loopback_in_range_and_on_ipv6() {
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = probe.local_addr().unwrap().port();
+    let base = free_range_start();
+    let _probe = TcpListener::bind(("127.0.0.1", base)).await.unwrap();
     // The probe port is busy, so the range must skip to a later free port.
-    let hi = base.saturating_add(20);
+    let hi = base + 20;
     let c = ProxyConfig {
         bind: Bind::Range(base, hi),
         ..cfg(Limits::default(), false)
@@ -458,6 +484,28 @@ async fn binds_loopback_in_range_and_on_ipv6() {
     )
     .await;
     assert!(r.is_err());
+    p.shutdown();
+}
+
+#[tokio::test]
+async fn range_moves_on_when_only_the_ipv6_port_is_busy() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("SKIPPED: no IPv6 loopback");
+        return;
+    }
+    let base = free_range_start();
+    // Only ::1 is occupied; 127.0.0.1:base is free, but a proxy needs both families on the
+    // same port, so the range must move both on to the next port.
+    let _v6_only = std::net::TcpListener::bind(("::1", base)).unwrap();
+    let c = ProxyConfig {
+        bind: Bind::Range(base, base + 20),
+        ..cfg(Limits::default(), false)
+    };
+    let (p, _) = proxy_with(&[], None, c).await;
+    assert_eq!(p.addrs.len(), 2);
+    assert!(p.addrs[0].is_ipv4() && p.addrs[1].is_ipv6());
+    assert_eq!(p.addrs[0].port(), p.addrs[1].port());
+    assert!((base + 1..=base + 20).contains(&p.addrs[0].port()));
     p.shutdown();
 }
 

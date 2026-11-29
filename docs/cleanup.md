@@ -148,22 +148,39 @@ protected provisioning root holds one journal per folder (`attachment-<id>.json`
 identity, the original security descriptor, what was added, the protected paths, the status
 `attaching`, `attached` or `detaching`); the provisioning manifest lists the folders too.
 
-- **Detach, never delete.** `ww sandbox detach <folder>` is the only removal. It gives the
-  folder exactly its saved permissions back, removes only the three sandbox entries below it,
-  hands files the sandbox created back to you and deletes the journal last. Run it again
-  after a crash: it resumes from the journal. The folder and its files are never deleted,
-  and `ww data purge` and `ww uninstall` never touch them.
-- **`ww sandbox remove`** detaches every attached folder first (each one verified) and stops
-  if one cannot be detached, so no folder keeps sandbox permissions by accident.
-  `--keep-unrestorable-attachments` removes the sandbox anyway; the report then names the
-  folder and its original permissions (SDDL) because the journal goes with the runtime
-  folder.
+- **Detach, never delete.** `ww sandbox detach <folder>` is the only removal. With its journal
+  it gives the folder exactly its saved permissions back, removes every entry naming one of
+  the three sandbox principals below it (of any kind, also on links inside the folder, which
+  are never followed), hands objects the sandbox created back to you and deletes the journal
+  last. Run it again after a crash: it resumes from the journal. The folder and its files are
+  never deleted, and `ww data purge` and `ww uninstall` never touch them.
+- **Without a readable journal** (missing, or unreadable) the saved permissions are gone:
+  detach then removes every permission entry of the sandbox from the folder and everything
+  in it and the parent-folder entries nobody else records, and only then drops the record;
+  it cannot restore the original permissions and says so. An unreadable journal is never
+  deleted: it stays in the provisioning root as `attachment-<id>.unreadable-<time>` (restore
+  it from a backup first if you have one; delete it when you do not need it).
+  `ww sandbox remove` deletes it with the runtime folder.
+- **`ww sandbox remove`** detaches every attached folder first (each one verified, each by
+  the route its journal allows) and stops if one cannot be detached, so no folder keeps
+  sandbox permissions by accident; the sandbox is not removed then, the folders that could
+  be detached stay detached, and the sandbox account is enabled again. `--keep-unrestorable-attachments` removes the sandbox anyway; the report
+  then names the folder and, when its journal saved them, its original permissions (SDDL),
+  because the journal goes with the runtime folder. For a record without a readable journal
+  there is no such copy, and the report says so.
 - **States.** `attached` is verified against the real folder; `partial` means a protection
   is missing; `drift` means the folder no longer matches its journal (changed permissions,
   replaced folder, missing journal); `journal pending` means an attach or detach was
   interrupted. A folder that is not `attached` is not used as a workspace.
-- **Deleted folders.** If an attached folder was deleted or replaced, `detach` removes the
-  journal without touching anything else (a replaced folder is refused and reported).
+- **Deleted, moved or unreachable folders.** If an attached folder no longer exists anywhere
+  on its volume (it is looked up by its identity), `detach` removes the journal and the
+  record without touching anything else. A folder that was moved, renamed or deleted to the
+  Recycle Bin keeps its journal and record, and the message names where it is now; one on a
+  drive that is not connected keeps them too (connect it and repeat). A replaced folder is
+  refused and reported. A folder lost for good together with its drive can only be left
+  behind with `ww sandbox remove --keep-unrestorable-attachments`; a clone of the drive with
+  the same volume serial number can make a folder look present or moved, so check the
+  message before you act on it.
 
 ### Network option of the process sandbox
 

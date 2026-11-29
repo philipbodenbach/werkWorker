@@ -17,11 +17,70 @@ const RECEIPT_FILE: &str = "incomplete-run.json";
 
 static HOST_SANDBOX: OnceLock<Sandbox> = OnceLock::new();
 static OUTSIDE_TREE_WORKSPACE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static OUTSIDE_TREE_MANIFEST: OnceLock<Option<PathBuf>> = OnceLock::new();
+static OUTSIDE_TREE_ATTACHED: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
 /// Remember that a saved process-tree profile exists for another workspace than the current
 /// one, so doctor, the Sandbox tab and approvals can say which profile is active.
-pub fn set_outside_tree_workspace(provisioned: Option<PathBuf>) {
+/// `manifest` is that profile's provisioning manifest: the usable folders attached to it are
+/// named too. Nothing is read here (this runs on every start): the attached folders are
+/// verified only when doctor or an approval first names them.
+pub fn set_outside_tree_workspace(provisioned: Option<PathBuf>, manifest: Option<&Path>) {
+    let manifest = provisioned.as_ref().and(manifest).map(Path::to_path_buf);
+    let _ = OUTSIDE_TREE_MANIFEST.set(manifest);
     let _ = OUTSIDE_TREE_WORKSPACE.set(provisioned);
+}
+
+/// The folders attached to the other profile that a run there could really use (verified
+/// once, on first use).
+fn outside_tree_attached() -> Vec<PathBuf> {
+    OUTSIDE_TREE_ATTACHED
+        .get_or_init(|| {
+            let manifest = OUTSIDE_TREE_MANIFEST.get().cloned().flatten();
+            usable_attachments(&attachments_of(manifest.as_deref()))
+        })
+        .clone()
+}
+
+/// Of (path, health label, detail), the folders whose health is "attached".
+fn usable_attachments(attachments: &[(PathBuf, String, String)]) -> Vec<PathBuf> {
+    attachments
+        .iter()
+        .filter(|(_, health, _)| health == "attached")
+        .map(|(path, _, _)| path.clone())
+        .collect()
+}
+
+/// At most this many attached folders are named in one line; the rest are counted.
+const NAMED_ATTACHED: usize = 2;
+
+/// "<workspace>", "<workspace> and 1 attached folder: <path>", "<workspace> and N attached
+/// folders: <a>, <b>" or, beyond two, "... <a>, <b> and M more".
+fn provisioned_scope(workspace: &Path, attached: &[PathBuf]) -> String {
+    let names: Vec<String> = attached
+        .iter()
+        .take(NAMED_ATTACHED)
+        .map(|p| p.display().to_string())
+        .collect();
+    let more = attached.len().saturating_sub(NAMED_ATTACHED);
+    let tail = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    match attached.len() {
+        0 => workspace.display().to_string(),
+        1 => format!(
+            "{} and 1 attached folder: {}",
+            workspace.display(),
+            names[0]
+        ),
+        n => format!(
+            "{} and {n} attached folders: {}{tail}",
+            workspace.display(),
+            names.join(", ")
+        ),
+    }
 }
 
 fn outside_tree_workspace() -> Option<PathBuf> {
@@ -52,9 +111,14 @@ pub struct DoctorContext {
     pub manifest_exists: bool,
     /// `incomplete-run.json` next to the manifest.
     pub receipt_exists: bool,
+    /// Whether a sandbox run is active right now (`Some`), or that this cannot be told
+    /// (`None`); see [`run_active_in`]. The receipt exists for the whole duration of a run.
+    pub run_active: Option<bool>,
     /// A saved process-tree profile exists, but for this other workspace; the default
     /// single-process profile is active here.
     pub outside_tree_workspace: Option<PathBuf>,
+    /// The folders attached to that other profile (the process tree profile works there too).
+    pub outside_tree_attached: Vec<PathBuf>,
     /// Attached project folders: (folder, state such as "attached" or "drift", detail).
     pub attachments: Vec<(PathBuf, String, String)>,
     /// Per attached folder: repository metadata the sandbox created (left as it is) or a note
@@ -236,6 +300,57 @@ pub async fn context_for_blocking(sandbox: &Sandbox) -> DoctorContext {
         .unwrap_or_default()
 }
 
+/// Whether a sandbox run of the provisioning in `root` is active right now: `Some(true)`,
+/// `Some(false)`, or `None` when it cannot be told (and off Windows). Read-only: it takes no
+/// lock, so it cannot make a launch, attach or detach fail or wait.
+pub fn run_active_in(root: &Path) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        werk_worker::runtime::windows_provision::run_active(root)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        None
+    }
+}
+
+/// Value of the "Unfinished-run receipt" line when the receipt file exists. The receipt
+/// exists for the whole duration of every run, so it is a crash only when no run is active.
+pub fn receipt_present_text(run_active: Option<bool>) -> &'static str {
+    match run_active {
+        Some(true) => {
+            "present (a sandbox run is active right now; it is removed when the run ends)"
+        }
+        Some(false) => "PRESENT (blocks new runs)",
+        None => {
+            "PRESENT (blocks new runs unless a sandbox run is active right now; that could not be checked)"
+        }
+    }
+}
+
+/// What to do about a present receipt: nothing while a run is active, otherwise the recovery
+/// (first waiting, when a run may still be active).
+pub fn receipt_next_step(run_active: Option<bool>) -> Option<&'static str> {
+    match run_active {
+        Some(true) => None,
+        Some(false) => Some(
+            "a previous run did not finish cleanly. Run `ww sandbox remove`, then `ww sandbox setup`.",
+        ),
+        None => Some(
+            "a sandbox run may still be active right now (the receipt exists while one runs). If one is, wait for it to finish, then run `ww sandbox status` again. If the receipt is still there with no run active, a previous run did not finish cleanly: run `ww sandbox remove`, then `ww sandbox setup`.",
+        ),
+    }
+}
+
+/// The note the attach, detach and remove previews carry while the sandbox is in use. The
+/// real command takes the invocation lock first and is refused with `sandbox_busy`.
+pub fn run_active_refusal(what: &str) -> String {
+    format!(
+        "The sandbox is in use right now (a sandbox run, a sandboxed tool call of a werkWorker session, or `ww sandbox fetch`). The real {what} would be refused (`sandbox_busy`) until that has finished; nothing would be changed."
+    )
+}
+
 /// Collect the host facts for `sandbox`; reads the manifest and scans attached folders.
 pub fn context_for(sandbox: &Sandbox) -> DoctorContext {
     let manifest = sandbox
@@ -245,15 +360,20 @@ pub fn context_for(sandbox: &Sandbox) -> DoctorContext {
         .map(|tree| tree.provisioning.clone());
     let attachments = attachments_of(manifest.as_deref());
     let manifest_for_scan = manifest.clone();
+    // Receipt, probe, receipt: a run that ends in between is then reported as none (never as
+    // a crash).
+    let root = manifest.as_deref().and_then(Path::parent);
+    let receipt_before = root.is_some_and(|dir| dir.join(RECEIPT_FILE).exists());
+    let run_active = root.and_then(run_active_in);
+    let receipt_exists = receipt_before && root.is_some_and(|dir| dir.join(RECEIPT_FILE).exists());
     DoctorContext {
         platform: std::env::consts::OS.into(),
         manifest_exists: manifest.as_deref().is_some_and(Path::exists),
-        receipt_exists: manifest
-            .as_deref()
-            .and_then(Path::parent)
-            .is_some_and(|dir| dir.join(RECEIPT_FILE).exists()),
+        receipt_exists,
+        run_active,
         manifest,
         outside_tree_workspace: outside_tree_workspace(),
+        outside_tree_attached: outside_tree_attached(),
         sandbox_owned_metadata: sandbox_owned_metadata_of(manifest_for_scan.as_deref()),
         git_trust: git_trust_of(&attachments),
         attachments,
@@ -443,6 +563,8 @@ struct Problem {
     area: &'static str,
     code: String,
     detail: String,
+    /// Shown before the next step.
+    note: Option<&'static str>,
 }
 
 fn error_of(capability: &Value) -> Option<(String, String)> {
@@ -471,12 +593,14 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
             area: "Processes",
             code,
             detail,
+            note: None,
         });
     } else if !ready {
         problems.push(Problem {
             area: "Processes",
             code: "sandbox_unavailable".into(),
             detail: String::new(),
+            note: None,
         });
     }
     if let Some((code, detail)) = error_of(files) {
@@ -484,6 +608,7 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
             area: "Files",
             code,
             detail,
+            note: None,
         });
     }
     if tree && ctx.manifest.is_some() && !ctx.manifest_exists {
@@ -491,13 +616,18 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
             area: "Setup",
             code: "sandbox_unavailable".into(),
             detail: "The provisioning manifest does not exist.".into(),
+            note: None,
         });
     }
-    if ctx.receipt_exists {
+    // The receipt exists while a run is active: that is no problem, and no recovery applies.
+    if ctx.receipt_exists && ctx.run_active != Some(true) {
         problems.push(Problem {
             area: "Cleanup",
             code: "cleanup_required".into(),
             detail: "A crash receipt from an unfinished run is present.".into(),
+            note: ctx.run_active.is_none().then_some(
+                "A sandbox run may still be active right now (the receipt exists while one runs); that could not be checked. If one is, wait for it to finish, then run `ww sandbox doctor` again. Otherwise:",
+            ),
         });
     }
 
@@ -561,7 +691,7 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
             if ctx.manifest_exists { "yes" } else { "no" },
             manifest.display(),
             if ctx.receipt_exists {
-                "PRESENT (blocks new runs)"
+                receipt_present_text(ctx.run_active)
             } else {
                 "none"
             }
@@ -603,9 +733,14 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
         }
     } else if let Some(workspace) = &ctx.outside_tree_workspace {
         out.push_str(&format!(
-            "  Active here: single-process profile.\n  The process tree profile is set up only for {}.\n  To use it, run ww with --workspace \"{}\" (or pass --native-sandbox-config).\n",
+            "  Active here: single-process profile.\n  The process tree profile is set up only for {}.\n  To use it, run ww with --workspace \"{}\"{}, or pass --native-sandbox-config.\n",
+            provisioned_scope(workspace, &ctx.outside_tree_attached),
             workspace.display(),
-            workspace.display()
+            if ctx.outside_tree_attached.is_empty() {
+                ""
+            } else {
+                " or from an attached folder"
+            }
         ));
     } else if ctx.platform == "windows" {
         out.push_str(
@@ -623,6 +758,9 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
                 "  {}: {} [{}]\n",
                 problem.area, guide.title, problem.code
             ));
+            if let Some(note) = problem.note {
+                out.push_str(&format!("    {note}\n"));
+            }
             out.push_str(&format!("    Next step: {}\n", guide.next_step));
             if is_user_mismatch(&problem.detail) {
                 out.push_str(&format!("    {USER_MISMATCH_HELP}\n"));
@@ -714,7 +852,7 @@ pub fn boundary_line(sandbox: &Value) -> Option<String> {
     {
         parts.push(format!(
             "single-process profile; the process tree is set up only for {}",
-            workspace.display()
+            provisioned_scope(&workspace, &outside_tree_attached())
         ));
     }
     Some(parts.join(crate::cli_console::sep()))
@@ -1212,6 +1350,66 @@ Use --verbose for identifiers or --json for the full report.
     }
 
     #[test]
+    fn doctor_names_the_attached_folders_of_the_other_profile() {
+        let report = json!({"schema_version":2,"capabilities":{
+            "files":{"available":true},
+            "process":{"implemented":true,"available":true,"probe_verified":true,
+                "contract":{"backend":"windows-lpac-job","network":false}}},
+            "resource_limits":limits()});
+        let mut ctx = DoctorContext {
+            platform: "windows".into(),
+            outside_tree_workspace: Some(PathBuf::from(r"C:\ws\provisioned")),
+            outside_tree_attached: vec![PathBuf::from(r"C:\Temp\proj")],
+            ..Default::default()
+        };
+        let text = render_doctor(&report, &ctx, false);
+        assert!(
+            text.contains(
+                r"set up only for C:\ws\provisioned and 1 attached folder: C:\Temp\proj."
+            ),
+            "{text}"
+        );
+        ctx.outside_tree_attached.push(PathBuf::from(r"D:\other"));
+        let text = render_doctor(&report, &ctx, false);
+        assert!(
+            text.contains(r"and 2 attached folders: C:\Temp\proj, D:\other."),
+            "{text}"
+        );
+        assert_eq!(provisioned_scope(Path::new(r"C:\ws"), &[]), r"C:\ws");
+        assert!(
+            text.contains(
+                r#"run ww with --workspace "C:\ws\provisioned" or from an attached folder, or pass --native-sandbox-config."#
+            ),
+            "{text}"
+        );
+        // One line names at most two folders and counts the rest.
+        let three = [r"C:\a", r"C:\b", r"C:\c"].map(PathBuf::from);
+        assert_eq!(
+            provisioned_scope(Path::new(r"C:\ws"), &three),
+            r"C:\ws and 3 attached folders: C:\a, C:\b and 1 more"
+        );
+        // Only folders a run could use are named.
+        let listed = [
+            (
+                PathBuf::from(r"C:\ok"),
+                "attached".to_owned(),
+                String::new(),
+            ),
+            (
+                PathBuf::from(r"C:\drift"),
+                "drift".to_owned(),
+                String::new(),
+            ),
+            (
+                PathBuf::from(r"C:\pending"),
+                "journal pending".to_owned(),
+                String::new(),
+            ),
+        ];
+        assert_eq!(usable_attachments(&listed), [PathBuf::from(r"C:\ok")]);
+    }
+
+    #[test]
     fn doctor_explains_a_user_mismatch_with_the_next_step() {
         let report = json!({"schema_version":2,"capabilities":{
             "files":{"available":true},
@@ -1266,6 +1464,7 @@ Use --verbose for identifiers or --json for the full report.
             manifest: Some(PathBuf::from("C:\\prov\\manifest.json")),
             manifest_exists: true,
             receipt_exists: true,
+            run_active: Some(false),
             ..Default::default()
         };
         let text = render_doctor(&tree_report(), &ctx, false);
@@ -1273,6 +1472,85 @@ Use --verbose for identifiers or --json for the full report.
         assert!(text.contains("Unfinished-run receipt: PRESENT (blocks new runs)"));
         assert!(text.contains("Cleanup: Cleanup required first [cleanup_required]"));
         assert!(text.contains("`ww sandbox remove`"));
+    }
+
+    fn receipt_ctx(run_active: Option<bool>) -> DoctorContext {
+        DoctorContext {
+            platform: "windows".into(),
+            manifest: Some(PathBuf::from("C:\\prov\\manifest.json")),
+            manifest_exists: true,
+            receipt_exists: true,
+            run_active,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn doctor_tells_an_active_run_from_a_crashed_one() {
+        // Active: nothing to fix, no recovery advice.
+        let text = render_doctor(&tree_report(), &receipt_ctx(Some(true)), false);
+        assert!(text.starts_with("Sandbox: ready\n"), "{text}");
+        assert!(
+            text.contains("Unfinished-run receipt: present (a sandbox run is active right now; it is removed when the run ends)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Problems") && !text.contains("Cleanup"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("ww sandbox remove") && !text.contains("PRESENT"),
+            "{text}"
+        );
+        // Unknown: the receipt is reported, a run may still be active, then the advice.
+        let text = render_doctor(&tree_report(), &receipt_ctx(None), false);
+        assert!(
+            text.starts_with("Sandbox: ready, with open issues\n"),
+            "{text}"
+        );
+        assert!(text.contains("Unfinished-run receipt: PRESENT"), "{text}");
+        assert!(
+            text.contains("A sandbox run may still be active right now"),
+            "{text}"
+        );
+        assert!(
+            text.contains("wait for it to finish, then run `ww sandbox doctor` again"),
+            "{text}"
+        );
+        assert!(
+            text.find("may still be active").unwrap() < text.find("Next step").unwrap(),
+            "{text}"
+        );
+        assert!(text.contains("`ww sandbox remove`"), "{text}");
+        // Not active: today's wording.
+        let text = render_doctor(&tree_report(), &receipt_ctx(Some(false)), false);
+        assert!(
+            text.contains("Unfinished-run receipt: PRESENT (blocks new runs)"),
+            "{text}"
+        );
+        assert!(!text.contains("may still be active"), "{text}");
+    }
+
+    #[test]
+    fn receipt_texts_follow_the_run_state() {
+        assert!(receipt_present_text(Some(true)).starts_with("present (a sandbox run is active"));
+        assert_eq!(
+            receipt_present_text(Some(false)),
+            "PRESENT (blocks new runs)"
+        );
+        assert!(receipt_present_text(None).contains("could not be checked"));
+        assert!(receipt_next_step(Some(true)).is_none());
+        assert!(
+            receipt_next_step(Some(false))
+                .unwrap()
+                .contains("did not finish cleanly")
+        );
+        assert!(
+            receipt_next_step(None)
+                .unwrap()
+                .contains("wait for it to finish")
+        );
+        assert!(run_active_refusal("attach").contains("`sandbox_busy`"));
     }
 
     #[test]
@@ -1301,6 +1579,8 @@ Use --verbose for identifiers or --json for the full report.
             });
         let none = context_for(&sandbox);
         assert!(!none.manifest_exists && !none.receipt_exists);
+        #[cfg(windows)]
+        assert_eq!(none.run_active, Some(false));
         std::fs::write(&manifest, "{}").unwrap();
         std::fs::write(dir.join(RECEIPT_FILE), "{}").unwrap();
         let some = context_for(&sandbox);

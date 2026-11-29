@@ -444,16 +444,47 @@ fn not_supported() -> WorkerError {
 }
 
 /// `[y/N]` question; anything but an explicit yes is No.
-fn ask_default_no(question: &str) -> Result<bool> {
-    use std::io::{BufRead, Write};
-    print!("{question} [y/N] ");
-    std::io::stdout().flush()?;
+/// With `json`, the question goes to stderr so stdout carries only the JSON document.
+fn ask_default_no(question: &str, json: bool) -> Result<bool> {
+    ask_default_no_with(
+        channel(json, &mut std::io::stdout(), &mut std::io::stderr()),
+        &mut std::io::stdin().lock(),
+        question,
+    )
+}
+
+fn ask_default_no_with(
+    out: &mut dyn std::io::Write,
+    input: &mut dyn std::io::BufRead,
+    question: &str,
+) -> Result<bool> {
+    write!(out, "{question} [y/N] ")?;
+    out.flush()?;
     let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
+    input.read_line(&mut answer)?;
     Ok(matches!(
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+/// Where the human-readable text of a command goes: stdout, or stderr when `json` says stdout
+/// carries only the JSON document.
+fn channel<'a>(
+    json: bool,
+    out: &'a mut dyn std::io::Write,
+    err: &'a mut dyn std::io::Write,
+) -> &'a mut dyn std::io::Write {
+    if json { err } else { out }
+}
+
+/// Prints `text` (no newline added) on the channel [`channel`] picks.
+fn emit(json: bool, text: &str) {
+    let mut out = std::io::stdout();
+    let mut err = std::io::stderr();
+    let target = channel(json, &mut out, &mut err);
+    let _ = target.write_all(text.as_bytes());
+    let _ = target.flush();
 }
 
 fn no_terminal_error() -> WorkerError {
@@ -479,14 +510,31 @@ fn confirmation_path(yes: bool, terminal: bool) -> Result<()> {
 }
 
 pub(crate) fn confirm(question: &str) -> Result<bool> {
-    use std::io::{BufRead, IsTerminal, Write};
+    confirm_to(question, false)
+}
+
+/// [`confirm`]; with `json` the question goes to stderr (stdout carries only the JSON).
+pub(crate) fn confirm_to(question: &str, json: bool) -> Result<bool> {
+    use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         return Err(no_terminal_error());
     }
-    print!("{question} Type 'yes' to continue: ");
-    std::io::stdout().flush()?;
+    confirm_with(
+        channel(json, &mut std::io::stdout(), &mut std::io::stderr()),
+        &mut std::io::stdin().lock(),
+        question,
+    )
+}
+
+fn confirm_with(
+    out: &mut dyn std::io::Write,
+    input: &mut dyn std::io::BufRead,
+    question: &str,
+) -> Result<bool> {
+    write!(out, "{question} Type 'yes' to continue: ")?;
+    out.flush()?;
     let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
+    input.read_line(&mut answer)?;
     Ok(answer.trim().eq_ignore_ascii_case("yes"))
 }
 
@@ -545,7 +593,8 @@ pub(crate) mod windows {
             windows_provision::{
                 AttachmentHealth, AttachmentInfo, CONFIRM_OBJECTS, DenyList, DenyTarget,
                 LINKER_ENVIRONMENT_KEY, ProvisionManifest, ProvisionRequest, ProxyPorts,
-                list_attachments, network, plan_attachment,
+                deny_file_refusal, journal_less_reason, list_attachments, network, plan_attachment,
+                removal_routes,
             },
         },
     };
@@ -1455,7 +1504,7 @@ pub(crate) mod windows {
             let (mut output, mut tick_shown) = (String::new(), false);
             let mut forward = |text: &str, tick_shown: &mut bool, output: &mut String| {
                 if *tick_shown {
-                    print!("\r{:50}\r", "");
+                    eprint!("\r{:50}\r", "");
                     *tick_shown = false;
                 }
                 on_text(text);
@@ -1469,8 +1518,7 @@ pub(crate) mod windows {
                             break;
                         }
                         let seconds = started.elapsed().as_secs();
-                        print!("\r  ... elapsed {}:{:02}", seconds / 60, seconds % 60);
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        eprint!("\r  ... elapsed {}:{:02}", seconds / 60, seconds % 60);
                         tick_shown = true;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1484,7 +1532,7 @@ pub(crate) mod windows {
             }
             let _ = reader.join();
             if tick_shown {
-                print!("\r{:50}\r", "");
+                eprint!("\r{:50}\r", "");
             }
             match launched {
                 Ok(exit_code) => Ok(Outcome { exit_code, output }),
@@ -1509,18 +1557,27 @@ pub(crate) mod windows {
 
     impl JsonHider {
         pub fn filter(&mut self, text: &str) -> String {
-            let mut out = String::new();
+            self.split(text).0
+        }
+
+        /// The progress lines and the JSON lines of `text`, separately.
+        pub fn split(&mut self, text: &str) -> (String, String) {
+            let (mut progress, mut json) = (String::new(), String::new());
             for line in text.split_inclusive('\n') {
                 let trimmed = line.trim_end();
                 if self.inside {
                     self.inside = trimmed != "}";
+                    json.push_str(line);
                 } else if trimmed == "{" {
                     self.inside = true;
-                } else if !trimmed.starts_with('{') {
-                    out.push_str(line);
+                    json.push_str(line);
+                } else if trimmed.starts_with('{') {
+                    json.push_str(line);
+                } else {
+                    progress.push_str(line);
                 }
             }
-            out
+            (progress, json)
         }
     }
 
@@ -1542,21 +1599,59 @@ pub(crate) mod windows {
             .ok()
     }
 
+    /// The elevated sandbox action whose administrator prompt can be declined.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ElevatedAction {
+        Remove,
+        Attach,
+        Detach,
+    }
+
+    /// The elevation helper reports a declined prompt as `sandbox_setup_cancelled`; this names
+    /// the action that was actually cancelled so the next step is the right command. A declined
+    /// prompt never started the administrator step, so nothing was changed in any case.
+    pub(crate) fn cancelled_for(error: WorkerError, action: ElevatedAction) -> WorkerError {
+        if error.code != "sandbox_setup_cancelled" {
+            return error;
+        }
+        match action {
+            ElevatedAction::Remove => WorkerError::new(
+                "sandbox_remove_cancelled",
+                "The administrator prompt was declined. Nothing was removed.",
+            ),
+            ElevatedAction::Attach => WorkerError::new(
+                "sandbox_attach_cancelled",
+                "The administrator prompt was declined. Nothing was attached.",
+            ),
+            ElevatedAction::Detach => WorkerError::new(
+                "sandbox_detach_cancelled",
+                "The administrator prompt was declined. Nothing was detached.",
+            ),
+        }
+    }
+
     /// Runs the elevated program on its own thread, printing its report live. Ctrl-C stops
     /// waiting only: the administrator step keeps running on its own.
     ///
     /// The tool ends with its JSON report. Unless `raw`, that block is not streamed: the caller
     /// prints a readable summary of it, so nothing appears twice.
+    /// With `json` (the user asked for `--json`) the progress lines go to stderr and only the JSON
+    /// document to stdout.
     async fn run_elevated(
         program: PathBuf,
         args: Vec<String>,
         raw: bool,
+        json: bool,
     ) -> Result<elevate::Outcome> {
         let (done, result) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let mut hider = JsonHider::default();
             let mut show = |text: &str| {
-                if raw {
+                if json {
+                    let (progress, document) = hider.split(text);
+                    emit(true, &progress);
+                    emit(false, &document);
+                } else if raw {
                     print!("{text}");
                 } else {
                     print!("{}", hider.filter(text));
@@ -1806,7 +1901,13 @@ pub(crate) mod windows {
         );
         let provisioner = plan.provisioner.clone();
         let request_path = request_file.path.to_string_lossy().into_owned();
-        let outcome = run_elevated(provisioner, vec!["--request".into(), request_path], true).await;
+        let outcome = run_elevated(
+            provisioner,
+            vec!["--request".into(), request_path],
+            true,
+            false,
+        )
+        .await;
         drop(request_file);
         let outcome = outcome.inspect_err(|_| cleanup_empty_parents(&plan.parent))?;
         let root = plan.request.provisioning_root.clone();
@@ -1934,6 +2035,9 @@ pub(crate) mod windows {
     pub struct RemovePlan {
         /// Attached project folders that are detached first.
         pub attachments: Vec<PathBuf>,
+        /// Of those, the records whose journal is missing or unreadable: the sandbox's entries
+        /// are removed, the original permissions cannot be restored.
+        pub journal_less: Vec<PathBuf>,
         /// Remove even if an attached folder cannot be detached (`--keep-unrestorable-attachments`).
         pub keep_unrestorable_attachments: bool,
         pub root: PathBuf,
@@ -1946,6 +2050,9 @@ pub(crate) mod windows {
         pub root_stats: TreeStats,
         pub workspace_stats: TreeStats,
         pub config_path: PathBuf,
+        /// A sandbox run is active now: the real removal would be refused (`None`: not
+        /// known).
+        pub run_active: Option<bool>,
     }
 
     /// After a removal that kept the workspace: where it is and what the next setup needs.
@@ -2002,8 +2109,9 @@ pub(crate) mod windows {
         }
         for folder in &plan.attachments {
             out.push_str(&format!(
-                "  Attached folder           {} - permissions are restored first; the folder is kept\n",
-                folder.display()
+                "  Attached folder           {} - {}; the folder is kept\n",
+                folder.display(),
+                attachment_route(plan, folder)
             ));
         }
         out.push_str(&format!(
@@ -2012,16 +2120,35 @@ pub(crate) mod windows {
         ));
         out.push_str("\nThe elevated step verifies every object itself and refuses anything it cannot prove is ours.\n");
         if !plan.attachments.is_empty() && !plan.keep_unrestorable_attachments {
-            out.push_str("If an attached folder cannot be detached, nothing is removed (--keep-unrestorable-attachments overrides this).\n");
+            out.push_str("If an attached folder cannot be detached, the sandbox is not removed; folders that could be detached stay detached (--keep-unrestorable-attachments overrides this).\n");
+        } else if !plan.attachments.is_empty() {
+            out.push_str("--keep-unrestorable-attachments: a folder that cannot be detached keeps its sandbox entries, and the rest is removed anyway.\n");
+        }
+        if plan.run_active == Some(true) {
+            out.push_str(&format!(
+                "\n{}\n",
+                crate::cli_sandbox::run_active_refusal("removal")
+            ));
         }
         out
     }
 
-    /// Attached folders recorded in a manifest (informational).
-    pub fn attachments_of(manifest: &Path) -> Vec<PathBuf> {
-        read_manifest(manifest)
-            .map(|m| m.attachments.into_iter().map(|a| a.path).collect())
-            .unwrap_or_default()
+    /// How the removal detaches one attached folder (the preview and the TUI review).
+    pub fn attachment_route(plan: &RemovePlan, folder: &Path) -> &'static str {
+        if plan.journal_less.iter().any(|p| p == folder) {
+            "its journal is missing or unreadable: the sandbox's permission entries are removed first, the original permissions cannot be restored"
+        } else {
+            "permissions are restored first"
+        }
+    }
+
+    /// The attached folders a removal detaches (journalled or only recorded, as the elevated
+    /// step decides it) and, of those, the ones without a readable journal.
+    fn removal_attachments(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let routes = removal_routes(root);
+        let mut all = routes.restored;
+        all.extend(routes.stripped.iter().cloned());
+        (all, routes.stripped)
     }
 
     pub fn remove_arguments(plan: &RemovePlan) -> Vec<String> {
@@ -2099,8 +2226,16 @@ pub(crate) mod windows {
             .flatten()
             .filter_map(Value::as_str)
         {
+            let stripped = report["attachments_stripped"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(folder)));
             out.push_str(&format!(
-                "  Attached folder {folder}: permissions restored\n"
+                "  Attached folder {folder}: {}\n",
+                if stripped {
+                    "the sandbox's permission entries removed (its journal was missing or unreadable, so the original permissions could not be restored)"
+                } else {
+                    "permissions restored"
+                }
             ));
         }
         if report["workspace_removed"] != true && report["workspace_permissions_restored"] == true {
@@ -2129,6 +2264,7 @@ pub(crate) mod windows {
             let parsed = read_manifest(&root.join("provisioning.json"))
                 .or_else(|| read_manifest(&root.join("provisioning.pending")));
             let workspace = parsed.as_ref().map(|m| m.workspace.clone());
+            let (attachments, journal_less) = removal_attachments(&root);
             let plan = RemovePlan {
                 root_stats: tree_stats(&root),
                 workspace_stats: workspace.as_deref().map(tree_stats).unwrap_or_default(),
@@ -2137,7 +2273,9 @@ pub(crate) mod windows {
                 networked: parsed.as_ref().is_some_and(|m| m.network_proxy.is_some()),
                 username: parsed.map(|m| m.username),
                 workspace,
-                attachments: attachments_of(&root.join("provisioning.json")),
+                attachments,
+                journal_less,
+                run_active: crate::cli_sandbox::run_active_in(&root),
                 root,
                 config_path,
                 ..Default::default()
@@ -2173,6 +2311,7 @@ pub(crate) mod windows {
         let parsed =
             read_manifest(&manifest).or_else(|| read_manifest(&root.join("provisioning.pending")));
         let workspace = parsed.as_ref().map(|m| m.workspace.clone());
+        let (attachments, journal_less) = removal_attachments(&root);
         let plan = RemovePlan {
             root_stats: tree_stats(&root),
             workspace_stats: workspace.as_deref().map(tree_stats).unwrap_or_default(),
@@ -2180,7 +2319,9 @@ pub(crate) mod windows {
             networked: parsed.as_ref().is_some_and(|m| m.network_proxy.is_some()),
             username: parsed.map(|m| m.username),
             workspace,
-            attachments: attachments_of(&manifest),
+            attachments,
+            journal_less,
+            run_active: crate::cli_sandbox::run_active_in(&root),
             root,
             config_path,
             ..Default::default()
@@ -2219,6 +2360,50 @@ pub(crate) mod windows {
         Ok(())
     }
 
+    /// The command-line choices that belong to the plan (the workspace choice is made
+    /// when loading it).
+    pub fn apply_remove_flags(plan: &mut RemovePlan, args: &RemoveArgs) {
+        plan.keep_unrestorable_attachments = args.keep_unrestorable_attachments;
+    }
+
+    /// The real removal needs the sandbox free: while a run is active it is refused here,
+    /// before the administrator prompt (the elevated step takes the same invocation lock
+    /// before it changes anything, and refuses the same way).
+    pub fn refuse_while_run_active(plan: &RemovePlan) -> Result<()> {
+        if plan.run_active == Some(true) {
+            return Err(WorkerError::new(
+                "sandbox_busy",
+                "A sandbox run of this provisioning is active (a `ww run`, a sandboxed tool call of a werkWorker session that is still running, or `ww sandbox fetch`); removing the sandbox is refused until it is free. Nothing was changed. Wait for that run or tool call to finish (or stop it), then try again",
+            ));
+        }
+        // A lock file the removal could not open is named now, not after the prompt (a
+        // missing file, a folder or a link there never blocks it).
+        if !plan.root.as_os_str().is_empty() {
+            werk_worker::runtime::windows_provision::check_invocation_lock_for_removal(&plan.root)?;
+        }
+        Ok(())
+    }
+
+    /// Attach and detach need the sandbox free as well: while a run is active they are refused
+    /// here, before the confirmation and the administrator prompt (the elevated step takes the
+    /// same invocation lock and refuses the same way, but only after the prompt).
+    pub fn refuse_folder_while_run_active(plan: &FolderPlan) -> Result<()> {
+        if plan.run_active == Some(true) {
+            return Err(WorkerError::new(
+                "sandbox_busy",
+                format!(
+                    "A sandbox run of this provisioning is active (a `ww run`, a sandboxed tool call of a werkWorker session that is still running, or `ww sandbox fetch`); {} a folder is refused until it is free. Nothing was changed. Wait for that run or tool call to finish (or stop it), then try again",
+                    if plan.attach {
+                        "attaching"
+                    } else {
+                        "detaching"
+                    }
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// `--remove-workspace` / `--keep-workspace` as a preselected answer (`None`: ask).
     pub fn workspace_choice(remove: bool, keep: bool) -> Option<bool> {
         if remove {
@@ -2236,33 +2421,38 @@ pub(crate) mod windows {
             return crate::cli_sandbox_tui::run_remove(
                 args.runtime.clone(),
                 workspace_choice(args.remove_workspace, args.keep_workspace),
+                args.keep_unrestorable_attachments,
             )
             .await;
         }
         let (mut plan, provisioner) =
             load_remove_plan(args.remove_workspace, args.runtime.clone())?;
+        apply_remove_flags(&mut plan, args);
         let config_path = plan.config_path.clone();
         if !args.dry_run {
             require_confirmation_path(args.yes)?;
+            refuse_while_run_active(&plan)?;
         }
-        print!("{}", remove_preview(&plan));
         if args.dry_run {
-            let arguments = remove_arguments(&plan);
-            println!(
-                "\nDry run: nothing was changed and no administrator prompt was shown.\nTo let the elevated tool verify everything first (changes nothing), run from an elevated terminal:\n  {} {} --dry-run",
-                provisioner.display(),
-                arguments.join(" ")
+            return write_dry_run(
+                args.json,
+                &remove_dry_run_text(&plan, &provisioner),
+                &remove_plan_json(&plan, &provisioner),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
             );
-            return Ok(());
         }
+        // With --json stdout carries only the JSON document; the rest goes to stderr.
+        let json = args.json;
+        emit(json, &remove_preview(&plan));
         if !provisioner.is_file() {
             return Err(WorkerError::new(
                 "sandbox_toolchain_missing",
                 format!("{} was not found next to ww.exe.", provisioner.display()),
             ));
         }
-        if !args.yes && !confirm("\nRemove this now?")? {
-            println!("Cancelled. Nothing was changed.");
+        if !args.yes && !confirm_to("\nRemove this now?", json)? {
+            emit(json, "Cancelled. Nothing was changed.\n");
             return Ok(());
         }
         // The workspace is user data: a separate question, default No. `--yes` keeps it.
@@ -2272,18 +2462,26 @@ pub(crate) mod windows {
             && let Some(workspace) = plan.workspace.clone().filter(|w| w.exists())
         {
             let stats = plan.workspace_stats;
-            plan.remove_workspace = ask_default_no(&format!(
-                "Also delete the workspace {} ({} files, {})?",
-                workspace.display(),
-                stats.files,
-                human(stats.bytes)
-            ))?;
+            plan.remove_workspace = ask_default_no(
+                &format!(
+                    "Also delete the workspace {} ({} files, {})?",
+                    workspace.display(),
+                    stats.files,
+                    human(stats.bytes)
+                ),
+                json,
+            )?;
         }
         let arguments = remove_arguments(&plan);
-        println!("\nWaiting for the administrator prompt...");
-        let outcome = run_elevated(provisioner.clone(), arguments, args.json).await?;
+        emit(json, "\nWaiting for the administrator prompt...\n");
+        let outcome = run_elevated(provisioner.clone(), arguments, args.json, args.json)
+            .await
+            .map_err(|error| cancelled_for(error, ElevatedAction::Remove))?;
         if outcome.exit_code != 0 {
-            println!("\nRemoval failed (exit code {}).", outcome.exit_code);
+            emit(
+                json,
+                &format!("\nRemoval failed (exit code {}).\n", outcome.exit_code),
+            );
             return Err(WorkerError::new(
                 "cleanup_required",
                 format!(
@@ -2296,12 +2494,15 @@ pub(crate) mod windows {
             println!("\n{}", render_deprovision_report(&outcome.output));
         }
         finish_remove(&plan)?;
-        println!(
-            "Settings entry removed from {}. Process tools are off again.",
-            config_path.display()
+        emit(
+            json,
+            &format!(
+                "Settings entry removed from {}. Process tools are off again.\n",
+                config_path.display()
+            ),
         );
         if let Some(note) = kept_workspace_note(&plan) {
-            println!("{note}");
+            emit(json, &format!("{note}\n"));
         }
         Ok(())
     }
@@ -2326,11 +2527,22 @@ pub(crate) mod windows {
         /// Attach only: parent folders that get the metadata-only entry (read attributes and
         /// pass-through) so git can create directories inside the folder.
         pub ancestors: Vec<PathBuf>,
+        /// Attach only: the folder is already attached (nothing is counted; only missing
+        /// parent-folder entries are retried).
+        pub already_attached: bool,
         pub warnings: Vec<String>,
         /// Uncommitted changes in the folder's git repository (attach only).
         pub git_dirty: Option<usize>,
         /// Detach only: the recorded state.
         pub state: Option<String>,
+        /// Detach only: why the route without a readable journal is taken ("missing",
+        /// "unreadable" or "unrecorded"): the sandbox's permission entries are removed, the
+        /// original permissions cannot be restored.
+        pub journal_less: Option<String>,
+        /// Detach only, journal-less route: the journal file the record points to.
+        pub journal_file: Option<PathBuf>,
+        /// A sandbox run is active now: the real command would be refused (`None`: not known).
+        pub run_active: Option<bool>,
     }
     impl FolderPlan {
         pub fn objects(&self) -> u64 {
@@ -2425,8 +2637,15 @@ pub(crate) mod windows {
         let deny = DenyList::from_file(deny_file.as_deref())?;
         let absolute = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
         let planned = plan_attachment(&manifest, &absolute, &deny, on_progress)?;
+        if planned.already_attached && deny_file.is_some() {
+            return Err(deny_file_refusal(&planned.path));
+        }
         let mut warnings = planned.preflight.warnings.clone();
-        let git_dirty = git_dirty_files(&planned.path).filter(|n| *n > 0);
+        let git_dirty = if planned.already_attached {
+            None
+        } else {
+            git_dirty_files(&planned.path).filter(|n| *n > 0)
+        };
         if let Some(n) = git_dirty {
             warnings.push(format!(
                 "The git repository has {n} uncommitted change(s). The sandbox can modify and delete files here: commit or stash first so you can review what it changes."
@@ -2443,6 +2662,12 @@ pub(crate) mod windows {
             links: planned.preflight.links,
             deny: planned.preflight.deny,
             ancestors: planned.ancestors,
+            already_attached: planned.already_attached,
+            journal_less: None,
+            journal_file: None,
+            run_active: manifest
+                .parent()
+                .and_then(crate::cli_sandbox::run_active_in),
             warnings,
             git_dirty,
             state: None,
@@ -2464,18 +2689,38 @@ pub(crate) mod windows {
         let manifest = tree_manifest()?;
         let provisioner = provisioner_path()?;
         let absolute = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
-        let info = list_attachments(&manifest)
+        let found = journal_less_reason(&manifest, &absolute)?;
+        let run_active = manifest
+            .parent()
+            .and_then(crate::cli_sandbox::run_active_in);
+        let journal_file = found.as_ref().and_then(|f| f.journal_file.clone());
+        let journal_less = found.map(|f| f.reason.to_owned());
+        let Some(info) = list_attachments(&manifest)
             .into_iter()
             .find(|i| same_folder(&i.path, &absolute))
-            .ok_or_else(|| {
-                WorkerError::new(
-                    "detach_failed",
-                    format!(
-                        "{} is not an attached folder; `ww sandbox list` shows the attached folders.",
-                        folder.display()
-                    ),
-                )
-            })?;
+        else {
+            // No record, but the folder still carries entries of the sandbox: detach removes them.
+            if journal_less.is_some() {
+                return Ok(FolderPlan {
+                    attach: false,
+                    folder: absolute,
+                    root: manifest.parent().map(Path::to_path_buf).unwrap_or_default(),
+                    provisioner,
+                    state: Some("not recorded".into()),
+                    journal_less,
+                    journal_file,
+                    run_active,
+                    ..FolderPlan::default()
+                });
+            }
+            return Err(WorkerError::new(
+                "detach_failed",
+                format!(
+                    "{} is not an attached folder; `ww sandbox list` shows the attached folders.",
+                    folder.display()
+                ),
+            ));
+        };
         let stats = tree_stats(&info.path);
         Ok(FolderPlan {
             attach: false,
@@ -2493,6 +2738,9 @@ pub(crate) mod windows {
                 )]
             },
             state: Some(info.health.label().to_owned()),
+            journal_less,
+            journal_file,
+            run_active,
             ..FolderPlan::default()
         })
     }
@@ -2509,7 +2757,26 @@ pub(crate) mod windows {
     pub fn folder_preview(plan: &FolderPlan) -> String {
         let folder = plan.folder.display();
         let mut out = String::new();
-        if plan.attach {
+        if plan.attach && plan.already_attached {
+            out.push_str("werkWorker: use an existing project folder as sandbox workspace\n\n");
+            out.push_str(&format!("Folder   {folder}\n"));
+            if plan.ancestors.is_empty() {
+                out.push_str("\nAlready attached. All parent-folder entries are in place; the administrator step only\nchecks that again (one administrator prompt, UAC). The folder and its files are not touched.\n");
+            } else {
+                out.push_str("\nAlready attached. Only missing parent-folder entries will be retried\n(one administrator prompt, UAC); the folder and its files are not touched.\n");
+            }
+            if !plan.ancestors.is_empty() {
+                out.push_str(&format!(
+                    "  Parent folders  read attributes and pass-through only, for the sandbox: {}\n",
+                    plan.ancestors
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            out.push_str(&format!("Undo with:   ww sandbox detach \"{folder}\"\n"));
+        } else if plan.attach {
             out.push_str("werkWorker: use an existing project folder as sandbox workspace\n\n");
             out.push_str(&format!(
                 "Folder   {folder}\n         {} files, {} folders{}\n",
@@ -2576,6 +2843,33 @@ pub(crate) mod windows {
             out.push_str(&format!(
                 "Use it with: ww --workspace \"{folder}\"\nUndo with:   ww sandbox detach \"{folder}\"\n"
             ));
+        } else if let Some(reason) = &plan.journal_less {
+            out.push_str("werkWorker: detach a project folder from the sandbox\n\n");
+            out.push_str(&format!("Folder   {folder}\n"));
+            if let Some(state) = &plan.state {
+                out.push_str(&format!("State    {state}\n"));
+            }
+            out.push_str("\nWill be changed (one administrator prompt, UAC)\n");
+            out.push_str(&format!(
+                "  Permissions   The attach journal is {}: the original permissions cannot be restored. Every\n                permission entry of the sandbox is removed from the folder and everything in it; your\n                own entries stay, as do the folder's Low integrity label and the folders attach created.\n",
+                journal_less_words(reason)
+            ));
+            if let Some(file) = &plan.journal_file {
+                out.push_str(&format!(
+                    "  Journal file  {}\n                {}\n",
+                    file.display(),
+                    if reason == "unreadable" {
+                        "It cannot be used. If you have a backup of it, put it back first; otherwise it is kept\n                beside it as attachment-<id>.unreadable-<time> (detach never deletes it)."
+                    } else {
+                        "It is missing."
+                    }
+                ));
+            }
+            out.push_str("  Ownership     Files the sandbox created are handed back to you.\n  Parent folders  The read-attributes entries on them are removed unless another attached folder\n                  records them (if one cannot be removed, the record is kept).\n  Record        Dropped only after every entry was removed; if anything fails it is kept.\n");
+            for warning in &plan.warnings {
+                out.push_str(&format!("  {warning}\n"));
+            }
+            out.push_str("\nThe folder and its files are never deleted.\n");
         } else {
             out.push_str("werkWorker: detach a project folder from the sandbox\n\n");
             out.push_str(&format!("Folder   {folder}\n"));
@@ -2589,7 +2883,26 @@ pub(crate) mod windows {
             }
             out.push_str("\nThe folder and its files are never deleted.\n");
         }
+        if plan.run_active == Some(true) {
+            out.push_str(&format!(
+                "\n{}\n",
+                crate::cli_sandbox::run_active_refusal(if plan.attach {
+                    "attach"
+                } else {
+                    "detach"
+                })
+            ));
+        }
         out
+    }
+
+    /// The state of the journal in words, for the previews.
+    pub fn journal_less_words(reason: &str) -> &'static str {
+        match reason {
+            "unreadable" => "unreadable",
+            "unrecorded" => "missing and the folder is not recorded",
+            _ => "missing",
+        }
     }
 
     pub fn folder_arguments(plan: &FolderPlan) -> Vec<String> {
@@ -2617,7 +2930,18 @@ pub(crate) mod windows {
         let mut out = String::new();
         let path = report["path"].as_str().unwrap_or("?");
         if attach {
-            if report["already_attached"] == true {
+            let added: Vec<&str> = report["ancestors_added"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !added.is_empty() {
+                out.push_str(&format!(
+                    "{path} was already attached; added the missing parent folder entries: {}.\n",
+                    added.join(", ")
+                ));
+            } else if report["already_attached"] == true {
                 out.push_str(&format!(
                     "{path} was already attached; nothing was changed.\n"
                 ));
@@ -2661,17 +2985,24 @@ pub(crate) mod windows {
             }
             out.push_str(&format!("  Use it with: ww --workspace \"{path}\"\n"));
         } else {
-            out.push_str(&format!("Detached {path}.\n"));
-            out.push_str(&format!(
-                "  Original permissions restored{}; {} entries stripped below it, {} files handed back to you.\n",
+            if report["journal_missing"] == true {
+                out.push_str(&format!(
+                    "Removed the sandbox's permission entries from {path} ({} objects changed, {} files handed back to you).\n  The original permissions could not be restored because the attach record (journal) was missing or unreadable.\n",
+                    report["stripped"], report["reowned"]
+                ));
+            } else {
+                out.push_str(&format!("Detached {path}.\n"));
+                out.push_str(&format!(
+                    "  Original permissions restored{}; {} entries stripped below it, {} files handed back to you.\n",
                 if report["root_restored_exactly"] == true {
                     " exactly"
                 } else {
                     " (see below)"
                 },
-                report["stripped"],
-                report["reowned"]
-            ));
+                    report["stripped"],
+                    report["reowned"]
+                ));
+            }
             for (key, what) in [
                 ("ancestors_removed", "removed"),
                 (
@@ -2715,9 +3046,126 @@ pub(crate) mod windows {
         text
     }
 
-    fn print_progress(done: u64) {
-        print!("\r  Counting... {done} objects");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+    /// `attach --dry-run --json` and `detach --dry-run --json`: the plan as one JSON document,
+    /// the same facts the preview shows.
+    pub fn folder_plan_json(plan: &FolderPlan) -> Value {
+        let reason = plan.journal_less.as_deref();
+        serde_json::json!({
+            "action": if plan.attach { "attach" } else { "detach" },
+            "dry_run": true,
+            "folder": plan.folder,
+            "runtime_root": plan.root,
+            "run_active": plan.run_active,
+            "would_be_refused": plan.run_active == Some(true),
+            "already_attached": plan.attach && plan.already_attached,
+            "state": plan.state,
+            "directories": plan.directories,
+            "files": plan.files,
+            "links": plan.links,
+            "large": plan.large(),
+            "deny": plan.deny,
+            "parent_folders": plan.ancestors,
+            "deny_file": plan.deny_file,
+            "git_uncommitted_changes": plan.git_dirty,
+            "warnings": plan.warnings,
+            "journal_less": reason,
+            "journal_missing": matches!(reason, Some("missing" | "unrecorded")),
+            "journal_unreadable": reason == Some("unreadable"),
+            "journal_file": plan.journal_file,
+            "original_permissions_restorable": !plan.attach && reason.is_none(),
+            "provisioner": plan.provisioner,
+            "elevated_arguments": folder_arguments(plan),
+        })
+    }
+
+    /// What the real removal would be refused with before the administrator prompt (a run is
+    /// active, or the invocation lock cannot be opened).
+    pub fn removal_refusal(plan: &RemovePlan) -> Option<WorkerError> {
+        refuse_while_run_active(plan).err()
+    }
+
+    /// `remove --dry-run --json`: the removal plan as one JSON document.
+    pub fn remove_plan_json(plan: &RemovePlan, provisioner: &Path) -> Value {
+        remove_plan_json_with(plan, provisioner, removal_refusal(plan).as_ref())
+    }
+
+    fn remove_plan_json_with(
+        plan: &RemovePlan,
+        provisioner: &Path,
+        refusal: Option<&WorkerError>,
+    ) -> Value {
+        serde_json::json!({
+            "action": "remove",
+            "dry_run": true,
+            "runtime_root": plan.root,
+            "runtime_bytes": plan.root_stats.bytes,
+            "runtime_files": plan.root_stats.files,
+            "account": plan.username,
+            "workspace": plan.workspace,
+            "remove_workspace": plan.remove_workspace,
+            "workspace_bytes": plan.workspace_stats.bytes,
+            "workspace_files": plan.workspace_stats.files,
+            "networked": plan.networked,
+            "attached_folders": plan.attachments,
+            "attached_folders_without_journal": plan.journal_less,
+            "keep_unrestorable_attachments": plan.keep_unrestorable_attachments,
+            "settings_file": plan.config_path,
+            "run_active": plan.run_active,
+            "would_be_refused": refusal.is_some(),
+            "refusal": refusal.map(|e| e.code.clone()),
+            "provisioner": provisioner,
+            "elevated_arguments": remove_arguments(plan),
+        })
+    }
+
+    /// The text of `remove --dry-run`.
+    pub fn remove_dry_run_text(plan: &RemovePlan, provisioner: &Path) -> String {
+        remove_dry_run_text_with(plan, provisioner, removal_refusal(plan).as_ref())
+    }
+
+    fn remove_dry_run_text_with(
+        plan: &RemovePlan,
+        provisioner: &Path,
+        refusal: Option<&WorkerError>,
+    ) -> String {
+        // The busy case is already in the preview; any other refusal is named here.
+        let refused = match refusal {
+            Some(error) if error.code != "sandbox_busy" => format!(
+                "\nThe real removal would be refused before the administrator prompt (`{}`): {}\n",
+                error.code, error.message
+            ),
+            _ => String::new(),
+        };
+        format!(
+            "{}{refused}\nDry run: nothing was changed and no administrator prompt was shown.\nTo let the elevated tool verify everything first (changes nothing), run from an elevated terminal:\n  {} {} --dry-run\n",
+            remove_preview(plan),
+            provisioner.display(),
+            remove_arguments(plan).join(" ")
+        )
+    }
+
+    /// Writes a dry run: the human text on `out`, or, with `json`, the text on `err` and only
+    /// the JSON document on `out`.
+    pub fn write_dry_run(
+        json: bool,
+        human: &str,
+        document: &Value,
+        out: &mut dyn std::io::Write,
+        err: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        if json {
+            err.write_all(human.as_bytes())?;
+            err.flush()?;
+            writeln!(out, "{}", serde_json::to_string_pretty(document)?)?;
+        } else {
+            out.write_all(human.as_bytes())?;
+        }
+        out.flush()?;
+        Ok(())
+    }
+
+    fn print_progress(json: bool, done: u64) {
+        emit(json, &format!("\r  Counting... {done} objects"));
     }
 
     pub async fn attach(args: &AttachArgs, plain: bool) -> Result<()> {
@@ -2731,9 +3179,11 @@ pub(crate) mod windows {
             .await;
         }
         let (folder, deny_file) = (args.folder.clone(), args.deny_file.clone());
+        let json = args.json;
         let plan = tokio::task::spawn_blocking(move || {
-            let result = load_attach_plan(&folder, deny_file, &mut print_progress);
-            print!("\r{:40}\r", "");
+            let result =
+                load_attach_plan(&folder, deny_file, &mut |done| print_progress(json, done));
+            emit(json, &format!("\r{:40}\r", ""));
             result
         })
         .await
@@ -2757,36 +3207,55 @@ pub(crate) mod windows {
         json: bool,
     ) -> Result<()> {
         if dry_run {
-            print!("{}", attach_dry_run_text(plan));
-            return Ok(());
+            return write_dry_run(
+                json,
+                &attach_dry_run_text(plan),
+                &folder_plan_json(plan),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            );
         }
         require_confirmation_path(yes)?;
-        print!("{}", folder_preview(plan));
+        refuse_folder_while_run_active(plan)?;
+        // With --json stdout carries only the JSON document; the rest goes to stderr.
+        emit(json, &folder_preview(plan));
         let question = if plan.attach && plan.large() {
             format!(
                 "\nThis folder has {} files and folders. Attach it now?",
                 plan.objects()
             )
+        } else if plan.attach && plan.already_attached {
+            "\nRetry the missing parent-folder entries now?".to_owned()
         } else if plan.attach {
             "\nAttach this folder now?".to_owned()
         } else {
             "\nDetach this folder now?".to_owned()
         };
-        if !yes && !confirm(&question)? {
-            println!("Cancelled. Nothing was changed.");
+        if !yes && !confirm_to(&question, json)? {
+            emit(json, "Cancelled. Nothing was changed.\n");
             return Ok(());
         }
-        println!("\nWaiting for the administrator prompt...");
-        let outcome = run_elevated(plan.provisioner.clone(), folder_arguments(plan), json).await?;
+        emit(json, "\nWaiting for the administrator prompt...\n");
+        let action = if plan.attach {
+            ElevatedAction::Attach
+        } else {
+            ElevatedAction::Detach
+        };
+        let outcome = run_elevated(plan.provisioner.clone(), folder_arguments(plan), json, json)
+            .await
+            .map_err(|error| cancelled_for(error, action))?;
         if outcome.exit_code != 0 {
-            println!(
-                "\n{} failed (exit code {}).",
-                if plan.attach {
-                    "Attaching"
-                } else {
-                    "Detaching"
-                },
-                outcome.exit_code
+            emit(
+                json,
+                &format!(
+                    "\n{} failed (exit code {}).\n",
+                    if plan.attach {
+                        "Attaching"
+                    } else {
+                        "Detaching"
+                    },
+                    outcome.exit_code
+                ),
             );
             return Err(if plan.attach {
                 WorkerError::new(
@@ -2827,6 +3296,9 @@ pub(crate) mod windows {
         pub workspace: Option<PathBuf>,
         pub workspace_stats: TreeStats,
         pub receipt_present: bool,
+        /// A sandbox run is active right now (`None`: cannot be told). The receipt exists
+        /// for the whole duration of a run, so it means a crash only when this is not true.
+        pub run_active: Option<bool>,
         pub config_path: Option<PathBuf>,
         pub config_error: Option<String>,
         /// Leftover `runtime-*` folders without a settings entry.
@@ -2884,6 +3356,7 @@ pub(crate) mod windows {
             workspace: None,
             workspace_stats: TreeStats::default(),
             receipt_present: false,
+            run_active: None,
             config_error: None,
             attachments: Vec::new(),
             orphans: Vec::new(),
@@ -2908,7 +3381,12 @@ pub(crate) mod windows {
         status.root = manifest.parent().map(Path::to_path_buf);
         if let Some(root) = &status.root {
             status.root_stats = tree_stats(root);
-            status.receipt_present = root.join("incomplete-run.json").exists();
+            // Receipt, probe, receipt: a run that ends in between is then reported as none
+            // (never as a crash) and one that starts in between as active.
+            let receipt = root.join("incomplete-run.json");
+            let before = receipt.exists();
+            status.run_active = crate::cli_sandbox::run_active_in(root);
+            status.receipt_present = before && receipt.exists();
         }
         status.attachments = list_attachments(&manifest);
         if let Some(parsed) = read_manifest(&manifest) {
@@ -3044,7 +3522,7 @@ pub(crate) mod windows {
         out.push_str(&format!(
             "  Unfinished-run receipt: {}\n",
             if status.receipt_present {
-                "PRESENT (blocks new runs)"
+                crate::cli_sandbox::receipt_present_text(status.run_active)
             } else {
                 "none"
             }
@@ -3060,8 +3538,10 @@ pub(crate) mod windows {
                 out.push_str("  Next step: run `ww sandbox doctor`; if it cannot be repaired, `ww sandbox remove` and `ww sandbox setup`.\n");
             }
         }
-        if status.receipt_present {
-            out.push_str("  Next step: a previous run did not finish cleanly. Run `ww sandbox remove`, then `ww sandbox setup`.\n");
+        if status.receipt_present
+            && let Some(step) = crate::cli_sandbox::receipt_next_step(status.run_active)
+        {
+            out.push_str(&format!("  Next step: {step}\n"));
         }
         out
     }
@@ -3115,6 +3595,28 @@ pub(crate) mod windows {
         out
     }
 
+    /// `ww sandbox status --json`. `run_active`: `true`/`false`, or `null` when it cannot be
+    /// told; the crash receipt exists while a run is active, so it means a crash only when
+    /// `run_active` is not `true`.
+    pub fn status_json(status: &Status) -> Value {
+        serde_json::json!({
+            "provisioned": status.configured && status.manifest_present,
+            "usable": matches!(status.verified, Some(Ok(()))),
+            "account": status.username,
+            "runtime_root": status.root,
+            "runtime_bytes": status.root_stats.bytes,
+            "workspace": status.workspace,
+            "workspace_bytes": status.workspace_stats.bytes,
+            "workspace_last_modified": status.workspace_stats.newest.map(format_utc),
+            "crash_receipt_present": status.receipt_present,
+            "run_active": status.run_active,
+            "settings_file": status.config_path,
+            "attachments": status.attachments,
+            "check_error": status.verified.as_ref().and_then(|v| v.as_ref().err()),
+            "settings_error": status.config_error,
+        })
+    }
+
     pub async fn status(args: &StatusArgs, plain: bool) -> Result<()> {
         if wants_tui(plain, args.json) {
             crate::cli_sandbox_tui::set_plain(plain);
@@ -3124,21 +3626,7 @@ pub(crate) mod windows {
             .await
             .map_err(|e| WorkerError::new("internal", e.to_string()))?;
         if args.json {
-            let value = serde_json::json!({
-                "provisioned": status.configured && status.manifest_present,
-                "usable": matches!(status.verified, Some(Ok(()))),
-                "account": status.username,
-                "runtime_root": status.root,
-                "runtime_bytes": status.root_stats.bytes,
-                "workspace": status.workspace,
-                "workspace_bytes": status.workspace_stats.bytes,
-                "workspace_last_modified": status.workspace_stats.newest.map(format_utc),
-                "crash_receipt_present": status.receipt_present,
-                "settings_file": status.config_path,
-                "attachments": status.attachments,
-                "check_error": status.verified.as_ref().and_then(|v| v.as_ref().err()),
-                "settings_error": status.config_error,
-            });
+            let value = status_json(&status);
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
             print!("{}", render_status(&status));
@@ -3155,7 +3643,7 @@ pub(crate) mod windows {
         let status = tokio::task::spawn_blocking(collect_status).await.ok()?;
         if status.config_error.is_none()
             && matches!(status.verified, Some(Ok(())))
-            && !status.receipt_present
+            && !(status.receipt_present && status.run_active != Some(true))
         {
             return None;
         }
@@ -3167,6 +3655,44 @@ pub(crate) mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn declined_prompt_names_the_cancelled_action() {
+            let declined = || WorkerError::new("sandbox_setup_cancelled", "declined");
+            for (action, code, command) in [
+                (
+                    ElevatedAction::Remove,
+                    "sandbox_remove_cancelled",
+                    "ww sandbox remove",
+                ),
+                (
+                    ElevatedAction::Attach,
+                    "sandbox_attach_cancelled",
+                    "ww sandbox attach",
+                ),
+                (
+                    ElevatedAction::Detach,
+                    "sandbox_detach_cancelled",
+                    "ww sandbox detach",
+                ),
+            ] {
+                let error = cancelled_for(declined(), action);
+                assert_eq!(error.code, code);
+                let text = werk_worker::error_guide::render_error(&error);
+                assert!(text.contains(command), "{text}");
+                assert!(!text.contains("sandbox setup"), "{text}");
+                assert!(text.contains("declined"), "{text}");
+                assert!(werk_worker::error_guide::guide(code).known);
+            }
+            // Setup keeps its own code, and unrelated errors pass through unchanged.
+            let setup = werk_worker::error_guide::render_error(&declined());
+            assert!(setup.contains("ww sandbox setup"), "{setup}");
+            let other = cancelled_for(
+                WorkerError::new("sandbox_wait_interrupted", "stopped"),
+                ElevatedAction::Remove,
+            );
+            assert_eq!(other.code, "sandbox_wait_interrupted");
+        }
 
         fn folder_plan(attach: bool) -> FolderPlan {
             FolderPlan {
@@ -3227,6 +3753,64 @@ pub(crate) mod windows {
             let mut large = plan.clone();
             large.files = CONFIRM_OBJECTS;
             assert!(large.large() && folder_preview(&large).contains("large folder"));
+        }
+
+        #[test]
+        fn an_already_attached_folder_previews_only_the_retry() {
+            let mut plan = folder_plan(true);
+            plan.already_attached = true;
+            plan.git_dirty = None;
+            plan.warnings.clear();
+            let text = folder_preview(&plan);
+            for needle in [
+                "Already attached. Only missing parent-folder entries will be retried",
+                r"C:\Users\me",
+                "ww sandbox detach",
+            ] {
+                assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+            }
+            for absent in ["files,", "Write-denied", "Secret files", "Low integrity"] {
+                assert!(!text.contains(absent), "unexpected {absent:?} in\n{text}");
+            }
+            // Nothing missing: no parent is named and nothing claims a retry.
+            plan.ancestors.clear();
+            let text = folder_preview(&plan);
+            assert!(
+                text.contains("All parent-folder entries are in place"),
+                "{text}"
+            );
+            assert!(!text.contains("Only missing"), "{text}");
+            assert!(!text.contains("Parent folders"), "{text}");
+        }
+
+        #[test]
+        fn a_journal_less_detach_never_claims_the_permissions_are_restored() {
+            let mut plan = folder_plan(false);
+            plan.journal_less = Some("missing".into());
+            plan.state = Some("drift".into());
+            let text = folder_preview(&plan);
+            for needle in [
+                "journal is missing",
+                "original permissions cannot be restored",
+                "Every",
+                "Dropped only after every entry was removed",
+            ] {
+                assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+            }
+            assert!(!text.contains("exactly the permissions"), "{text}");
+            let report = render_folder_report(
+                false,
+                r#"{"path":"C:\\p","journal_missing":true,"stripped":4,"reowned":1,"root_restored_exactly":false,"problems":["x"]}"#,
+            );
+            assert!(
+                report.contains("Removed the sandbox's permission entries"),
+                "{report}"
+            );
+            assert!(report.contains("could not be restored"), "{report}");
+            assert!(
+                !report.contains("Original permissions restored"),
+                "{report}"
+            );
         }
 
         #[test]
@@ -3332,17 +3916,60 @@ pub(crate) mod windows {
             assert!(
                 text.contains("Attached folder") && text.contains("permissions are restored first")
             );
-            assert!(text.contains("nothing is removed"), "{text}");
+            assert!(
+                text.contains(
+                    "the sandbox is not removed; folders that could be detached stay detached"
+                ),
+                "{text}"
+            );
+            // A record without a readable journal is named with its own route.
+            plan.attachments
+                .push(PathBuf::from(r"C:\Users\me\code\lost"));
+            plan.journal_less = vec![PathBuf::from(r"C:\Users\me\code\lost")];
+            let text = remove_preview(&plan);
+            assert!(
+                text.contains(r"C:\Users\me\code\lost - its journal is missing or unreadable: the sandbox's permission entries are removed first, the original permissions cannot be restored; the folder is kept"),
+                "{text}"
+            );
+            assert!(
+                text.contains(r"C:\Users\me\code\app - permissions are restored first"),
+                "{text}"
+            );
+            let value = remove_plan_json(&plan, Path::new(r"C:\bin\p.exe"));
+            assert_eq!(
+                value["attached_folders_without_journal"][0],
+                r"C:\Users\me\code\lost"
+            );
+            plan.attachments.pop();
+            plan.journal_less.clear();
             assert!(!remove_arguments(&plan).iter().any(|a| a.contains("keep")));
             plan.keep_unrestorable_attachments = true;
             assert!(
                 remove_arguments(&plan).contains(&"--keep-unrestorable-attachments".to_string())
+            );
+            let text = remove_preview(&plan);
+            assert!(!text.contains("the sandbox is not removed"), "{text}");
+            assert!(
+                text.contains("a folder that cannot be detached keeps its sandbox entries"),
+                "{text}"
             );
             let report = render_deprovision_report(
                 r#"{"username":"u","user_sid":"s","attachments_detached":["C:\\a"],"workspace":"C:\\w","warnings":[]}"#,
             );
             assert!(
                 report.contains("Attached folder C:\\a: permissions restored"),
+                "{report}"
+            );
+            let report = render_deprovision_report(
+                r#"{"username":"u","user_sid":"s","attachments_detached":["C:\\a","C:\\b"],"attachments_stripped":["C:\\b"],"workspace":"C:\\w","warnings":[]}"#,
+            );
+            assert!(
+                report.contains("Attached folder C:\\a: permissions restored"),
+                "{report}"
+            );
+            assert!(
+                report.contains("Attached folder C:\\b: the sandbox's permission entries removed")
+                    && report.contains("could not be restored"),
                 "{report}"
             );
         }
@@ -3887,6 +4514,7 @@ pub(crate) mod windows {
                 workspace: None,
                 workspace_stats: TreeStats::default(),
                 receipt_present: false,
+                run_active: None,
                 config_path: None,
                 config_error: None,
             };
@@ -4046,6 +4674,7 @@ Workspace retained: the workspace (pass --remove-workspace to delete it)."#;
                 workspace: None,
                 workspace_stats: TreeStats::default(),
                 receipt_present: false,
+                run_active: None,
                 config_path: None,
                 config_error: None,
             };
@@ -4080,6 +4709,41 @@ Workspace retained: the workspace (pass --remove-workspace to delete it)."#;
             plan.remove_workspace = false;
             plan.workspace = Some(dir.path().join("gone"));
             assert!(kept_workspace_note(&plan).is_none());
+        }
+
+        #[test]
+        fn the_json_stream_is_split_into_progress_and_document() {
+            let mut hider = JsonHider::default();
+            let (mut progress, mut document) = (String::new(), String::new());
+            for chunk in [
+                "Verifying...
+{
+",
+                "  \"a\": 1
+}
+",
+                "Done.
+{\"b\":2}
+",
+            ] {
+                let (p, d) = hider.split(chunk);
+                progress.push_str(&p);
+                document.push_str(&d);
+            }
+            assert_eq!(
+                progress,
+                "Verifying...
+Done.
+"
+            );
+            assert_eq!(
+                document,
+                "{
+  \"a\": 1
+}
+{\"b\":2}
+"
+            );
         }
 
         #[test]
@@ -4179,6 +4843,7 @@ Workspace retained: the workspace (pass --remove-workspace to delete it)."#;
                 workspace: None,
                 workspace_stats: TreeStats::default(),
                 receipt_present: false,
+                run_active: None,
                 config_path: None,
                 config_error: None,
             };
@@ -4204,6 +4869,7 @@ Workspace retained: the workspace (pass --remove-workspace to delete it)."#;
                 workspace: Some(PathBuf::from(r"C:\w")),
                 workspace_stats: TreeStats::default(),
                 receipt_present: true,
+                run_active: Some(false),
                 config_path: None,
                 config_error: None,
             };
@@ -4216,6 +4882,318 @@ Workspace retained: the workspace (pass --remove-workspace to delete it)."#;
                 text.contains("PRESENT") && text.contains("ww sandbox remove"),
                 "{text}"
             );
+        }
+
+        fn receipt_status(run_active: Option<bool>) -> Status {
+            Status {
+                kept_workspace: None,
+                attachments: Vec::new(),
+                orphans: vec![],
+                configured: true,
+                manifest: Some(PathBuf::from(r"C:\r\provisioning.json")),
+                manifest_present: true,
+                verified: Some(Ok(())),
+                username: Some("wwbox_0123456789ab".into()),
+                root: Some(PathBuf::from(r"C:\r")),
+                root_stats: TreeStats::default(),
+                workspace: Some(PathBuf::from(r"C:\w")),
+                workspace_stats: TreeStats::default(),
+                receipt_present: true,
+                run_active,
+                config_path: None,
+                config_error: None,
+            }
+        }
+
+        #[test]
+        fn status_tells_an_active_run_from_a_crashed_one() {
+            // Active: the receipt is expected, no recovery advice at all.
+            let text = render_status(&receipt_status(Some(true)));
+            assert!(
+                text.contains("Unfinished-run receipt: present (a sandbox run is active right now; it is removed when the run ends)"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("PRESENT") && !text.contains("Next step"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("sandbox remove") && !text.contains("sandbox setup"),
+                "{text}"
+            );
+            // Not active: a crash, today's wording and advice.
+            let text = render_status(&receipt_status(Some(false)));
+            assert!(
+                text.contains("Unfinished-run receipt: PRESENT (blocks new runs)"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Next step: a previous run did not finish cleanly. Run `ww sandbox remove`, then `ww sandbox setup`."),
+                "{text}"
+            );
+            // Unknown: wait first, then the same advice.
+            let text = render_status(&receipt_status(None));
+            assert!(text.contains("Unfinished-run receipt: PRESENT"), "{text}");
+            assert!(text.contains("a sandbox run may still be active"), "{text}");
+            assert!(
+                text.contains("wait for it to finish, then run `ww sandbox status` again"),
+                "{text}"
+            );
+            assert!(
+                text.contains("`ww sandbox remove`, then `ww sandbox setup`"),
+                "{text}"
+            );
+            // No receipt: the line says none whatever the probe found.
+            let mut none = receipt_status(Some(true));
+            none.receipt_present = false;
+            assert!(render_status(&none).contains("Unfinished-run receipt: none"));
+        }
+
+        #[test]
+        fn status_json_carries_run_active_as_true_false_or_null() {
+            for (active, expected) in [
+                (Some(true), serde_json::json!(true)),
+                (Some(false), serde_json::json!(false)),
+                (None, Value::Null),
+            ] {
+                let value = status_json(&receipt_status(active));
+                assert_eq!(value["run_active"], expected);
+                assert_eq!(value["crash_receipt_present"], true);
+            }
+            // The key is always there.
+            assert!(
+                status_json(&receipt_status(None))
+                    .as_object()
+                    .unwrap()
+                    .contains_key("run_active")
+            );
+        }
+
+        #[test]
+        fn the_status_summary_does_not_call_an_active_run_a_crash() {
+            let active = status_summary(&receipt_status(Some(true)));
+            assert!(!active.contains("Next step"), "{active}");
+            let crashed = status_summary(&receipt_status(Some(false)));
+            assert!(crashed.contains("Next step"), "{crashed}");
+        }
+
+        #[test]
+        fn previews_say_the_real_command_would_be_refused_while_a_run_is_active() {
+            let mut plan = folder_plan(true);
+            let mut detach = folder_plan(false);
+            detach.state = Some("attached".into());
+            let mut journal_less = folder_plan(false);
+            journal_less.journal_less = Some("missing".into());
+            for plan in [&mut plan, &mut detach, &mut journal_less] {
+                assert!(!folder_preview(plan).contains("sandbox_busy"));
+                plan.run_active = Some(false);
+                assert!(!folder_preview(plan).contains("sandbox_busy"));
+                plan.run_active = None;
+                assert!(!folder_preview(plan).contains("sandbox_busy"));
+                plan.run_active = Some(true);
+                let text = attach_dry_run_text(plan);
+                assert!(
+                    text.contains("The sandbox is in use right now")
+                        && text
+                            .contains("would be refused (`sandbox_busy`) until that has finished"),
+                    "{text}"
+                );
+                // The dry run itself still ends with its normal lines.
+                assert!(text.contains("Dry run: nothing was changed"), "{text}");
+            }
+            let mut remove = RemovePlan {
+                root: PathBuf::from(r"C:\r"),
+                config_path: PathBuf::from(r"C:\cfg.json"),
+                ..Default::default()
+            };
+            assert!(!remove_preview(&remove).contains("sandbox_busy"));
+            remove.run_active = Some(true);
+            let text = remove_dry_run_text(&remove, Path::new(r"C:\bin\ww-windows-provision.exe"));
+            assert!(
+                text.contains("The real removal would be refused (`sandbox_busy`)")
+                    && text.contains("Dry run: nothing was changed"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn dry_run_json_describes_the_plan_and_the_run_state() {
+            let mut attach = folder_plan(true);
+            attach.run_active = Some(true);
+            let value = folder_plan_json(&attach);
+            assert_eq!(value["action"], "attach");
+            assert_eq!(value["dry_run"], true);
+            assert_eq!(value["run_active"], true);
+            assert_eq!(value["would_be_refused"], true);
+            assert_eq!(value["files"], 340);
+            assert_eq!(value["deny"][0]["path"], ".git");
+            assert_eq!(value["journal_missing"], false);
+            assert_eq!(value["elevated_arguments"][0], "--attach");
+            // Detach routes without a readable journal.
+            for (reason, missing, unreadable) in [
+                ("missing", true, false),
+                ("unrecorded", true, false),
+                ("unreadable", false, true),
+            ] {
+                let mut detach = folder_plan(false);
+                detach.run_active = None;
+                detach.journal_less = Some(reason.into());
+                detach.journal_file = Some(PathBuf::from(r"C:\r\attachment-1.json"));
+                let value = folder_plan_json(&detach);
+                assert_eq!(value["action"], "detach");
+                assert_eq!(value["journal_less"], reason);
+                assert_eq!(value["journal_missing"], missing);
+                assert_eq!(value["journal_unreadable"], unreadable);
+                assert_eq!(value["original_permissions_restorable"], false);
+                assert_eq!(value["run_active"], Value::Null);
+                assert_eq!(value["would_be_refused"], false);
+                assert_eq!(value["elevated_arguments"][0], "--detach");
+            }
+            let normal = folder_plan_json(&folder_plan(false));
+            assert_eq!(normal["original_permissions_restorable"], true);
+            assert_eq!(normal["journal_less"], Value::Null);
+            let remove = RemovePlan {
+                root: PathBuf::from(r"C:\r"),
+                username: Some("wwbox_0123456789ab".into()),
+                attachments: vec![PathBuf::from(r"C:\p")],
+                config_path: PathBuf::from(r"C:\cfg.json"),
+                run_active: Some(false),
+                ..Default::default()
+            };
+            let value = remove_plan_json(&remove, Path::new(r"C:\bin\ww-windows-provision.exe"));
+            assert_eq!(value["action"], "remove");
+            assert_eq!(value["account"], "wwbox_0123456789ab");
+            assert_eq!(value["attached_folders"][0], r"C:\p");
+            assert_eq!(value["run_active"], false);
+            assert_eq!(value["elevated_arguments"][0], "--deprovision");
+        }
+
+        #[test]
+        fn attach_and_detach_are_refused_before_the_prompt_while_a_run_is_active() {
+            for attach in [true, false] {
+                let mut plan = folder_plan(attach);
+                for active in [Some(false), None] {
+                    plan.run_active = active;
+                    refuse_folder_while_run_active(&plan).unwrap();
+                }
+                plan.run_active = Some(true);
+                let error = refuse_folder_while_run_active(&plan).unwrap_err();
+                assert_eq!(error.code, "sandbox_busy");
+                assert!(error.message.contains("Nothing was changed"), "{error}");
+                assert!(
+                    error
+                        .message
+                        .contains(if attach { "attaching" } else { "detaching" }),
+                    "{error}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_remove_dry_run_names_every_refusal_the_real_removal_would_meet() {
+            let plan = RemovePlan {
+                root: PathBuf::from(r"C:\r"),
+                config_path: PathBuf::from(r"C:\cfg.json"),
+                run_active: Some(false),
+                ..Default::default()
+            };
+            let provisioner = Path::new(r"C:\bin\p.exe");
+            let denied = WorkerError::new("invocation_lock_denied", "The lock cannot be opened");
+            let value = remove_plan_json_with(&plan, provisioner, Some(&denied));
+            assert_eq!(value["would_be_refused"], true);
+            assert_eq!(value["refusal"], "invocation_lock_denied");
+            let text = remove_dry_run_text_with(&plan, provisioner, Some(&denied));
+            assert!(
+                text.contains("would be refused before the administrator prompt (`invocation_lock_denied`): The lock cannot be opened"),
+                "{text}"
+            );
+            let value = remove_plan_json_with(&plan, provisioner, None);
+            assert_eq!(value["would_be_refused"], false);
+            assert_eq!(value["refusal"], Value::Null);
+            assert!(
+                !remove_dry_run_text_with(&plan, provisioner, None).contains("would be refused")
+            );
+            // Busy is said once, by the preview.
+            let busy = WorkerError::new("sandbox_busy", "busy");
+            let mut active = plan.clone();
+            active.run_active = Some(true);
+            let text = remove_dry_run_text_with(&active, provisioner, Some(&busy));
+            assert_eq!(text.matches("sandbox_busy").count(), 1, "{text}");
+            assert_eq!(
+                remove_plan_json_with(&active, provisioner, Some(&busy))["refusal"],
+                "sandbox_busy"
+            );
+        }
+
+        #[test]
+        fn the_real_removal_is_refused_before_the_prompt_while_a_run_is_active() {
+            let mut plan = RemovePlan::default();
+            for active in [Some(false), None] {
+                plan.run_active = active;
+                refuse_while_run_active(&plan).unwrap();
+            }
+            plan.run_active = Some(true);
+            let error = refuse_while_run_active(&plan).unwrap_err();
+            assert_eq!(error.code, "sandbox_busy");
+            assert!(error.message.contains("Nothing was changed"), "{error}");
+        }
+
+        #[test]
+        fn keep_unrestorable_attachments_reaches_the_plan_the_preview_and_the_elevated_step() {
+            let args = RemoveArgs {
+                keep_workspace: false,
+                remove_workspace: false,
+                runtime: None,
+                yes: true,
+                dry_run: true,
+                json: true,
+                keep_unrestorable_attachments: true,
+            };
+            let mut plan = RemovePlan {
+                attachments: vec![PathBuf::from(r"C:\p")],
+                ..Default::default()
+            };
+            assert!(remove_preview(&plan).contains("the sandbox is not removed"));
+            apply_remove_flags(&mut plan, &args);
+            assert!(plan.keep_unrestorable_attachments);
+            assert!(!remove_preview(&plan).contains("the sandbox is not removed"));
+            assert!(
+                remove_arguments(&plan).contains(&"--keep-unrestorable-attachments".to_string())
+            );
+            let value = remove_plan_json(&plan, Path::new(r"C:\bin\p.exe"));
+            assert_eq!(value["keep_unrestorable_attachments"], true);
+            assert!(
+                value["elevated_arguments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "--keep-unrestorable-attachments")
+            );
+            let mut off = RemovePlan::default();
+            apply_remove_flags(
+                &mut off,
+                &RemoveArgs {
+                    keep_unrestorable_attachments: false,
+                    ..args
+                },
+            );
+            assert!(!off.keep_unrestorable_attachments);
+        }
+
+        #[test]
+        fn dry_run_json_leaves_stdout_to_the_document_alone() {
+            let document = serde_json::json!({"action": "detach", "run_active": true});
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            write_dry_run(true, "the human preview\n", &document, &mut out, &mut err).unwrap();
+            let stdout = String::from_utf8(out).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), document);
+            assert!(!stdout.contains("human"), "{stdout}");
+            assert_eq!(String::from_utf8(err).unwrap(), "the human preview\n");
+            // Without --json the text is the whole output and nothing goes to stderr.
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            write_dry_run(false, "the human preview\n", &document, &mut out, &mut err).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), "the human preview\n");
+            assert!(err.is_empty());
         }
 
         #[test]
@@ -4271,6 +5249,56 @@ Workspace retained: the workspace (pass --remove-workspace to delete it)."#;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_json_the_text_goes_to_stderr_and_stdout_stays_clean() {
+        for (json, expect_out, expect_err) in [(false, "text", ""), (true, "", "text")] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            channel(json, &mut out, &mut err)
+                .write_all(b"text")
+                .unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expect_out);
+            assert_eq!(String::from_utf8(err).unwrap(), expect_err);
+        }
+    }
+
+    #[test]
+    fn the_prompts_write_their_question_to_the_given_writer_and_read_the_answer() {
+        let ask = |answer: &str| {
+            let mut out = Vec::new();
+            let yes = ask_default_no_with(&mut out, &mut answer.as_bytes(), "Delete?").unwrap();
+            (yes, String::from_utf8(out).unwrap())
+        };
+        assert_eq!(
+            ask("y
+"),
+            (true, "Delete? [y/N] ".to_owned())
+        );
+        assert_eq!(
+            ask("
+"),
+            (false, "Delete? [y/N] ".to_owned())
+        );
+        let confirm = |answer: &str| {
+            let mut out = Vec::new();
+            let yes = confirm_with(&mut out, &mut answer.as_bytes(), "Go?").unwrap();
+            (yes, String::from_utf8(out).unwrap())
+        };
+        assert_eq!(
+            confirm(
+                "YES
+"
+            ),
+            (true, "Go? Type 'yes' to continue: ".to_owned())
+        );
+        assert!(
+            !confirm(
+                "no
+"
+            )
+            .0
+        );
+    }
 
     #[test]
     fn versions_sort_numerically() {

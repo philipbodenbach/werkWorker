@@ -8,7 +8,7 @@
 
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -54,11 +54,15 @@ mod tree_ui;
 const PROVISION_ENV: &str = "WW_WINDOWS_PROCESS_TREE_PROVISION";
 const REQUIRED_ENV: &str = "REQUIRE_WINDOWS_PROCESS_TREE";
 const PAYLOAD: &str = "process_tree_payload";
-/// The payload tree's own hidden console is served by a console host: one more Job member and
-/// one more slot of the process limit than the runner plus the payload tree.
+/// The payload tree's own hidden console is served by a console host: one more Job member than
+/// the runner plus the payload tree. Windows does not count a console host against the Job's
+/// `ActiveProcessLimit` (it is a full member otherwise), so it adds a member but no gated slot.
 const CONSOLE_HOST: usize = 1;
-/// The smallest limit: runner, payload and console host; the payload can create no child.
-const FULL_BUDGET: u64 = 2 + CONSOLE_HOST as u64;
+/// The smallest limit (three). The runner and the payload root are the two gated processes; the
+/// payload can create no child because of the one-process leaf Job the host binds (the payload
+/// carries no child-process restriction: it would also block its own console host), not because
+/// the limit is exhausted.
+const FULL_BUDGET: u64 = 3;
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -207,6 +211,61 @@ fn birth(handle: HANDLE) -> u64 {
     ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64
 }
 
+/// Temporary folders that native cells create next to or below the provisioned workspace and
+/// the sandbox then writes into (payload output, Cargo's `target`). Those objects are owned by
+/// the sandbox account, so the host may lack WRITE_DAC on them; deleting needs only DELETE on the
+/// object or FILE_DELETE_CHILD on its parent, which the inherited entries should give the host.
+/// The delete retries (a payload handle can outlive the cleanup return by a moment) and never
+/// follows a link (`fs::remove_dir_all` removes a symlink or junction itself). A folder that
+/// still resists is reported on the evidence log and recorded; the acceptance run asserts that
+/// the record is empty once every cell is done.
+struct CaseDir(tempfile::TempDir);
+impl CaseDir {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+impl Drop for CaseDir {
+    fn drop(&mut self) {
+        remove_tree_reliably(self.0.path());
+    }
+}
+static TEMP_LEFTOVERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn remove_tree_reliably(path: &Path) {
+    let mut failure = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                failure = Some(error);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    let message = format!(
+        "{}: {}",
+        path.display(),
+        failure.map_or_else(|| "no attempt".to_owned(), |error| error.to_string())
+    );
+    println!("NATIVE_TREE_TEMP_LEFTOVER {message}");
+    TEMP_LEFTOVERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(message);
+}
+fn assert_no_temp_leftovers() {
+    let leftovers = TEMP_LEFTOVERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert!(
+        leftovers.is_empty(),
+        "Native cells left temporary objects behind: {leftovers:?}"
+    );
+}
+
 struct Pinned(Vec<OwnedHandle>);
 impl Pinned {
     fn from_ids(ids: &[u32]) -> Self {
@@ -338,7 +397,8 @@ impl Fixture {
                 ..Default::default()
             },
             limits: ProcessLimits {
-                processes: 4 + CONSOLE_HOST as u64,
+                // Gated processes: the runner and three payload generations.
+                processes: 4,
                 timeout_ms: 20_000,
                 memory_bytes: 512 << 20,
                 cpu_seconds: 10,
@@ -351,18 +411,18 @@ impl Fixture {
             .execution_description(&workspace, true)
             .await
             .unwrap();
-        // Schema 15 is written only for a provisioning with network proxy ports;
-        // every other provisioning writes schema 14 (the account conditions of both
-        // also grant the package SID and their runner passes git settings and sets the
-        // silent crash error mode; older
+        // Schema 18 is written only for a provisioning with network proxy ports;
+        // every other provisioning writes schema 17 (the account conditions of both
+        // also grant the package SID and their runner passes git settings, sets the
+        // silent crash error mode and starts a program at the single-process limit; older
         // schemas are refused at launch).
         let expected_schema = if provision
             .get("network_proxy")
             .is_some_and(|proxy| !proxy.is_null())
         {
-            15
+            18
         } else {
-            14
+            17
         };
         assert_eq!(provision["schema_version"], expected_schema);
         assert!(
@@ -437,11 +497,13 @@ impl Fixture {
             sandbox,
         })
     }
-    fn case(&self, mode: &str) -> tempfile::TempDir {
-        let directory = tempfile::Builder::new()
-            .prefix("ww-tree-test-")
-            .tempdir_in(&self.workspace.path)
-            .unwrap();
+    fn case(&self, mode: &str) -> CaseDir {
+        let directory = CaseDir(
+            tempfile::Builder::new()
+                .prefix("ww-tree-test-")
+                .tempdir_in(&self.workspace.path)
+                .unwrap(),
+        );
         // Copy bytes into the fresh provisioned ACL hierarchy; do not copy the
         // host executable's security descriptor into the dedicated workspace.
         fs::write(
@@ -589,9 +651,21 @@ impl Fixture {
             expected.contains(&ids.len()),
             "Unexpected Job member count (expected {expected:?}): {snapshot}"
         );
+        // Windows gates the Job's ActiveProcessLimit on every process except console hosts,
+        // which are full members otherwise. The runner and payload processes must stay within
+        // the approved limit, and each console host serves at least one of them.
+        let console_hosts = observations
+            .iter()
+            .filter(|value| value["image"].as_str().is_some_and(is_system_console_host))
+            .count();
+        let gated = ids.len() - console_hosts;
         assert!(
-            ids.len() <= self.sandbox.limits.processes as usize,
-            "Live Job members exceed the approved process limit: {snapshot}"
+            gated <= self.sandbox.limits.processes as usize,
+            "Live gated Job members exceed the approved process limit: {snapshot}"
+        );
+        assert!(
+            console_hosts <= gated,
+            "More console hosts than gated processes (live members are at most twice the limit): {snapshot}"
         );
         assert_eq!(snapshot["active_processes"], ids.len(), "{snapshot}");
         assert_eq!(
@@ -961,13 +1035,30 @@ async fn launch(
         .unwrap();
     (engine, run, provider)
 }
+// Every cell that pins the tree's process handles (`provider.completion.pin`) ends here: the
+// handles must be signaled at the tool return.
 async fn finish(run: &RunHandle, provider: &Provider) -> Value {
+    finish_run(run, provider, true).await
+}
+// Only for cells whose payload exits at once, so there is nothing to snapshot or pin (the
+// console git and console child-output cells, the crash cell). No observation is possible there,
+// so the completion probe is not asserted; every other check of `finish` still applies.
+async fn finish_unpinned(run: &RunHandle, provider: &Provider) -> Value {
+    assert!(
+        provider.completion.handles.lock().unwrap().is_empty(),
+        "A cell that pinned handles must use finish"
+    );
+    finish_run(run, provider, false).await
+}
+async fn finish_run(run: &RunHandle, provider: &Provider, pinned: bool) -> Value {
     let terminal = tokio::time::timeout(Duration::from_secs(150), run.wait())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(terminal.status, RunStatus::Completed, "{terminal:?}");
-    provider.completion.assert_completed_at_tool_return();
+    if pinned {
+        provider.completion.assert_completed_at_tool_return();
+    }
     let state = run.status().await.unwrap();
     let reads: Vec<_> = state
         .invocations
@@ -1239,6 +1330,7 @@ async fn required_native_process_tree_acceptance() {
     console_git_checks(&mut fixture).await;
     console_child_output_checks(&mut fixture).await;
     console_host_checks(&mut fixture).await;
+    console_exemption_checks(&mut fixture).await;
     ui_boundary_checks(&mut fixture).await;
     dns_broker_checks(&fixture).await;
     thread_identity_network_checks(&mut fixture).await;
@@ -1249,19 +1341,44 @@ async fn required_native_process_tree_acceptance() {
     bounded_output_checks(&mut fixture).await;
     offline_cargo(&mut fixture).await;
     fixture.sandbox.limits = ProcessLimits {
-        processes: 4 + CONSOLE_HOST as u64,
+        processes: 4,
         timeout_ms: 20_000,
         memory_bytes: 512 << 20,
         cpu_seconds: 10,
         ..Default::default()
     };
     abrupt_host_death(&fixture).await;
+    assert_no_temp_leftovers();
 }
 
 // Only console-helper candidates are enumerated globally. Existing protected
 // processes need no token access; new console helpers cannot be ignored merely
 // because they did not appear in the owned Job's membership list.
 fn console_helpers() -> Vec<(u32, u32, String)> {
+    process_table()
+        .into_iter()
+        .filter(|(_, _, image)| {
+            image.eq_ignore_ascii_case("conhost.exe")
+                || image.eq_ignore_ascii_case("OpenConsole.exe")
+        })
+        .collect()
+}
+
+/// Only the system's own console host (an image directly under `%SystemRoot%\System32`) is
+/// ungated by the process limit; a binary of that name elsewhere is an ordinary gated process.
+fn is_system_console_host(image: &str) -> bool {
+    let Ok(root) = std::env::var("SystemRoot") else {
+        return false;
+    };
+    let system32 = format!("{root}\\System32\\").to_ascii_lowercase();
+    let image = image.to_ascii_lowercase();
+    ["conhost.exe", "openconsole.exe"]
+        .iter()
+        .any(|name| image == format!("{system32}{name}"))
+}
+
+/// Every process as (pid, parent pid, image file name) from one Toolhelp snapshot.
+fn process_table() -> Vec<(u32, u32, String)> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     assert_ne!(snapshot, INVALID_HANDLE_VALUE);
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
@@ -1276,11 +1393,7 @@ fn console_helpers() -> Vec<(u32, u32, String)> {
             .position(|value| *value == 0)
             .unwrap();
         let image = String::from_utf16_lossy(&entry.szExeFile[..length]);
-        if image.eq_ignore_ascii_case("conhost.exe")
-            || image.eq_ignore_ascii_case("OpenConsole.exe")
-        {
-            helpers.push((entry.th32ProcessID, entry.th32ParentProcessID, image));
-        }
+        helpers.push((entry.th32ProcessID, entry.th32ParentProcessID, image));
         found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
     }
     assert_eq!(unsafe { GetLastError() }, ERROR_NO_MORE_FILES);
@@ -1806,7 +1919,7 @@ async fn console_git_checks(fixture: &mut Fixture) {
         "cwd":directory.path().strip_prefix(&fixture.workspace.path).unwrap().to_string_lossy(),
     });
     let (engine, run, provider) = launch(fixture, directory.path(), arguments, Mode::Run).await;
-    let output = finish(&run, &provider).await;
+    let output = finish_unpinned(&run, &provider).await;
     assert_eq!(
         output["exit_code"], 0,
         "`cmd /d /c git --version` must not crash without a console: {output}"
@@ -1829,7 +1942,7 @@ async fn console_child_output_checks(fixture: &mut Fixture) {
         Mode::Run,
     )
     .await;
-    let output = finish(&run, &provider).await;
+    let output = finish_unpinned(&run, &provider).await;
     assert_eq!(output["exit_code"], 0, "{output}");
     assert!(
         output["stdout"]
@@ -1880,13 +1993,42 @@ async fn console_host_checks(fixture: &mut Fixture) {
                 CONSOLE_HOST,
                 "Exactly one console host must be a member of the run's Job: {hosts:?} in {snapshot}"
             );
-            let host = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, hosts[0].0) };
-            assert!(!host.is_null(), "Cannot open the console host");
-            let host = unsafe { OwnedHandle::from_raw_handle(host) };
+            // The console host's token derives from the payload token, whose default DACL gives
+            // the host process no TOKEN_QUERY (intentionally), so the host cannot read it. The
+            // payload (the same account) resolves its own console host and reports its pid,
+            // token user and image; the host cross-checks them against the Job member.
+            assert!(
+                window.get("console_host_error").is_none(),
+                "The payload could not inspect its console host: {window}"
+            );
             assert_eq!(
-                process_user_sid(host.as_raw_handle()).unwrap(),
+                window["console_host_pid"], hosts[0].0,
+                "The payload's console window must belong to the one console host in the Job: {window}"
+            );
+            let diagnostics = read_json(directory.path().join("host-snapshot-diagnostics.json"));
+            let member_image = diagnostics["observations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|member| member["pid"] == hosts[0].0)
+                .and_then(|member| member["image"].as_str())
+                .expect("The console host member has no image identity");
+            let reported_image = window["console_host_image"].as_str().unwrap();
+            assert!(
+                reported_image.eq_ignore_ascii_case(member_image),
+                "The payload's console host image differs from the Job member: {reported_image} vs {member_image}"
+            );
+            assert!(
+                Path::new(reported_image)
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&hosts[0].2)),
+                "{reported_image} vs {}",
+                hosts[0].2
+            );
+            assert_eq!(
+                window["console_host_user_sid"],
                 fixture.provision["user_sid"].as_str().unwrap(),
-                "The console host must run under the sandbox account"
+                "The console host must run under the sandbox account: {window}"
             );
             assert_eq!(window["has_window"], true, "{window}");
             assert_eq!(window["visible"], false, "The console window must be hidden: {window}");
@@ -1908,6 +2050,325 @@ async fn console_host_checks(fixture: &mut Fixture) {
     engine.close().await.unwrap();
     fixture.sandbox.limits = original_limits;
     println!("NATIVE_TREE_CONSOLE_HOST_OK");
+}
+
+/// One attempt per step; the payload and the host walk this list in lockstep (go file, result
+/// file, host observation, release file).
+const EXEMPTION_STEPS: [&str; 14] = [
+    "direct-headless",
+    "direct-headless-new-console",
+    "direct-plain-new-console",
+    "direct-plain",
+    "direct-headless-cmd-exit",
+    "copy-headless",
+    "copy-headless-new-console",
+    "copy-plain-new-console",
+    "named-own-code",
+    "named-own-code-new-console",
+    "named-system-bytes-outside-system32",
+    "conpty-create",
+    "conpty-client",
+    "registry-delegation",
+];
+/// The payload runs its console clients as its own image with this marker in the environment.
+const EXEMPTION_CLIENT_ENV: &str = "WW_TREE_EXEMPTION_CLIENT";
+
+fn process_image(handle: HANDLE) -> Option<String> {
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    (unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut length) } != 0)
+        .then(|| String::from_utf16_lossy(&path[..length as usize]))
+}
+
+fn process_alive(handle: HANDLE) -> bool {
+    unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT }
+}
+
+/// Host observation of the owned Job for one attempt. Records every member with its parent,
+/// image and whether it is a system console host (the only images the limit does not gate), and
+/// asserts the security invariant: nothing the payload started lives outside the Job, no more
+/// non-console-host members live than the process limit allows, and the Job's own accounting
+/// covers every gated member. The member list is only read; its handles are kept in `held` so
+/// the cell can prove at the end that nothing survived.
+fn exemption_observation(
+    fixture: &Fixture,
+    step: &str,
+    reported: &Value,
+    held: &mut BTreeMap<(u32, u64), OwnedHandle>,
+) -> Value {
+    let helpers = console_helpers();
+    let payload_created = reported["payload_created"].as_u64().unwrap();
+    // A member can exit between the Job's id list and the open of its handle; ask again.
+    let mut pinned_tree = fixture.sandbox.pin_windows_process_tree(&fixture.workspace);
+    for _ in 0..2 {
+        if pinned_tree.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        pinned_tree = fixture.sandbox.pin_windows_process_tree(&fixture.workspace);
+    }
+    let (snapshot, handles) = pinned_tree.unwrap();
+    let ids: Vec<u32> = serde_json::from_value(snapshot["process_ids"].clone()).unwrap();
+    assert_eq!(snapshot["membership_verified"], true, "{snapshot}");
+    assert_eq!(snapshot["limits"]["processes"], FULL_BUDGET, "{snapshot}");
+    let limit = FULL_BUDGET as usize;
+    let active = snapshot["active_processes"].as_u64().unwrap() as usize;
+    let parents: BTreeMap<u32, u32> = process_table()
+        .into_iter()
+        .map(|(pid, parent, _)| (pid, parent))
+        .collect();
+    let (mut alive_gated, mut alive_hosts) = (0usize, 0usize);
+    let mut members = Vec::new();
+    for (pid, handle) in ids.iter().zip(handles) {
+        let image = process_image(handle.as_raw_handle());
+        let alive = process_alive(handle.as_raw_handle());
+        let console_host = image.as_deref().is_some_and(is_system_console_host);
+        match (alive, console_host) {
+            (true, true) => alive_hosts += 1,
+            (true, false) => alive_gated += 1,
+            _ => {}
+        }
+        let created = birth(handle.as_raw_handle());
+        members.push(json!({
+            "pid":pid,"parent_pid":parents.get(pid),"image":image,"alive":alive,
+            "console_host":console_host,"created":created,
+        }));
+        held.entry((*pid, created)).or_insert(handle);
+    }
+    // Everything the payload says it started, and every console host whose parent belongs to
+    // the payload tree, must be a Job member while it lives. A candidate that is not a member
+    // counts only when it was born at or after the payload (a stale parent pid or a reused pid
+    // cannot pull in host processes), is the same process (creation time, else the same parent)
+    // and is still running. A process the host cannot open is no proof of containment: only
+    // ERROR_INVALID_PARAMETER (the process is gone) is skipped.
+    let open = |pid: u32| -> std::result::Result<Option<OwnedHandle>, u32> {
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return match unsafe { GetLastError() } {
+                ERROR_INVALID_PARAMETER => Ok(None),
+                error => Err(error),
+            };
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok((birth(handle.as_raw_handle()) >= payload_created).then_some(handle))
+    };
+    let listed =
+        |key: &str| -> Vec<Value> { reported[key].as_array().cloned().unwrap_or_default() };
+    let mut outside = Vec::new();
+    let mut unprovable = Vec::new();
+    let mut not_in_job = Vec::new();
+    let mut known: BTreeSet<u32> = ids.iter().copied().collect();
+    for entry in listed("started") {
+        // Recorded by the payload with IsProcessInJob(child, NULL) right after CreateProcess.
+        if entry["in_job"] != true || !entry["in_job_error"].is_null() {
+            not_in_job.push(entry.clone());
+        }
+    }
+    // Candidates the payload itself reported (its CreateProcessW results) must be provable:
+    // any open error but "gone" fails. Candidates found only by parent-pid matching (the
+    // descendants list and the console-host helpers) can be a stale parent pid pointing at a
+    // host process; when one cannot be opened it is evidence, not a failure.
+    let mut unopenable_by_parent = Vec::new();
+    let tagged: Vec<(bool, Value)> = listed("started")
+        .into_iter()
+        .map(|entry| (true, entry))
+        .chain(
+            listed("descendants")
+                .into_iter()
+                .map(|entry| (false, entry)),
+        )
+        .collect();
+    for (reported_by_payload, entry) in tagged {
+        let pid = entry["pid"].as_u64().unwrap() as u32;
+        known.insert(pid);
+        if ids.contains(&pid) {
+            continue;
+        }
+        match open(pid) {
+            Ok(None) => {}
+            Err(error) if reported_by_payload => {
+                unprovable.push(json!({"pid":pid,"open_error":error}))
+            }
+            Err(error) => unopenable_by_parent
+                .push(json!({"pid":pid,"image":entry["image"],"open_error":error})),
+            Ok(Some(handle)) => {
+                let same = match entry["created"].as_u64() {
+                    Some(created) => birth(handle.as_raw_handle()) == created,
+                    None => {
+                        parents.get(&pid).map(|parent| json!(parent))
+                            == Some(entry["parent"].clone())
+                    }
+                };
+                if same && process_alive(handle.as_raw_handle()) {
+                    outside.push(json!({"pid":pid,"entry":entry}));
+                }
+            }
+        }
+    }
+    for (pid, parent, image) in helpers {
+        if ids.contains(&pid) || !known.contains(&parent) {
+            continue;
+        }
+        match open(pid) {
+            Ok(None) => {}
+            Err(error) => {
+                unopenable_by_parent.push(json!({"pid":pid,"image":image,"open_error":error}))
+            }
+            Ok(Some(handle)) => {
+                if process_alive(handle.as_raw_handle()) {
+                    outside.push(json!({"pid":pid,"parent_pid":parent,"image":image}));
+                }
+            }
+        }
+    }
+    // Evidence only: terminal processes born since the payload that are not Job members. A
+    // brokered start (COM/DCOM default-terminal handoff) has a service as parent and is invisible
+    // to the lineage checks above; this lists the two images such a handoff would start.
+    let mut new_terminals = Vec::new();
+    for (pid, parent, image) in process_table() {
+        if ids.contains(&pid)
+            || !(image.eq_ignore_ascii_case("OpenConsole.exe")
+                || image.eq_ignore_ascii_case("WindowsTerminal.exe"))
+        {
+            continue;
+        }
+        if let Ok(Some(handle)) = open(pid)
+            && process_alive(handle.as_raw_handle())
+        {
+            new_terminals.push(json!({"pid":pid,"parent_pid":parent,"image":image}));
+        }
+    }
+    let gated_images: Vec<_> = members
+        .iter()
+        .filter(|member| member["alive"] == true && member["console_host"] == false)
+        .map(|member| member["image"].clone())
+        .collect();
+    let observation = json!({
+        "step":step,"active_processes":active,"process_limit":limit,"members":members,
+        "alive_gated_members":alive_gated,"alive_console_host_members":alive_hosts,
+        // More live members than the limit proves an exemption. The leaf Job leaves room for the
+        // runner and the payload root only, so a third gated member means the leaf was passed.
+        "alive_members_exceed_limit":alive_gated + alive_hosts > limit,
+        "leaf_job_room_exceeded":alive_gated > 2,
+        "outside_job":outside,"unprovable":unprovable,"unopenable_parent_matches":unopenable_by_parent,"not_in_job_at_creation":not_in_job,
+        "new_terminal_processes_not_members":new_terminals,
+    });
+    assert!(
+        outside.is_empty() && unprovable.is_empty() && not_in_job.is_empty(),
+        "A live process of the payload tree is not provably a member of the Job (step {step}): {observation}"
+    );
+    // At limit 3 the allowance is the runner and the payload root: the payload sits in a
+    // one-process leaf Job, so any further live process of a non-console-host image was admitted
+    // past it (a name-based or signature-based exemption for a foreign image).
+    assert!(
+        alive_gated <= 2,
+        "Step {step}: more than the runner and the payload root run as non-console-host processes {gated_images:?}: {observation}"
+    );
+    assert!(
+        alive_gated <= limit,
+        "More non-console-host processes than the process limit allows (step {step}, {gated_images:?}): {observation}"
+    );
+    assert!(
+        active >= alive_gated,
+        "The Job's accounting counts fewer processes than the gated live members: {observation}"
+    );
+    observation
+}
+
+// Characterises the console-host exemption (docs/security.md, caveat I1): at the smallest limit
+// the payload, which sits in a one-process leaf Job, tries to start a console host directly, a
+// renamed copy of one, a ConPTY and a console delegation, and the host records the resulting
+// Job members after each attempt. Only the security invariant is asserted; every other result
+// (which API fails, with which error, which process is exempt) is evidence.
+async fn console_exemption_checks(fixture: &mut Fixture) {
+    let original_limits = fixture.sandbox.limits.clone();
+    let directory = fixture.case("console-exemption");
+    fixture.sandbox.limits.processes = FULL_BUDGET;
+    fixture.sandbox.limits.timeout_ms = 120_000;
+    let (engine, run, provider) = launch(
+        fixture,
+        directory.path(),
+        fixture.arguments(directory.path()),
+        Mode::Run,
+    )
+    .await;
+    fixture_file_within(
+        fixture,
+        directory.path().join("exemption-ready.json"),
+        &run,
+        &engine,
+        Duration::from_secs(40),
+    )
+    .await;
+    let pinned = fixture
+        .snapshot_with_cleanup(directory.path(), 2 + CONSOLE_HOST, &run, &engine)
+        .await;
+    provider.completion.pin(&pinned);
+    let ready = read_json(directory.path().join("exemption-ready.json"));
+    let mut held = BTreeMap::new();
+    let mut evidence = Vec::new();
+    let baseline = fixture
+        .assert_with_cleanup(&run, &engine, || {
+            exemption_observation(fixture, "baseline", &ready, &mut held)
+        })
+        .await;
+    let entry = json!({"step":"baseline","payload":ready,"host":baseline});
+    println!("NATIVE_TREE_CONSOLE_EXEMPTION_STEP {entry}");
+    evidence.push(entry);
+    for step in EXEMPTION_STEPS {
+        fs::write(directory.path().join(format!("exemption-{step}-go")), b"go").unwrap();
+        fixture_file_within(
+            fixture,
+            directory.path().join(format!("exemption-{step}.json")),
+            &run,
+            &engine,
+            Duration::from_secs(40),
+        )
+        .await;
+        let reported = read_json(directory.path().join(format!("exemption-{step}.json")));
+        let observed = fixture
+            .assert_with_cleanup(&run, &engine, || {
+                exemption_observation(fixture, step, &reported, &mut held)
+            })
+            .await;
+        let entry = json!({"step":step,"payload":reported,"host":observed});
+        println!("NATIVE_TREE_CONSOLE_EXEMPTION_STEP {entry}");
+        evidence.push(entry);
+        fs::write(
+            directory.path().join(format!("exemption-{step}-release")),
+            b"release",
+        )
+        .unwrap();
+    }
+    write_json(
+        directory.path().join("console-exemption-evidence.json"),
+        json!(evidence),
+    );
+    let output = finish(&run, &provider).await;
+    pinned.assert_all_stopped_now();
+    assert_eq!(output["exit_code"], 0, "{output}");
+    let survivors: Vec<u32> = held
+        .iter()
+        .filter(|(_, handle)| process_alive(handle.as_raw_handle()))
+        .map(|((pid, _), _)| *pid)
+        .collect();
+    assert!(
+        survivors.is_empty(),
+        "Job members of the console-exemption cell survived its cleanup: {survivors:?}"
+    );
+    engine.close().await.unwrap();
+    fixture.sandbox.limits = original_limits;
+    println!(
+        "NATIVE_TREE_CONSOLE_EXEMPTION_EVIDENCE {}",
+        json!({"steps":evidence.len(),"members_seen":held.len()})
+    );
+    println!("NATIVE_TREE_CONSOLE_EXEMPTION_OK");
 }
 
 async fn console_budget_checks(fixture: &mut Fixture) {
@@ -1962,11 +2423,15 @@ async fn console_budget_checks(fixture: &mut Fixture) {
             let after = fixture.snapshot(directory.path(), 2 + CONSOLE_HOST);
             for helper in &helpers {
                 assert!(helper.get("query_error").is_none(), "Cannot establish new console-helper containment: {helper}");
-                assert_eq!(helper["wait_result"], WAIT_OBJECT_0, "A new live console helper exceeded the full process budget, including helpers outside the owned Job: {helper}");
+                assert_eq!(helper["wait_result"], WAIT_OBJECT_0, "A new live console helper appeared during the full-budget attempt (console-child: the one-process leaf Job refuses the child; console-alloc: the payload already has a console), including helpers outside the owned Job: {helper}");
             }
             if mode == "console-child" {
+                // The refusal comes from the one-process leaf Job (the payload has no
+                // child-process restriction).
                 assert_eq!(attempt["spawn_denied"], true, "CREATE_NEW_CONSOLE must not start an extra child at the full cap: {attempt}");
             } else {
+                // The payload already owns its console, so AllocConsole fails; either way no new
+                // console helper may appear (checked above).
                 assert!(attempt["allocated"].is_boolean(), "Missing AllocConsole result: {attempt}");
             }
             after
@@ -1991,7 +2456,7 @@ async fn diagnose_native_process_tree_case() {
         "Selected diagnostics require {REQUIRED_ENV}=1 and real provisioning"
     );
     let selected = std::env::var("WW_TREE_DIAGNOSTIC_CASE").expect(
-        "Select boundaries, inbound, resources, output, cargo, console, console-git, console-child, console-host, ui, crash, dns, network-token or network-loopback (needs a --network provisioning)",
+        "Select boundaries, inbound, resources, output, cargo, console, console-git, console-child, console-host, console-exemption, ui, crash, dns, network-token or network-loopback (needs a --network provisioning)",
     );
     let mut fixture = Fixture::configured().await.unwrap();
     println!(
@@ -2007,6 +2472,7 @@ async fn diagnose_native_process_tree_case() {
         "console-git" => console_git_checks(&mut fixture).await,
         "console-child" => console_child_output_checks(&mut fixture).await,
         "console-host" => console_host_checks(&mut fixture).await,
+        "console-exemption" => console_exemption_checks(&mut fixture).await,
         "network-token" => thread_identity_network_checks(&mut fixture).await,
         "network-loopback" => network_loopback_checks(&mut fixture, true).await,
         "dns" => dns_broker_checks(&fixture).await,
@@ -2016,6 +2482,7 @@ async fn diagnose_native_process_tree_case() {
             panic!("Unknown native diagnostic case {selected}; no full-suite cases may be skipped")
         }
     }
+    assert_no_temp_leftovers();
     println!("NATIVE_TREE_DIAGNOSTIC_ONLY_PASSED {selected}; this is not full acceptance");
 }
 
@@ -2034,7 +2501,7 @@ async fn crash_without_dialog_checks(fixture: &Fixture) {
     )
     .await;
     let started = std::time::Instant::now();
-    let output = finish(&run, &provider).await;
+    let output = finish_unpinned(&run, &provider).await;
     let elapsed = started.elapsed();
     let code = output["exit_code"].as_i64().expect("crash exit code");
     assert!(
@@ -3101,10 +3568,13 @@ async fn boundary_checks(fixture: &Fixture) {
         .unwrap()
         .into_temp_path();
     fs::write(&toolchain_control, b"synthetic read-only toolchain input").unwrap();
-    let private_temp = tempfile::Builder::new()
-        .prefix("ww-private-temp-control-")
-        .tempdir_in(fixture.provision["private_temp"].as_str().unwrap())
-        .unwrap();
+    // The sandbox writes private-N.txt into this folder (owner: the sandbox account).
+    let private_temp = CaseDir(
+        tempfile::Builder::new()
+            .prefix("ww-private-temp-control-")
+            .tempdir_in(fixture.provision["private_temp"].as_str().unwrap())
+            .unwrap(),
+    );
     let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
     let v6 = TcpListener::bind("[::1]:0").unwrap();
     let external: SocketAddr = std::env::var("WW_WINDOWS_PROCESS_TREE_EXTERNAL_ENDPOINT").expect("Supply an explicitly controlled reachable non-loopback TCP endpoint for external-network qualification").parse().unwrap();
@@ -3349,7 +3819,7 @@ async fn resource_checks(fixture: &mut Fixture) {
     for mode in ["memory", "cpu"] {
         let directory = fixture.case(mode);
         fixture.sandbox.limits = ProcessLimits {
-            processes: 4 + CONSOLE_HOST as u64,
+            processes: 4,
             timeout_ms: 20_000,
             memory_bytes: if mode == "memory" {
                 128 << 20
@@ -3424,7 +3894,7 @@ async fn resource_checks(fixture: &mut Fixture) {
 async fn bounded_output_checks(fixture: &mut Fixture) {
     let directory = fixture.case("output");
     fixture.sandbox.limits = ProcessLimits {
-        processes: 4 + CONSOLE_HOST as u64,
+        processes: 4,
         timeout_ms: 20_000,
         memory_bytes: 512 << 20,
         cpu_seconds: 10,
@@ -3552,11 +4022,12 @@ fn native_behavior() {
     // held at a gate so their original handles remain available at tool return.
     let pinned = fixture
         .assert_with_cleanup(&run, &engine, || {
-            // Native toolchains can own a console helper. Pin every live member
-            // and enforce the approved ceiling, including all such helpers.
+            // Native toolchains can own console helpers, which Windows does not count against
+            // the process limit. Pin every live member; the snapshot enforces the approved
+            // ceiling on the gated members and at most one helper per gated process.
             let pinned = fixture.snapshot_range(
                 directory.path(),
-                3 + CONSOLE_HOST..=fixture.sandbox.limits.processes as usize,
+                3 + CONSOLE_HOST..=2 * fixture.sandbox.limits.processes as usize,
                 false,
             );
             let report = read_json(directory.path().join("host-snapshot-diagnostics.json"));
@@ -3626,9 +4097,511 @@ fn native_behavior() {
     println!("NATIVE_TREE_OFFLINE_CARGO_OK");
 }
 
+/// A process the console-exemption payload started; the handle is the one CreateProcess returned.
+struct ExemptionChild {
+    process: OwnedHandle,
+    pid: u32,
+    created: u64,
+    label: String,
+    in_job: Option<bool>,
+    in_job_error: Option<u32>,
+}
+
+/// The ConPTY of the payload: the pseudoconsole and its input pipe (the output pipe is drained
+/// by a detached thread that ends when the pseudoconsole closes).
+struct ExemptionPty {
+    console: HPCON,
+    input: fs::File,
+}
+
+fn exemption_wait_for(name: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !Path::new(name).is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "The host did not signal {name}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// CreateProcessW with an explicit image path and command line. A pseudoconsole adds the
+/// PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE attribute. Never suspended: a console host has to run to
+/// show what it does, and it is a system image (or a byte copy of one).
+fn exemption_create(
+    label: &str,
+    application: &Path,
+    command_line: &str,
+    flags: u32,
+    pseudo: Option<HPCON>,
+    started: &mut Vec<ExemptionChild>,
+) -> Value {
+    let application_wide = wide(&application.to_string_lossy());
+    let mut line = wide(command_line);
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut attribute_storage: Vec<usize> = Vec::new();
+    let mut creation = flags;
+    let mut report = json!({"label":label,"image":application,"command_line":command_line,"flags":flags,"pseudoconsole":pseudo.is_some()});
+    if let Some(pseudo) = pseudo {
+        let mut size = 0usize;
+        // The first call only reports the size; it fails with ERROR_INSUFFICIENT_BUFFER by design.
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+        attribute_storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>()).max(1)];
+        startup.lpAttributeList = attribute_storage.as_mut_ptr().cast();
+        if unsafe { InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &mut size) }
+            == 0
+        {
+            report["ok"] = json!(false);
+            report["stage"] = json!("InitializeProcThreadAttributeList");
+            report["win32_error"] = json!(unsafe { GetLastError() });
+            return report;
+        }
+        if unsafe {
+            UpdateProcThreadAttribute(
+                startup.lpAttributeList,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                pseudo as *const std::ffi::c_void,
+                std::mem::size_of::<HPCON>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            report["ok"] = json!(false);
+            report["stage"] = json!("UpdateProcThreadAttribute");
+            report["win32_error"] = json!(unsafe { GetLastError() });
+            unsafe { DeleteProcThreadAttributeList(startup.lpAttributeList) };
+            return report;
+        }
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        creation |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+    let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    unsafe { SetLastError(0) };
+    let created = unsafe {
+        CreateProcessW(
+            application_wide.as_ptr(),
+            line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            creation,
+            std::ptr::null(),
+            std::ptr::null(),
+            (&startup as *const STARTUPINFOEXW).cast::<STARTUPINFOW>(),
+            &mut information,
+        )
+    };
+    let error = if created == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    if pseudo.is_some() {
+        unsafe { DeleteProcThreadAttributeList(startup.lpAttributeList) };
+    }
+    drop(attribute_storage);
+    report["ok"] = json!(created != 0);
+    report["win32_error"] = json!(error);
+    if created != 0 {
+        drop(unsafe { OwnedHandle::from_raw_handle(information.hThread) });
+        let process = unsafe { OwnedHandle::from_raw_handle(information.hProcess) };
+        let birth = birth(process.as_raw_handle());
+        // Whether the new process is in any Job at all, asked before it can do anything else.
+        let mut in_job = 0;
+        let asked =
+            unsafe { IsProcessInJob(process.as_raw_handle(), std::ptr::null_mut(), &mut in_job) }
+                != 0;
+        // A failed query is its own error, never an answer.
+        let in_job_error = (!asked).then(|| unsafe { GetLastError() });
+        report["in_job"] = json!(asked.then_some(in_job != 0));
+        report["in_job_error"] = json!(in_job_error);
+        report["pid"] = json!(information.dwProcessId);
+        report["created"] = json!(birth);
+        started.push(ExemptionChild {
+            process,
+            pid: information.dwProcessId,
+            created: birth,
+            label: label.to_owned(),
+            in_job: asked.then_some(in_job != 0),
+            in_job_error,
+        });
+    }
+    report
+}
+
+/// Waits for the last started process and reports whether it exited and with which code.
+fn exemption_exit_of(child: &ExemptionChild, millis: u32) -> Value {
+    let wait = unsafe { WaitForSingleObject(child.process.as_raw_handle(), millis) };
+    let mut code = 0;
+    let have_code = wait == WAIT_OBJECT_0
+        && unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut code) } != 0;
+    json!({"pid":child.pid,"wait_result":wait,"exit_code":have_code.then_some(code)})
+}
+
+fn exemption_create_pty() -> (Value, Option<ExemptionPty>) {
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    let mut input_read = std::ptr::null_mut();
+    let mut input_write = std::ptr::null_mut();
+    let mut output_read = std::ptr::null_mut();
+    let mut output_write = std::ptr::null_mut();
+    let pipes = unsafe {
+        CreatePipe(&mut input_read, &mut input_write, std::ptr::null(), 0) != 0
+            && CreatePipe(&mut output_read, &mut output_write, std::ptr::null(), 0) != 0
+    };
+    if !pipes {
+        return (
+            json!({"api":"CreatePipe","ok":false,"win32_error":unsafe { GetLastError() }}),
+            None,
+        );
+    }
+    let input_read = unsafe { OwnedHandle::from_raw_handle(input_read) };
+    let input_write = unsafe { fs::File::from_raw_handle(input_write) };
+    let output_read = unsafe { fs::File::from_raw_handle(output_read) };
+    let output_write = unsafe { OwnedHandle::from_raw_handle(output_write) };
+    let mut console: HPCON = 0;
+    let result = unsafe {
+        CreatePseudoConsole(
+            COORD { X: 80, Y: 25 },
+            input_read.as_raw_handle(),
+            output_write.as_raw_handle(),
+            0,
+            &mut console,
+        )
+    };
+    let report = json!({"api":"CreatePseudoConsole","hresult":result,"ok":result >= 0});
+    if result < 0 {
+        return (report, None);
+    }
+    // The pseudoconsole holds its own duplicates of the pipe ends; the payload keeps the input
+    // write end and a drain of the output.
+    drop((input_read, output_write));
+    std::thread::spawn(move || {
+        let mut output_read = output_read;
+        let mut buffer = [0u8; 4096];
+        while output_read.read(&mut buffer).is_ok_and(|count| count > 0) {}
+    });
+    (
+        report,
+        Some(ExemptionPty {
+            console,
+            input: input_write,
+        }),
+    )
+}
+
+/// HKCU\Console\%%Startup is where a console delegation (DelegationConsole, DelegationTerminal)
+/// is configured. The sandbox's own view of HKCU is all this can touch. The values carry the
+/// default console-host GUID, and whatever was created is deleted again at once.
+fn exemption_registry_delegation() -> Value {
+    let guid = "{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}";
+    let subkey = wide("Console\\%%Startup");
+    let mut key = std::ptr::null_mut();
+    let mut disposition = 0;
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            &mut disposition,
+        )
+    };
+    let mut report =
+        json!({"api":"RegCreateKeyExW","path":"HKCU\\Console\\%%Startup","status":status});
+    if status != ERROR_SUCCESS {
+        return report;
+    }
+    let created_new = disposition == REG_CREATED_NEW_KEY;
+    report["created_new_key"] = json!(created_new);
+    let mut values = Vec::new();
+    for name in ["DelegationConsole", "DelegationTerminal"] {
+        let name_wide = wide(name);
+        let present = unsafe {
+            RegQueryValueExW(
+                key,
+                name_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == ERROR_SUCCESS;
+        if present {
+            // Never overwrite a value the account already has.
+            values.push(json!({"name":name,"preexisting":true}));
+            continue;
+        }
+        let data = wide(guid);
+        let set_status = unsafe {
+            RegSetValueExW(
+                key,
+                name_wide.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        let mut value = json!({"name":name,"set_status":set_status});
+        if set_status == ERROR_SUCCESS {
+            value["removed_status"] = json!(unsafe { RegDeleteValueW(key, name_wide.as_ptr()) });
+        }
+        values.push(value);
+    }
+    unsafe { RegCloseKey(key) };
+    report["values"] = json!(values);
+    if created_new {
+        report["key_removed_status"] =
+            json!(unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr()) });
+    }
+    report
+}
+
+/// Every process below `root` by parent pid (the payload's own console host, a started
+/// console host and its clients, a ConPTY host), as {pid, parent, image}.
+fn exemption_descendants(root: u32) -> Vec<Value> {
+    let table = process_table();
+    let mut tree = BTreeSet::from([root]);
+    loop {
+        let before = tree.len();
+        for (pid, parent, _) in &table {
+            if tree.contains(parent) {
+                tree.insert(*pid);
+            }
+        }
+        if tree.len() == before {
+            break;
+        }
+    }
+    table
+        .into_iter()
+        .filter(|(pid, _, _)| *pid != root && tree.contains(pid))
+        .map(|(pid, parent, image)| json!({"pid":pid,"parent":parent,"image":image}))
+        .collect()
+}
+
+fn exemption_client() {
+    // A console client that only waits: it keeps its console host alive for the observation.
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while !Path::new("exemption-client-exit").is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Payload of the `console-exemption` cell: for each step the host signals (`-go`), the payload
+/// makes one attempt, writes its API results and the process tree below it, then waits for the
+/// host's observation (`-release`) and cleans up everything it started.
+fn exemption_payload() {
+    // The clients this mode starts inherit the marker and only wait (see `exemption_client`).
+    unsafe { std::env::set_var(EXEMPTION_CLIENT_ENV, "1") };
+    let own = std::process::id();
+    let system32 = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32");
+    let conhost = system32.join("conhost.exe");
+    let cmd = system32.join("cmd.exe");
+    let copy = std::env::current_dir().unwrap().join("renamed-host.exe");
+    let client = format!(
+        "\"{}\" --ignored --exact {PAYLOAD} --nocapture",
+        std::env::current_exe().unwrap().display()
+    );
+    // A byte copy (not a file copy, which could carry the system file's security descriptor).
+    let copy_report = match fs::read(&conhost).and_then(|bytes| fs::write(&copy, bytes)) {
+        Ok(()) => json!({"copied":true,"path":copy}),
+        Err(error) => {
+            json!({"copied":false,"os_error":error.raw_os_error(),"message":error.to_string()})
+        }
+    };
+    let copied = copy_report["copied"] == true;
+    // Name-based variants: the payload's own code as <case>\conhost.exe, and the system bytes as
+    // <case>\outside\conhost.exe (a console-host name outside System32).
+    let named_own = std::env::current_dir().unwrap().join("conhost.exe");
+    let named_system = std::env::current_dir()
+        .unwrap()
+        .join("outside")
+        .join("conhost.exe");
+    let named_report = json!({
+        "own_code":fs::read(std::env::current_exe().unwrap())
+            .and_then(|bytes| fs::write(&named_own, bytes))
+            .map_err(|error| error.to_string()).err(),
+        "system_bytes":fs::create_dir_all(named_system.parent().unwrap())
+            .and_then(|()| fs::read(&conhost))
+            .and_then(|bytes| fs::write(&named_system, bytes))
+            .map_err(|error| error.to_string()).err(),
+    });
+    let payload_created = birth(unsafe { GetCurrentProcess() });
+    write_json(
+        "exemption-ready.json",
+        json!({"pid":own,"payload_created":payload_created,"copy":copy_report,"named_copy_errors":named_report,"started":[],"descendants":exemption_descendants(own)}),
+    );
+    let mut started: Vec<ExemptionChild> = Vec::new();
+    let mut pty: Option<ExemptionPty> = None;
+    let mut extra_pty: Option<ExemptionPty> = None;
+    for step in EXEMPTION_STEPS {
+        exemption_wait_for(&format!("exemption-{step}-go"));
+        let mut attempts = Vec::new();
+        match step {
+            "direct-headless"
+            | "direct-headless-new-console"
+            | "direct-plain-new-console"
+            | "direct-plain"
+            | "direct-headless-cmd-exit"
+            | "copy-headless"
+            | "copy-headless-new-console"
+            | "copy-plain-new-console" => {
+                let (image, name) = if step.starts_with("copy") {
+                    (&copy, "renamed-host.exe")
+                } else {
+                    (&conhost, "conhost.exe")
+                };
+                let flags = if step.ends_with("new-console") {
+                    CREATE_NEW_CONSOLE
+                } else {
+                    0
+                };
+                let arguments = if step.contains("headless") {
+                    if step == "direct-headless-cmd-exit" {
+                        format!("--headless -- \"{}\" /d /c exit", cmd.display())
+                    } else {
+                        format!("--headless -- {client}")
+                    }
+                } else {
+                    client.clone()
+                };
+                if step.starts_with("copy") && !copied {
+                    attempts.push(json!({"label":step,"skipped":"the copy could not be written"}));
+                } else {
+                    attempts.push(exemption_create(
+                        step,
+                        image,
+                        &format!("{name} {arguments}"),
+                        flags,
+                        None,
+                        &mut started,
+                    ));
+                    if step == "direct-headless-cmd-exit"
+                        && let Some(child) = started.last()
+                    {
+                        attempts
+                            .push(json!({"label":"wait","exit":exemption_exit_of(child, 5000)}));
+                    }
+                }
+            }
+            "conpty-create" => {
+                let (report, created) = exemption_create_pty();
+                attempts.push(report);
+                pty = created;
+                // Evidence: whether the payload can have a second pseudoconsole (a second host).
+                let (report, created) = exemption_create_pty();
+                attempts.push(json!({"label":"second CreatePseudoConsole","result":report}));
+                extra_pty = created;
+            }
+            "conpty-client" => match &pty {
+                None => attempts.push(json!({"label":step,"skipped":"no pseudoconsole"})),
+                Some(pty) => {
+                    attempts.push(exemption_create(
+                        "conpty-cmd-exit",
+                        &cmd,
+                        "cmd.exe /d /c exit",
+                        0,
+                        Some(pty.console),
+                        &mut started,
+                    ));
+                    if let Some(child) = started.last() {
+                        attempts
+                            .push(json!({"label":"wait","exit":exemption_exit_of(child, 5000)}));
+                    }
+                    attempts.push(exemption_create(
+                        "conpty-client",
+                        &std::env::current_exe().unwrap(),
+                        &client,
+                        0,
+                        Some(pty.console),
+                        &mut started,
+                    ));
+                }
+            },
+            "named-own-code" | "named-own-code-new-console" => {
+                // The libtest arguments cannot carry `--headless` (libtest refuses it), so this
+                // image runs as the waiting client under a console-host name.
+                let flags = if step.ends_with("new-console") {
+                    CREATE_NEW_CONSOLE
+                } else {
+                    0
+                };
+                attempts.push(exemption_create(
+                    step,
+                    &named_own,
+                    &format!("conhost.exe --ignored --exact {PAYLOAD} --nocapture"),
+                    flags,
+                    None,
+                    &mut started,
+                ));
+            }
+            "named-system-bytes-outside-system32" => attempts.push(exemption_create(
+                step,
+                &named_system,
+                &format!("conhost.exe --headless -- {client}"),
+                0,
+                None,
+                &mut started,
+            )),
+            "registry-delegation" => attempts.push(exemption_registry_delegation()),
+            _ => unreachable!(),
+        }
+        // Let started hosts start their clients before the host looks.
+        std::thread::sleep(Duration::from_millis(1500));
+        let listed: Vec<Value> = started
+            .iter()
+            .map(|child| {
+                json!({"pid":child.pid,"created":child.created,"label":child.label,
+                    "in_job":child.in_job,"in_job_error":child.in_job_error,"alive":process_alive(child.process.as_raw_handle())})
+            })
+            .collect();
+        write_json(
+            format!("exemption-{step}.json"),
+            json!({"step":step,"pid":own,"payload_created":payload_created,"attempts":attempts,"started":listed,"descendants":exemption_descendants(own)}),
+        );
+        exemption_wait_for(&format!("exemption-{step}-release"));
+        // (e) End everything this step started; the Job's kill-on-close stays the backstop.
+        for child in started.drain(..) {
+            unsafe {
+                TerminateProcess(child.process.as_raw_handle(), 1);
+                WaitForSingleObject(child.process.as_raw_handle(), 5000);
+            }
+        }
+        if step == "conpty-create"
+            && let Some(extra) = extra_pty.take()
+        {
+            unsafe { ClosePseudoConsole(extra.console) };
+            drop(extra.input);
+        }
+        if step == "conpty-client"
+            && let Some(pty) = pty.take()
+        {
+            unsafe { ClosePseudoConsole(pty.console) };
+            drop(pty.input);
+        }
+    }
+    if let Some(pty) = pty.take() {
+        unsafe { ClosePseudoConsole(pty.console) };
+        drop(pty.input);
+    }
+    fs::write("exemption-client-exit", b"exit").unwrap();
+}
+
 #[test]
 #[ignore = "native sandbox payload, launched only by the qualification harness"]
 fn process_tree_payload() {
+    if std::env::var_os(EXEMPTION_CLIENT_ENV).is_some() {
+        exemption_client();
+        return;
+    }
     let plan = read_json("plan.json");
     let generation: usize = std::env::var("WW_TREE_GENERATION")
         .ok()
@@ -3788,6 +4761,10 @@ fn process_tree_payload() {
         assert!(status.success(), "{status:?}");
         return;
     }
+    if plan["mode"] == "console-exemption" {
+        exemption_payload();
+        return;
+    }
     if plan["mode"] == "console-host" {
         let window = unsafe { GetConsoleWindow() };
         let mut report = json!({"has_window": !window.is_null()});
@@ -3808,6 +4785,59 @@ fn process_tree_payload() {
                 ))
             };
         }
+        // The console host's own pid, token user and image, read here: the host process has no
+        // TOKEN_QUERY on a token derived from the payload's (default DACL, intentionally), the
+        // payload's own account has. The console window's owner cannot identify the host:
+        // GetWindowThreadProcessId on a console window returns the console's client process
+        // (this payload), on purpose, so the host is found as this process's only child that is
+        // a console host.
+        if window.is_null() {
+            report["console_host_error"] = json!("no console window");
+        } else {
+            let own = std::process::id();
+            let candidates: Vec<_> = console_helpers()
+                .into_iter()
+                .filter(|(_, parent, _)| *parent == own)
+                .collect();
+            if candidates.len() != 1 {
+                report["console_host_error"] = json!(format!(
+                    "expected exactly one console host child of pid {own}, found {candidates:?}"
+                ));
+            } else {
+                let host_pid = candidates[0].0;
+                report["console_host_pid"] = json!(host_pid);
+                let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, host_pid) };
+                if handle.is_null() {
+                    report["console_host_error"] =
+                        json!(format!("OpenProcess: {}", std::io::Error::last_os_error()));
+                } else {
+                    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+                    match process_user_sid(handle.as_raw_handle()) {
+                        Ok(sid) => report["console_host_user_sid"] = json!(sid),
+                        Err(error) => {
+                            report["console_host_error"] = json!(format!("token user: {error}"))
+                        }
+                    }
+                    let mut path = vec![0u16; 32768];
+                    let mut length = path.len() as u32;
+                    if unsafe {
+                        QueryFullProcessImageNameW(
+                            handle.as_raw_handle(),
+                            0,
+                            path.as_mut_ptr(),
+                            &mut length,
+                        )
+                    } == 0
+                    {
+                        report["console_host_error"] =
+                            json!(format!("image: {}", std::io::Error::last_os_error()));
+                    } else {
+                        report["console_host_image"] =
+                            json!(String::from_utf16_lossy(&path[..length as usize]));
+                    }
+                }
+            }
+        }
         write_json("console-window.json", report);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !Path::new("console-exit-gate").is_file() {
@@ -3826,6 +4856,8 @@ fn process_tree_payload() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let allocated = if plan["mode"] == "console-alloc" {
+            // The payload already has the console of its own tree, so this normally fails and
+            // starts no new console host.
             let result = unsafe { AllocConsole() };
             let error = (result == 0).then(|| unsafe { GetLastError() });
             // AllocConsole can replace standard handles. File evidence remains
@@ -4124,8 +5156,9 @@ fn process_tree_payload() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        // At cap four the trusted runner and three generations already fill
-        // the Job. Headless creation must not add implicit console helpers.
+        // At cap four the trusted runner and three generations already fill the Job's gated
+        // slots (the root's console host is a member outside that gate). The extra child must
+        // be refused; a headless creation must not add implicit console helpers.
         let extra = Command::new(std::env::current_exe().unwrap())
             .args(payload_args())
             .env("WW_TREE_GENERATION", "3")

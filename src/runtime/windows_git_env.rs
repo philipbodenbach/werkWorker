@@ -7,7 +7,9 @@
 //!    sandbox),
 //! 2. only for an attached folder: `safe.directory` = the folder as git compares it (forward
 //!    slashes, no trailing slash) and the same with `/*` (repositories below it),
-//! 3. only with the network option: `http.sslBackend` = `openssl`.
+//! 3. only with the network option: `http.sslBackend` = `openssl`, then `http.proxyAuthMethod`
+//!    = `basic` (curl otherwise probes the proxy without credentials first, which the proxy
+//!    rightly answers with 407 and counts as a denied connection).
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -17,6 +19,7 @@ const VALUE_PREFIX: &str = "GIT_CONFIG_VALUE_";
 const CREDENTIAL_HELPER: &str = "credential.helper";
 const SAFE_DIRECTORY: &str = "safe.directory";
 const SSL_BACKEND: &str = "http.sslBackend";
+const PROXY_AUTH_METHOD: &str = "http.proxyAuthMethod";
 /// Set by the network option; its presence decides whether `http.sslBackend` is expected.
 const NETWORK_MARKER: &str = "HTTPS_PROXY";
 
@@ -69,6 +72,7 @@ fn entries(attached: Option<&Path>, network: bool) -> Vec<(&'static str, String)
     }
     if network {
         list.push((SSL_BACKEND, "openssl".to_owned()));
+        list.push((PROXY_AUTH_METHOD, "basic".to_owned()));
     }
     list
 }
@@ -204,7 +208,11 @@ mod tests {
         let net = build(None, true);
         assert_eq!(
             net,
-            env(&[(CREDENTIAL_HELPER, ""), (SSL_BACKEND, "openssl")])
+            env(&[
+                (CREDENTIAL_HELPER, ""),
+                (SSL_BACKEND, "openssl"),
+                (PROXY_AUTH_METHOD, "basic"),
+            ])
         );
         let both = build(Some(Path::new(WS)), true);
         let [first, second] = pair();
@@ -215,9 +223,19 @@ mod tests {
                 (first.0, first.1.as_str()),
                 (second.0, second.1.as_str()),
                 (SSL_BACKEND, "openssl"),
+                (PROXY_AUTH_METHOD, "basic"),
             ])
         );
-        assert!(!build(None, false).values().any(|v| v == "openssl"));
+        assert!(
+            !build(None, false)
+                .values()
+                .any(|v| v == "openssl" || v == "basic")
+        );
+        assert!(
+            !build(Some(Path::new(WS)), false)
+                .values()
+                .any(|v| v == "basic")
+        );
         let mut with_net = net;
         network_marker(&mut with_net);
         validate_runner(&with_net, Path::new(WS)).unwrap();
@@ -357,6 +375,31 @@ mod tests {
         let mut net = env(&[(CREDENTIAL_HELPER, ""), (SSL_BACKEND, "schannel")]);
         network_marker(&mut net);
         assert!(bad(net));
+        // The proxy auth method: only `basic`, only after the ssl backend, only with network.
+        for method in ["negotiate", "ntlm", "any", "anyauth", "Basic", ""] {
+            let mut net = env(&[
+                (CREDENTIAL_HELPER, ""),
+                (SSL_BACKEND, "openssl"),
+                (PROXY_AUTH_METHOD, method),
+            ]);
+            network_marker(&mut net);
+            assert!(bad(net), "{method:?}");
+        }
+        let mut missing = env(&[(CREDENTIAL_HELPER, ""), (SSL_BACKEND, "openssl")]);
+        network_marker(&mut missing);
+        assert!(bad(missing));
+        let mut swapped = env(&[
+            (CREDENTIAL_HELPER, ""),
+            (PROXY_AUTH_METHOD, "basic"),
+            (SSL_BACKEND, "openssl"),
+        ]);
+        network_marker(&mut swapped);
+        assert!(bad(swapped));
+        assert!(bad(env(&[
+            (CREDENTIAL_HELPER, ""),
+            (SSL_BACKEND, "openssl"),
+            (PROXY_AUTH_METHOD, "basic"),
+        ])));
         // An empty value anywhere else.
         assert!(bad(env(&[(CREDENTIAL_HELPER, ""), (SSL_BACKEND, "")])));
         // The workspace need not be attached: another workspace never matches the pair.

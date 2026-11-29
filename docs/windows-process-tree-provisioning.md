@@ -408,6 +408,16 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
   every descendant the inherited entries, opening each object without following a reparse
   point (junctions and links are counted and skipped). An object that blocks inheritance stays
   closed to the sandbox and is reported.
+- **Trees that are not auto-inherited.** Descriptors created below a legacy parent (the user's
+  Temp tree on the GitHub windows-2022 runner) inherit their entries but lack the
+  `SE_DACL_AUTO_INHERITED` control bit. NTFS turns every such direct child of a folder into a
+  *protected* DACL with explicit copies as soon as that folder's inheritable entries change,
+  whatever flags the write carries; the walk would then skip it and its subtree, and detach
+  would leave the copies behind. Before its first write, attach (and detach, for objects
+  created meanwhile) sets that bit on every object below the folder that has inherited entries,
+  as a control-only write that changes no entry (links are marked as themselves, hard-linked
+  files are left alone). The bit stays set afterwards; the root keeps its own control bits and
+  is restored byte for byte.
 - **Hard-linked files are never modified.** A file with more than one name
   (`FILE_STANDARD_INFO.NumberOfLinks > 1`, for example a pnpm `node_modules` entry linked into
   the user's global store) shares its security descriptor with the other names, so changing

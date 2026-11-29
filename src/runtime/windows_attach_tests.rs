@@ -51,7 +51,37 @@ fn manifest(host: &str, workspace: &Path, root: &Path) -> ProvisionManifest {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(true)
+}
+
+/// A fixture whose scratch root (the parent of the project) has a DACL without
+/// SE_DACL_AUTO_INHERITED, like the user's Temp tree on the GitHub windows-2022 runner: the
+/// objects created below it inherit their entries (flag ID) but carry no AI control bit.
+fn legacy_fixture() -> Fixture {
+    fixture_with(false)
+}
+
+/// Rewrites the DACL of `path` with the same entries and the AI control bit cleared.
+fn clear_auto_inherited(path: &Path) {
+    let file = open_object(path, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let control = security.control & !SE_DACL_AUTO_INHERITED;
+    let aces = security.aces.as_deref().unwrap();
+    write_dacl(&file, aces, control, security.revision, None).unwrap();
+    let after = read_security(&file).unwrap();
+    assert_eq!(
+        after.control & SE_DACL_AUTO_INHERITED,
+        0,
+        "{}",
+        path.display()
+    );
+}
+
+fn fixture_with(auto_inherited: bool) -> Fixture {
     let outer = test_cleanup::scratch_dir();
+    if !auto_inherited {
+        clear_auto_inherited(outer.path());
+    }
     let host = current_sid().unwrap();
     let root = outer.path().join("runtime");
     let project = outer.path().join("project");
@@ -151,6 +181,14 @@ fn manifest_on_disk(f: &Fixture) -> ProvisionManifest {
 
 /// Adds explicit entries of a pretend user to an object (as a user would have).
 fn add_user_ace(path: &Path, kind: u8, mask: u32) {
+    // Changing the inheritable entries of a folder freezes its children that are not
+    // auto-inherited (see `mark_auto_inherited`); a user's tool (Explorer) propagates instead.
+    if path.is_dir() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let child = open_object(&entry.unwrap().path(), true).unwrap();
+            mark_auto_inherited(&child).unwrap();
+        }
+    }
     let file = open_object(path, true).unwrap();
     let security = read_security(&file).unwrap();
     let mut aces = security.aces.unwrap();
@@ -354,9 +392,7 @@ fn fixture_objects_inherit_their_entries_and_are_not_protected() {
     }
 }
 
-#[test]
-fn attach_merges_into_the_existing_dacl_and_places_denies() {
-    let f = fixture();
+fn attach_merges_into_the_existing_dacl_and_places_denies_on(f: Fixture) {
     // User entries that must survive: an allow on the root, a deny on a child.
     add_user_ace(&f.project, 0, 0x1f01ff);
     add_user_ace(&f.project.join("Cargo.toml"), DENY_ACE, 0x2);
@@ -555,9 +591,7 @@ fn large_folders_need_confirmation_and_the_hard_limit_is_fixed() {
     assert!(attach_with(&f.ctx, &f.project, &DenyList::default(), true).is_ok());
 }
 
-#[test]
-fn detach_restores_the_root_exactly_and_strips_only_the_sandbox_sids() {
-    let f = fixture();
+fn detach_restores_the_root_exactly_and_strips_only_the_sandbox_sids_on(f: Fixture) {
     add_user_ace(&f.project, 0, 0x1f01ff);
     add_user_ace(&f.project.join("src").join("main.rs"), 0, 0x1200a9);
     let root_bytes = descriptor(&f.project);
@@ -967,9 +1001,7 @@ fn label_bytes(path: &Path) -> Vec<Vec<u8>> {
     label.aces.into_iter().map(|a| a.bytes).collect()
 }
 
-#[test]
-fn journal_records_the_original_label_and_detach_restores_it_byte_identically() {
-    let f = fixture();
+fn journal_records_the_original_label_and_detach_restores_it_byte_identically_on(f: Fixture) {
     let (root_before, label_before) = (descriptor(&f.project), label_bytes(&f.project));
     let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
     let journal = read_journal_file(&f.ctx.journal_path(&report.id)).unwrap();
@@ -996,9 +1028,7 @@ fn journal_records_the_original_label_and_detach_restores_it_byte_identically() 
     }
 }
 
-#[test]
-fn objects_with_their_own_label_are_skipped_and_reported_not_overridden() {
-    let f = fixture();
+fn objects_with_their_own_label_are_skipped_and_reported_not_overridden_on(f: Fixture) {
     // A Medium label on src: explicit, so attach must leave it and everything below it.
     let src = f.project.join("src");
     let file = open_object(&src, true).unwrap();
@@ -1929,9 +1959,7 @@ fn junction(link: &Path, target: &Path) {
     assert!(made.status.success());
 }
 
-#[test]
-fn existing_directories_get_a_non_inheritable_delete_deny_and_new_ones_do_not() {
-    let f = fixture();
+fn existing_directories_get_a_non_inheritable_delete_deny_and_new_ones_do_not_on(f: Fixture) {
     let p = &f.project;
     mk(&p.join("src").join("inner"));
     mk(&p.join("node_modules").join("pkg").join("deep"));
@@ -6521,5 +6549,131 @@ fn detach_lists_objects_left_with_no_permission_entries_on_both_routes() {
         assert!(trustees_of_handle(&reader).is_empty());
         // The file that keeps the user's entry is not listed.
         assert_eq!(trustees_of(&kept).len(), 1);
+    }
+}
+
+// The same scenarios below a folder whose permissions are not auto-inherited (the user's Temp
+// tree on the GitHub runner): see `mark_auto_inherited`.
+
+#[test]
+fn attach_merges_into_the_existing_dacl_and_places_denies() {
+    attach_merges_into_the_existing_dacl_and_places_denies_on(fixture());
+}
+
+#[test]
+fn attach_merges_into_the_existing_dacl_and_places_denies_below_a_tree_that_is_not_auto_inherited()
+{
+    attach_merges_into_the_existing_dacl_and_places_denies_on(legacy_fixture());
+}
+
+#[test]
+fn detach_restores_the_root_exactly_and_strips_only_the_sandbox_sids() {
+    detach_restores_the_root_exactly_and_strips_only_the_sandbox_sids_on(fixture());
+}
+
+#[test]
+fn detach_restores_the_root_exactly_and_strips_only_the_sandbox_sids_below_a_tree_that_is_not_auto_inherited()
+ {
+    detach_restores_the_root_exactly_and_strips_only_the_sandbox_sids_on(legacy_fixture());
+}
+
+#[test]
+fn existing_directories_get_a_non_inheritable_delete_deny_and_new_ones_do_not() {
+    existing_directories_get_a_non_inheritable_delete_deny_and_new_ones_do_not_on(fixture());
+}
+
+#[test]
+fn existing_directories_get_a_non_inheritable_delete_deny_and_new_ones_do_not_below_a_tree_that_is_not_auto_inherited()
+ {
+    existing_directories_get_a_non_inheritable_delete_deny_and_new_ones_do_not_on(legacy_fixture());
+}
+
+#[test]
+fn journal_records_the_original_label_and_detach_restores_it_byte_identically() {
+    journal_records_the_original_label_and_detach_restores_it_byte_identically_on(fixture());
+}
+
+#[test]
+fn journal_records_the_original_label_and_detach_restores_it_byte_identically_below_a_tree_that_is_not_auto_inherited()
+ {
+    journal_records_the_original_label_and_detach_restores_it_byte_identically_on(legacy_fixture());
+}
+
+#[test]
+fn objects_with_their_own_label_are_skipped_and_reported_not_overridden() {
+    objects_with_their_own_label_are_skipped_and_reported_not_overridden_on(fixture());
+}
+
+#[test]
+fn objects_with_their_own_label_are_skipped_and_reported_not_overridden_below_a_tree_that_is_not_auto_inherited()
+ {
+    objects_with_their_own_label_are_skipped_and_reported_not_overridden_on(legacy_fixture());
+}
+
+/// The kernel rule behind the runner failures, pinned: a write that changes the inheritable
+/// entries of a folder freezes its non-auto-inherited direct children (protected, explicit
+/// copies). Attach and detach must not leave that behind.
+#[test]
+fn attach_and_detach_work_below_a_folder_whose_permissions_are_not_auto_inherited() {
+    let f = legacy_fixture();
+    let p = &f.project;
+    let paths = [
+        p.join("src"),
+        p.join("src").join("main.rs"),
+        p.join(".git"),
+        p.join(".git").join("config"),
+        p.join("Cargo.toml"),
+        p.join(".env"),
+    ];
+    let before: Vec<Summary> = paths.iter().map(|x| summary(x)).collect();
+    let refs: Vec<&Path> = paths.iter().map(|x| x.as_path()).collect();
+    let report = attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let state = sddl_report(&refs);
+    assert_eq!(report.protected_skipped, 0, "{state}");
+    for path in &paths {
+        let security = read_security(&open_object(path, false).unwrap()).unwrap();
+        assert_eq!(
+            security.control & SE_DACL_PROTECTED,
+            0,
+            "{}{state}",
+            path.display()
+        );
+        let now = summary(path);
+        for sid in [ACCOUNT, PACKAGE, WRITER] {
+            assert!(
+                now.iter()
+                    .any(|(k, fl, _, s)| *k == 0 && s == sid && fl & INH != 0),
+                "{} lacks the inherited entry of {sid}{state}",
+                path.display()
+            );
+        }
+    }
+    // Labels: everywhere except below the protected paths (.git, .env) that get none.
+    for path in [&paths[0], &paths[1], &paths[4]] {
+        assert!(
+            !read_label(&open_object(path, false).unwrap())
+                .unwrap()
+                .aces
+                .is_empty(),
+            "{} has no label{state}",
+            path.display()
+        );
+    }
+    detach_with(&f.ctx, p).unwrap();
+    for (path, was) in paths.iter().zip(&before) {
+        let security = read_security(&open_object(path, false).unwrap()).unwrap();
+        assert_eq!(
+            security.control & SE_DACL_PROTECTED,
+            0,
+            "{}",
+            path.display()
+        );
+        assert_eq!(
+            &summary(path),
+            was,
+            "{}{}",
+            path.display(),
+            sddl_report(&refs)
+        );
     }
 }

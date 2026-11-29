@@ -2121,6 +2121,75 @@ fn restore_label(file: &File, journal: &AttachJournal) -> Result<bool> {
     Ok(entries(&read_label(file)?.aces) == entries(&aces))
 }
 
+/// Marks the DACL of one object that has inherited entries as auto-inherited
+/// (SE_DACL_AUTO_INHERITED) without changing a single entry. Returns whether it wrote.
+///
+/// Why this exists: when the inheritable entries of a directory change, NTFS converts every
+/// direct child whose DACL is NOT marked auto-inherited into a PROTECTED DACL with explicit
+/// copies of its entries (the pre-Windows-2000 rule: a descriptor that does not track
+/// inheritance cannot be updated, so it is frozen), whatever control bits the write carried
+/// (measured: plain, with UNPROTECTED_DACL_SECURITY_INFORMATION, with AUTO_INHERIT_REQ, and
+/// with AUTO_INHERITED all do it; children that carry the bit are left alone, and so are
+/// grandchildren). Trees created below a legacy parent have exactly such descriptors (the
+/// user's Temp tree on the GitHub windows-2022 runner: `D:(A;ID;...)`, no AI). Without this,
+/// attach would protect every direct child of every directory it writes, strip it of the
+/// sandbox entries and make detach leave explicit copies behind. Setting the bit first (a
+/// control-only write, which does not trigger the conversion) gives such a tree the behaviour
+/// of an ordinary one. The bit is the modern default and stays set after detach; the entries
+/// themselves are restored as before.
+fn mark_auto_inherited(file: &File) -> Result<bool> {
+    let security = read_security(file)?;
+    if security.control & SE_DACL_AUTO_INHERITED != 0 {
+        return Ok(false);
+    }
+    let Some(aces) = security.aces.as_deref() else {
+        return Ok(false);
+    };
+    // Only an object that has inherited entries can be frozen into explicit copies.
+    if !aces.iter().any(Ace::inherited) {
+        return Ok(false);
+    }
+    write_dacl(
+        file,
+        aces,
+        security.control | SE_DACL_AUTO_INHERITED,
+        security.revision,
+        None,
+    )?;
+    Ok(true)
+}
+
+/// [`mark_auto_inherited`] for every object below `root` (the root itself is written with
+/// its own control bits, which its restore must reproduce byte for byte). Links are marked as
+/// themselves (never followed); files with several names are left alone like everywhere
+/// else. Best effort: an object that cannot be marked is reported again by the walk that
+/// follows. Run before the first write that changes inheritable entries, in attach and in
+/// detach (files created after attach are not marked).
+fn mark_tree_auto_inherited(root: &Path) {
+    let mut tick = |_: u64| {};
+    let mut visit =
+        |_: &Path, file: &File, _: bool, flag: bool, _: &mut WalkStats| -> Result<bool> {
+            mark_auto_inherited(file)?;
+            Ok(flag)
+        };
+    let mut link =
+        |_: &Path, file: &File, _: bool, shared: bool, _: &mut WalkStats| -> Result<()> {
+            if !shared {
+                mark_auto_inherited(file)?;
+            }
+            Ok(())
+        };
+    walk_with(
+        root,
+        true,
+        true,
+        &mut tick,
+        &mut visit,
+        None,
+        Some(&mut link),
+    );
+}
+
 /// Explicit, inheritable Modify entries for the three sandbox SIDs, merged into the DACL.
 fn merge_root_allow(file: &File, sids: &SandboxSids) -> Result<Vec<JournalAce>> {
     let security = read_security(file)?;
@@ -2870,6 +2939,9 @@ pub fn attach_with(
     };
     let entry = manifest_entry(&journal, AttachmentState::Attaching);
     ctx.update_manifest(|m| upsert(&mut m.attachments, entry))?;
+    // 2-. Trees whose DACLs are not auto-inherited (see `mark_auto_inherited`) first: otherwise
+    // the first change to a folder's inheritable entries protects its direct children.
+    mark_tree_auto_inherited(&canonical);
     // 2a. Placeholders FIRST, before the sandbox has any right on the folder: created with the
     // user as owner, with their denies already in place.
     journal.phase = "placeholders".into();
@@ -4048,6 +4120,7 @@ fn detach_without_journal(
                         .is_some_and(|parent| keep_owner_below.borrow().contains(parent));
                 strip_link_object(path, relative, file, &sids, shared, keep, stats)
             };
+        mark_tree_auto_inherited(&resolved);
         let stats = walk_with(
             &resolved,
             true,
@@ -4411,6 +4484,7 @@ fn detach_journal(ctx: &Context, journal: &mut AttachJournal) -> Result<DetachRe
                         .is_some_and(|parent| keep_owner_below.borrow().contains(parent));
                 strip_link_object(path, relative, file, &sids, shared, keep, stats)
             };
+        mark_tree_auto_inherited(&resolved);
         let stats = walk_with(
             &resolved,
             true,

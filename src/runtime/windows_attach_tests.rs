@@ -119,6 +119,27 @@ fn summary(path: &Path) -> Summary {
         .map(|a| (a.kind, a.flags, a.mask, a.sid.clone()))
         .collect()
 }
+/// Diagnostics for CI: control bits, protected/auto-inherited flags and SDDL of each path.
+/// Never panics; an unreadable object is reported as an error text.
+fn sddl_report(paths: &[&Path]) -> String {
+    let mut out = String::new();
+    for p in paths {
+        let line = match open_object(p, false).and_then(|f| read_security(&f)) {
+            Ok(s) => format!(
+                "{} control={:#06x} protected={} auto_inherited={} sddl={}",
+                p.display(),
+                s.control,
+                s.control & SE_DACL_PROTECTED != 0,
+                s.control & SE_DACL_AUTO_INHERITED != 0,
+                sddl_of(&s.bytes).unwrap_or_else(|e| format!("<sddl error: {e:?}>")),
+            ),
+            Err(e) => format!("{} <unreadable: {e:?}>", p.display()),
+        };
+        out.push_str("\n  ");
+        out.push_str(&line);
+    }
+    out
+}
 fn descriptor(path: &Path) -> Vec<u8> {
     read_security(&open_object(path, false).unwrap())
         .unwrap()
@@ -291,6 +312,48 @@ fn volume_and_object_checks_accept_a_local_ntfs_folder() {
     assert!(error.message.contains("owned by"), "{error}");
 }
 
+/// Precondition of the attach tests: a fresh fixture inherits everything from its parent (no
+/// protected DACL, every entry of a non-root object inherited). The CI runner (an elevated
+/// administrator) showed protected objects and explicit entries, which makes attach skip or
+/// convert them; this fails first, with the descriptors, instead of 13 attach tests.
+#[test]
+fn fixture_objects_inherit_their_entries_and_are_not_protected() {
+    let f = fixture();
+    let p = &f.project;
+    let paths = [
+        p.clone(),
+        p.join("src"),
+        p.join("src").join("main.rs"),
+        p.join(".git"),
+        p.join(".git").join("config"),
+        p.join("Cargo.toml"),
+    ];
+    let refs: Vec<&Path> = paths.iter().map(|x| x.as_path()).collect();
+    let mut all = refs.clone();
+    all.push(p.parent().unwrap());
+    let report = sddl_report(&all);
+    for (i, path) in paths.iter().enumerate() {
+        let security = read_security(&open_object(path, false).unwrap()).unwrap();
+        assert_eq!(
+            security.control & SE_DACL_PROTECTED,
+            0,
+            "{} is protected:{report}",
+            path.display()
+        );
+        if i > 0 {
+            for ace in security.aces.as_deref().unwrap_or_default() {
+                assert!(
+                    ace.flags & INH != 0,
+                    "{} has an explicit entry (flags {:#x}, sid {}):{report}",
+                    path.display(),
+                    ace.flags,
+                    ace.sid
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn attach_merges_into_the_existing_dacl_and_places_denies() {
     let f = fixture();
@@ -331,7 +394,16 @@ fn attach_merges_into_the_existing_dacl_and_places_denies() {
         let ace = child_after
             .iter()
             .find(|(k, _, _, s)| *k == 0 && s == sid)
-            .unwrap();
+            .unwrap_or_else(|| {
+                panic!(
+                    "{sid} missing on src/main.rs: {child_after:?}{}",
+                    sddl_report(&[
+                        &f.project,
+                        &f.project.join("src"),
+                        &f.project.join("src").join("main.rs"),
+                    ])
+                )
+            });
         assert_eq!(ace.1, INH);
     }
     // The user's own deny on Cargo.toml stays in front.
@@ -523,7 +595,10 @@ fn detach_restores_the_root_exactly_and_strips_only_the_sandbox_sids() {
                 .any(|e| [ACCOUNT, PACKAGE, WRITER].contains(&e.3.as_str())),
             "{path} still has sandbox entries: {now:?}"
         );
-        assert_eq!(now, old, "{path} differs from before attaching");
+        assert_eq!(now, old, "{path} differs from before attaching{}", {
+            let full = f.project.join(path);
+            sddl_report(&[&full, full.parent().unwrap()])
+        });
     }
     assert!(!has(
         &summary(&f.project.join("src").join("generated.rs")),
@@ -932,7 +1007,14 @@ fn objects_with_their_own_label_are_skipped_and_reported_not_overridden() {
     drop(file);
     let before = label_bytes(&src);
     let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
-    assert!(report.label_skipped >= 2, "{report:?}");
+    assert!(report.label_skipped >= 2, "{report:?}{}", {
+        let mut paths = vec![f.project.clone()];
+        if let Ok(rd) = std::fs::read_dir(&f.project) {
+            paths.extend(rd.flatten().map(|e| e.path()));
+        }
+        let refs: Vec<&Path> = paths.iter().map(|x| x.as_path()).collect();
+        sddl_report(&refs)
+    });
     assert!(
         report
             .warnings

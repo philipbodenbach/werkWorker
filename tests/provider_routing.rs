@@ -6,8 +6,30 @@ use std::sync::Arc;
 use support::{Response, Server, werk};
 use werk_worker::{
     Result, WorkerEngine, policy::HostPolicy, profiles::AgentProfile, providers::*,
-    sessions::SqliteStore,
+    runtime::Workspace, sessions::SqliteStore,
 };
+
+/// Reopening a stored session requires a durable workspace incarnation, which
+/// not every platform/filesystem provides (macOS never does; Linux only on
+/// ext4). Where it is unavailable the engine must fail closed with
+/// `workspace_identity_unavailable` after the provider binding has passed.
+async fn assert_reopens_or_fails_closed(
+    engine: &WorkerEngine,
+    id: &str,
+    workspace: &std::path::Path,
+) {
+    let durable = Workspace::open(workspace)
+        .await
+        .unwrap()
+        .supports_persistent_identity();
+    match engine.open_session(id).await {
+        Ok(_) => assert!(durable, "session reopened without a durable identity"),
+        Err(error) => {
+            assert!(!durable, "durable workspace failed to reopen: {error:?}");
+            assert_eq!(error.code, "workspace_identity_unavailable");
+        }
+    }
+}
 
 struct Credentials;
 impl SecretResolver for Credentials {
@@ -320,7 +342,7 @@ async fn route_pins_survive_reopen_and_cannot_be_removed_with_legacy_mode() {
         .build()
         .await
         .unwrap();
-    engine.open_session(&id).await.unwrap();
+    assert_reopens_or_fails_closed(&engine, &id, workspace.path()).await;
     engine.close().await.unwrap();
     let different = policy(vec![candidate(
         "selected",
@@ -504,7 +526,7 @@ async fn explicit_http_sessions_bind_the_recipient_and_legacy_history_stays_loca
         .await
         .unwrap();
         let engine = engine_for(Arc::new(rotated)).await;
-        engine.open_session(&id).await.unwrap();
+        assert_reopens_or_fails_closed(&engine, &id, workspace.path()).await;
         engine.close().await.unwrap();
         let mut elsewhere = config.clone();
         elsewhere.base_url = other_server.origin.clone();

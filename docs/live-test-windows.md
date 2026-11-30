@@ -1,12 +1,12 @@
-# Live-Test: Windows-Prozess-Sandbox (Stand 23. November 2026)
+# Live test: Windows process sandbox (as of 23 November 2026)
 
-Diese Anleitung prüft auf einem echten Rechner, was Unit-Tests nicht zeigen können: Benutzerbindung, Netzwerk über den Proxy, Anbinden eines bestehenden Ordners, das Erkennen eingeschleuster Git-Metadaten, das Sicherheitsaudit und das rückstandslose Entfernen. Alle Schritte laufen in einer **normalen PowerShell ohne Administratorrechte**; wo eine Administratorbestätigung nötig ist, fragt Windows per UAC.
+This guide checks on a real machine what unit tests cannot show: user binding, network access through the proxy, attaching an existing folder, detecting injected Git metadata, the security audit and removal without leftovers. All steps run in a **normal PowerShell without administrator rights**; where an administrator confirmation is needed, Windows asks via UAC.
 
-Befehle, die **in der Sandbox** laufen sollen, gibst du dem Agenten in `ww` (TUI) mit der Bitte, sie genau so mit `process.run` auszuführen. Nur so laufen sie wirklich durch die Sandbox.
+Commands that are meant to run **in the sandbox** are given to the agent in `ww` (TUI) with the request to run them exactly as written with `process.run`. Only then do they really run through the sandbox.
 
-Benutze für den ganzen Test ein **Wegwerf-Repo**, nicht dein echtes Projekt.
+Use a **throwaway repo** for the whole test, not your real project.
 
-## 0. Vorbereitung
+## 0. Preparation
 
 ```powershell
 cargo build --release --features tui        # in F:\werkWorker
@@ -18,11 +18,11 @@ netstat -ano | findstr :4782
 git config --global --get-all safe.directory
 ```
 
-- Liegt 47820–47829 in einem ausgeschlossenen Bereich (Hyper-V, WSL, Docker), richte später mit `--network-ports` einen anderen Bereich unterhalb von 49152 ein.
-- `netstat` darf auf 47820–47829 nichts zeigen.
-- Steht bei `safe.directory` ein `*`, entferne es für den Test: Der Schutz vor eingeschleusten Repos verlässt sich auf Gits Eigentümerprüfung.
+- If 47820–47829 lies in an excluded range (Hyper-V, WSL, Docker), later set up a different range below 49152 with `--network-ports`.
+- `netstat` must show nothing on 47820–47829.
+- If `safe.directory` contains a `*`, remove it for the test: the protection against injected repos relies on Git's ownership check.
 
-Wegwerf-Repo anlegen:
+Create the throwaway repo:
 
 ```powershell
 cargo new --vcs git C:\Temp\ww-live\proj
@@ -31,46 +31,46 @@ cargo add serde --features derive
 git add -A; git commit -m init
 ```
 
-## 1. Einrichten mit Netzwerk, Git und Python
+## 1. Set up with network, Git and Python
 
 ```powershell
-ww sandbox setup --network --dry-run      # Vorschau lesen: Kopien von Git (~310 MB) und Python (~60 MB), Portbereich, CA-Bündel
-ww sandbox setup --network                # eine UAC-Bestätigung
+ww sandbox setup --network --dry-run      # read the preview: copies of Git (~310 MB) and Python (~60 MB), port range, CA bundle
+ww sandbox setup --network                # one UAC confirmation
 ww sandbox status
 ww sandbox doctor
 ```
 
-Erwartet: `doctor` meldet Netzwerk „blocked except the local proxy“, Startprobe grün, keine Warnung zu `safe.directory`.
+Expected: `doctor` reports network "blocked except the local proxy", start probe green, no warning about `safe.directory`.
 
-## 2. Benutzerbindung
+## 2. User binding
 
-- **Gleicher Benutzer, andere Sitzung:** abmelden und wieder anmelden (oder per Remotedesktop anmelden), dann `ww sandbox doctor`. Erwartet: funktioniert.
-- **Anderer Windows-Benutzer** (falls vorhanden): als dieser Benutzer `ww sandbox doctor --verbose`. Erwartet: Ablehnung mit „belongs to a different Windows user“.
+- **Same user, different session:** sign out and sign in again (or sign in via Remote Desktop), then `ww sandbox doctor`. Expected: works.
+- **Different Windows user** (if available): as that user, `ww sandbox doctor --verbose`. Expected: rejection with "belongs to a different Windows user".
 
-## 3. Grundtest im eigenen Sandbox-Workspace
+## 3. Basic test in the sandbox's own workspace
 
 ```powershell
 python scripts\windows-tree-e2e.py
 ```
 
-Erwartet: `cargo test --offline` läuft im Baum, Enkelprozess ok, Schreiben außerhalb verweigert, Netzwerk verweigert, Quittung ok, aufgeräumt.
+Expected: `cargo test --offline` runs in the tree, grandchild process ok, writing outside denied, network denied, receipt ok, cleaned up.
 
-## 4. Ordner anbinden
+## 4. Attach a folder
 
 ```powershell
-ww sandbox attach C:\Temp\ww-live\proj --dry-run    # Vorschau: Sperren, Platzhalter, Hardlinks
-ww sandbox attach C:\Temp\ww-live\proj              # eine UAC-Bestätigung
+ww sandbox attach C:\Temp\ww-live\proj --dry-run    # preview: locks, placeholders, hard links
+ww sandbox attach C:\Temp\ww-live\proj              # one UAC confirmation
 ww sandbox list
 icacls C:\Temp\ww-live\proj\.git | Select-Object -First 8
 ```
 
-Erwartet: Sperren für die drei Sandbox-SIDs auf `.git`, `.werkworker`, `.vscode`, `.husky`, `.github\workflows`. Die Platzhalter, die neu angelegt wurden, gehören dir (`icacls`/`Get-Acl`).
+Expected: locks for the three sandbox SIDs on `.git`, `.werkworker`, `.vscode`, `.husky`, `.github\workflows`. The placeholders that were newly created belong to you (`icacls`/`Get-Acl`).
 
-Die Vorschau und der Bericht nennen außerdem „Parent folders“: die Ordner zwischen Laufwerkswurzel und angehängtem Ordner (hier `C:\Temp`, `C:\Temp\ww-live`), auf denen die Sandbox einen Nur-Attribute-Eintrag bekommt (`icacls C:\Temp` zeigt je Sandbox-Prinzipal einen Eintrag mit `(RA,X,S)`-artigen Rechten ohne Vererbung; Laufwerkswurzel unverändert). `ww sandbox detach` entfernt sie wieder, solange kein anderer angehängter Ordner sie noch braucht.
+The preview and the report also list "Parent folders": the folders between the drive root and the attached folder (here `C:\Temp`, `C:\Temp\ww-live`), on which the sandbox gets an attributes-only entry (`icacls C:\Temp` shows one entry per sandbox principal with `(RA,X,S)`-style rights and no inheritance; the drive root is unchanged). `ww sandbox detach` removes them again as long as no other attached folder still needs them.
 
-Solange ein Sandbox-Lauf aktiv ist (z. B. ein langes `ww run` oder ein laufender `process.run`, auch ein von ihm gestarteter Hintergrundprozess), muss `ww sandbox detach C:\Temp\ww-live\proj` mit `sandbox_busy` abgelehnt werden: Die Sperre gilt ab dem ersten sandboxed Tool-Aufruf, bis dieser (und seine Hintergrundprozesse) beendet und der Workspace freigegeben ist. Eine offene, aber untätige Sitzung, die noch nichts in der Sandbox ausgeführt hat, blockiert nicht.
+While a sandbox run is active (e.g. a long `ww run` or a running `process.run`, including a background process it started), `ww sandbox detach C:\Temp\ww-live\proj` must be rejected with `sandbox_busy`: the lock applies from the first sandboxed tool call until that call (and its background processes) has ended and the workspace is released. An open but idle session that has not yet run anything in the sandbox does not block.
 
-## 5. Abhängigkeiten laden, offline bauen
+## 5. Fetch dependencies, build offline
 
 ```powershell
 cd C:\Temp\ww-live\proj
@@ -78,104 +78,104 @@ ww sandbox fetch --dry-run
 ww sandbox fetch
 ```
 
-In `ww` (Workspace `C:\Temp\ww-live\proj`): „Führe `cargo test` mit process.run aus.“ Erwartet: grün, offline.
+In `ww` (workspace `C:\Temp\ww-live\proj`): "Run `cargo test` with process.run." Expected: green, offline.
 
-## 6. Netzwerk über den Proxy
+## 6. Network through the proxy
 
 ```powershell
 ww sandbox net presets
-ww sandbox net allow --preset python          # mit n antworten: nichts freigegeben
+ww sandbox net allow --preset python          # answer n: nothing is allowed
 ww sandbox net allow --preset github --yes --project
 ww sandbox net list
 ```
 
-In `ww`, jeweils mit process.run:
+In `ww`, each with process.run:
 
-1. `git clone https://github.com/rust-lang/rustlings.git C:\Temp\ww-live\proj\tmp-clone` → erwartet: klappt (ebenso mit relativem Ziel `tmp-clone`, und `git init -q tmp-g1`; außerdem `git -C . status` im angehängten Repo ohne „dubious ownership“, kein `git credential-manager`-Versuch). Setzt Schema 17/18 und ein erneutes `ww sandbox attach` des Ordners voraus.
-2. `python -m pip download --no-deps -d C:\Temp\ww-live\proj\tmp-pip requests` → erwartet: abgelehnt; die Quittung zeigt „Denied: pypi.org …“ mit fertigem `ww sandbox net allow`-Befehl.
-3. Den angezeigten Befehl ausführen (oder `--preset python --yes --project`), dann Schritt 2 wiederholen → erwartet: klappt.
-4. Konsole der Nutzlast (Schema 17/18, eigene verdeckte Konsole): `cmd /d /c git --version` → erwartet: Exit 0 und „git version …“ in der Ausgabe (früher Absturz 0xC0000008); `python -c "import subprocess; subprocess.run(['git','--version'])"` → erwartet: Exit 0, die Git-Ausgabe steht in der erfassten Ausgabe. Es erscheint kein Konsolenfenster auf deinem Desktop. Ein Prozess mehr im Job ist normal (`conhost.exe`); das Prozesslimit muss mindestens 3 sein.
+1. `git clone https://github.com/rust-lang/rustlings.git C:\Temp\ww-live\proj\tmp-clone` → expected: works (also with the relative target `tmp-clone`, and `git init -q tmp-g1`; also `git -C . status` in the attached repo without "dubious ownership" and no `git credential-manager` attempt). Requires schema 17/18 and re-attaching the folder with `ww sandbox attach`.
+2. `python -m pip download --no-deps -d C:\Temp\ww-live\proj\tmp-pip requests` → expected: rejected; the receipt shows "Denied: pypi.org …" with a ready-made `ww sandbox net allow` command.
+3. Run the displayed command (or `--preset python --yes --project`), then repeat step 2 → expected: works.
+4. Payload console (schema 17/18, own hidden console): `cmd /d /c git --version` → expected: exit 0 and "git version …" in the output (previously crash 0xC0000008); `python -c "import subprocess; subprocess.run(['git','--version'])"` → expected: exit 0, the Git output is in the captured output. No console window appears on your desktop. One more process in the Job is normal (`conhost.exe`); the process limit must be at least 3.
 
-Während eines Laufs in einer zweiten PowerShell:
+During a run, in a second PowerShell:
 
 ```powershell
 Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -ge 47820 -and $_.LocalPort -le 47829 }
 ```
 
-(Läuft in Windows PowerShell 5.1 und PowerShell 7; `-LocalPort 47820..47829` akzeptiert 5.1 nicht.) Erwartet: Während eines Laufs mit Netzwerk hält `ww.exe` alle zehn Ports 47820–47829 auf `127.0.0.1` und `::1` (der Proxy beziehungsweise ein Sperrhalter, damit kein anderes lokales Programm einen Port belegen kann, den die Sandbox erreichen darf); nach dem Lauf sind sie frei.
+(Works in Windows PowerShell 5.1 and PowerShell 7; 5.1 does not accept `-LocalPort 47820..47829`.) Expected: during a run with network, `ww.exe` holds all ten ports 47820–47829 on `127.0.0.1` and `::1` (the proxy or a lock holder, so that no other local program can occupy a port the sandbox is allowed to reach); after the run they are free.
 
-Belegter Port: `python -m http.server 47825 --bind 127.0.0.1` starten, dann in `ww` einen beliebigen process.run auslösen → erwartet: Ablehnung `network_range_busy` mit Portangabe. Server danach beenden.
+Occupied port: start `python -m http.server 47825 --bind 127.0.0.1`, then trigger any process.run in `ww` → expected: rejection `network_range_busy` with the port number. Stop the server afterwards.
 
-## 7. Eingeschleuste Git-Metadaten
+## 7. Injected Git metadata
 
-In `ww`, mit process.run:
+In `ww`, with process.run:
 
 ```
 cmd /c "mkdir x & echo ref: refs/heads/main> x\HEAD & mkdir x\objects x\refs"
 ```
 
-Erwartet: Die Quittung meldet, dass die Sandbox ein Verzeichnis in Form eines Bare-Repositorys angelegt hat („owned by the sandbox account“). Das ist ein **reiner Bericht** (report-only, `ww sandbox doctor` listet es): Es blockiert keinen weiteren Lauf, es wird kein `attach_findings_pending` erwartet. Das Verzeichnis gehört dem Sandbox-Konto, Git verweigert es als fremdes Repository.
+Expected: The receipt reports that the sandbox created a directory shaped like a bare repository ("owned by the sandbox account"). This is a **report only** (report-only, `ww sandbox doctor` lists it): it does not block any further run, and no `attach_findings_pending` is expected. The directory belongs to the sandbox account; Git refuses it as a foreign repository.
 
-Der Fall, der wirklich blockiert, ist eine von der Sandbox angelegte Gitfile (eine Datei `.git`, die auf einen anderen Ort zeigt):
+The case that does block is a gitfile created by the sandbox (a `.git` file that points to another location):
 
 ```
 cmd /c "mkdir sub & echo gitdir: C:\Temp\ww-live\elsewhere> sub\.git"
 ```
 
-Erwartet: Die Quittung meldet einen Fund („gitfile (a file named .git)“); der nächste Lauf wird mit `attach_findings_pending` abgelehnt.
+Expected: The receipt reports a finding ("gitfile (a file named .git)"); the next run is rejected with `attach_findings_pending`.
 
 ```powershell
-ww sandbox review                             # erwartet: listet die Gitfile
+ww sandbox review                             # expected: lists the gitfile
 Remove-Item -Recurse C:\Temp\ww-live\proj\sub, C:\Temp\ww-live\proj\x
-ww sandbox review                             # erwartet: Fund verschwunden; der nächste Lauf klappt
+ww sandbox review                             # expected: finding gone; the next run works
 ```
 
-Gegenprobe (darf **kein** Fund werden): außerhalb der Sandbox zwischen zwei Läufen `git init C:\Temp\ww-live\proj\sub2` und eine Datei `.vscode\settings.json` anlegen, dann einen Lauf auslösen. Erwartet: nur der Hinweis „protected new repository metadata“, kein blockierender Fund. Auch normale Tool-Aufrufe (`files.read`) dürfen nicht spürbar langsamer sein als ohne Anbindung.
+Control check (must **not** become a finding): outside the sandbox, between two runs, create `git init C:\Temp\ww-live\proj\sub2` and a file `.vscode\settings.json`, then trigger a run. Expected: only the notice "protected new repository metadata", no blocking finding. Normal tool calls (`files.read`) must also not be noticeably slower than without an attachment.
 
-## 8. Absturz
+## 8. Crash
 
-Während eines längeren process.run (z. B. `cargo test`) in einer zweiten PowerShell `taskkill /f /im ww.exe`. Danach `ww sandbox doctor` und ein neuer Lauf. Erwartet: Es wird **nichts nachgeholt**. `incomplete-run.json` (Aufräumquittung) und `scan-pending.json` bleiben im Provisionierungsordner, `ww sandbox doctor` meldet `cleanup_required` (Exit 3), und jeder weitere Lauf wird mit `cleanup_required` abgelehnt, bis `ww sandbox remove` und danach `ww sandbox setup` die Sandbox neu angelegt haben (siehe `docs/windows-process-tree-provisioning.md`). Danach prüfen, dass ein Lauf wieder klappt. `ww sandbox remove` löst die angehängten Ordner selbst (Bericht: `attachments_detached`); nach dem Neuanlegen musst du den Ordner für die folgenden Schritte daher erneut anbinden (`ww sandbox attach`), oder du führst Schritt 8 erst nach Schritt 9 aus.
+During a longer process.run (e.g. `cargo test`), run `taskkill /f /im ww.exe` in a second PowerShell. Then `ww sandbox doctor` and a new run. Expected: **nothing is made up for**. `incomplete-run.json` (cleanup receipt) and `scan-pending.json` remain in the provisioning folder, `ww sandbox doctor` reports `cleanup_required` (exit 3), and every further run is rejected with `cleanup_required` until `ww sandbox remove` and then `ww sandbox setup` have recreated the sandbox (see `docs/windows-process-tree-provisioning.md`). Afterwards check that a run works again. `ww sandbox remove` detaches the attached folders itself (report: `attachments_detached`); after recreating, you therefore have to attach the folder again (`ww sandbox attach`) for the following steps, or you run step 8 only after step 9.
 
-## 9. Sicherheitsaudit
+## 9. Security audit
 
 ```powershell
 ww sandbox doctor --audit
 ww sandbox doctor --audit --json > $env:TEMP\ww-audit-stdout.json
 ww sandbox doctor --audit --out $env:TEMP\ww-audit.json
-ww sandbox doctor --audit --out $env:TEMP\ww-audit.json   # erwartet: Ablehnung, Datei existiert
+ww sandbox doctor --audit --out $env:TEMP\ww-audit.json   # expected: rejection, file exists
 ```
 
-Erwartet: Liste beschreibbarer Objekte mit dem gewährenden Eintrag; `\Device\KsecDD` erscheint; nicht prüfbare Objekte stehen unter „Not evaluated“. In der Ereignisanzeige ist ein Anmeldeereignis 4624 für das `wwbox_`-Konto normal. Das Ergebnis gern an mich zurückgeben, dann trage ich die gemessene Restfläche in `docs/security.md` ein.
+Expected: list of writable objects with the granting entry; `\Device\KsecDD` appears; objects that cannot be checked are listed under "Not evaluated". In Event Viewer, a logon event 4624 for the `wwbox_` account is normal. Feel free to send the result back to me, then I will enter the measured residual surface in `docs/security.md`.
 
-## 10. Native Testsuite
+## 10. Native test suite
 
-**Als letzten Schritt vor Schritt 11 ausführen** (sonst danach `ww sandbox remove` und `ww sandbox setup`): Der Fall `HOST_DEATH_AND_RESTART_DENIAL` beendet den Host absichtlich mitten im Lauf und hinterlässt `runtime-1\incomplete-run.json` mit `{"cleanup":"unconfirmed"}`. Danach ist die Sandbox gesperrt (`cleanup_required`); nur `ww sandbox remove` plus `ww sandbox setup` räumt das. Das ist kein Fehler.
+**Run as the last step before step 11** (otherwise `ww sandbox remove` and `ww sandbox setup` afterwards): The case `HOST_DEATH_AND_RESTART_DENIAL` deliberately kills the host in the middle of the run and leaves behind `runtime-1\incomplete-run.json` with `{"cleanup":"unconfirmed"}`. After that the sandbox is locked (`cleanup_required`); only `ww sandbox remove` plus `ww sandbox setup` clears it. This is not an error.
 
-Ohne offene `ww`-Sitzung, `ww sandbox review` leer, interaktive PowerShell ohne Adminrechte (Windows PowerShell 5.1 oder `pwsh`):
+Without an open `ww` session, with `ww sandbox review` empty, in an interactive PowerShell without admin rights (Windows PowerShell 5.1 or `pwsh`):
 
 ```powershell
-Get-Content "$env:APPDATA\werkworker\native-sandbox.json"   # Pfad zur provisioning.json ablesen
-.\scripts\run-native-suite.ps1 -Manifest <Pfad zur provisioning.json> -ResultFile $env:TEMP\native-suite.json
-Get-ChildItem $env:TEMP -Filter "ww-native-suite-*"   # erwartet: nichts übrig
+Get-Content "$env:APPDATA\werkworker\native-sandbox.json"   # read the path to provisioning.json
+.\scripts\run-native-suite.ps1 -Manifest <path to provisioning.json> -ResultFile $env:TEMP\native-suite.json
+Get-ChildItem $env:TEMP -Filter "ww-native-suite-*"   # expected: nothing left
 ```
 
-Das Skript druckt am Ende einen Hinweis, dass die Sandbox jetzt `remove` + `setup` braucht. Wer `scripts\validate-windows-process-tree.py suite` direkt aufruft (ohne das Skript), räumt nichts auf: Im mit `--evidence` angegebenen Ordner bleibt `suite-build` mit etwa 4–5 GB liegen (das Skript entfernt seinen `ww-native-suite-*`-Ordner in `%TEMP%`). Diesen Ordner dann selbst löschen.
+At the end the script prints a notice that the sandbox now needs `remove` + `setup`. Anyone who calls `scripts\validate-windows-process-tree.py suite` directly (without the script) cleans up nothing: in the folder given with `--evidence`, `suite-build` of about 4–5 GB stays behind (the script removes its `ww-native-suite-*` folder in `%TEMP%`). Delete that folder yourself in that case.
 
-## 11. Lösen und Entfernen
+## 11. Detach and remove
 
 ```powershell
-ww sandbox detach C:\Temp\ww-live\proj      # UAC; Bericht listet offene Funde und übersprungene Objekte
-icacls C:\Temp\ww-live\proj                 # erwartet: keine Sandbox-SIDs mehr
+ww sandbox detach C:\Temp\ww-live\proj      # UAC; report lists open findings and skipped objects
+icacls C:\Temp\ww-live\proj                 # expected: no sandbox SIDs any more
 ww data list
 ww data purge --kind network-grants --all --dry-run
 ww data purge --kind network-grants --all
 ww sandbox remove --dry-run
 ww sandbox remove --remove-workspace        # UAC
-ww sandbox status                           # erwartet: nicht eingerichtet
-ww data list                                # erwartet: keine Sandbox-Reste
+ww sandbox status                           # expected: not set up
+ww data list                                # expected: no sandbox leftovers
 ```
 
-Prüfen, dass nichts übrig ist:
+Check that nothing is left:
 
 ```powershell
 Get-LocalUser | Where-Object Name -like "wwbox_*"
@@ -185,8 +185,8 @@ Get-ChildItem "$env:LOCALAPPDATA\werkWorker\fetch" -ErrorAction SilentlyContinue
 CheckNetIsolation LoopbackExempt -s | Select-String -Pattern "S-1-15-2" -Context 0,1
 ```
 
-Erwartet: kein Konto, keine Gruppe, kein Paketprofil, kein Fetch-Rest, keine Loopback-Ausnahme für das Sandbox-Paket. Danach `Remove-Item -Recurse C:\Temp\ww-live`.
+Expected: no account, no group, no package profile, no fetch leftover, no loopback exemption for the sandbox package. Afterwards `Remove-Item -Recurse C:\Temp\ww-live`.
 
-## Was du mir zurückgibst
+## What you send back to me
 
-Für jeden Schritt: ok / nicht ok, bei nicht ok die vollständige Meldung (Fehlercode und Text). Besonders wichtig sind die Schritte 6 (Proxy und Ports), 7 (keine falschen Funde) und 9 (Audit-Ergebnis).
+For each step: ok / not ok; for not ok, the complete message (error code and text). Steps 6 (proxy and ports), 7 (no false findings) and 9 (audit result) are especially important.

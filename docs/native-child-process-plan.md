@@ -1,53 +1,53 @@
-# Implementierungsplan für native Kindprozesse
+# Native child process implementation plan
 
-Die installierte WerkWorker-CLI soll eine lokal genehmigte Toolchain über `process.run` ausführen. Cargo muss Compiler, Linker und Testprogramme im selben geschützten Prozessbaum starten können. Die Grenzen eines Auftrags greifen vor der ersten Anweisung des jeweiligen Programms und gelten bis zum Ende aller Nachkommen.
+The installed WerkWorker CLI should run a locally approved toolchain through `process.run`. Cargo must be able to start the compiler, linker and test programs in the same protected process tree. The limits of a job apply before the first instruction of the respective program and hold until the end of all descendants.
 
-## Leitlinie
+## Guideline
 
-Alle drei Plattformen folgen demselben Muster, das auch OpenAI Codex und Anthropics Sandbox Runtime verwenden: eine Betriebssystem-Sandbox pro Auftrag, die sich zwingend auf alle Kinder vererbt, kein direktes Netzwerk und ein Eigentümer, der den ganzen Baum beim Ende oder Abbruch beendet. Container oder VMs bleiben eine mögliche spätere Zusatzstufe, nicht der Standardpfad. Die gemeinsame Schnittstelle ist bereits vorhanden: `Sandbox::run_managed` wählt das Plattform-Backend, der Backend-Deskriptor ist Teil des Approval-Hashes, und Werk Protocol bzw. die Provider-Anbindung sind davon unabhängig. Für Kindprozesse sind deshalb weder Änderungen am Werk Protocol noch an werk1112 nötig.
+All three platforms follow the same pattern that OpenAI Codex and Anthropic's Sandbox Runtime also use: one operating-system sandbox per job that is mandatorily inherited by all children, no direct network, and an owner that ends the whole tree on completion or abort. Containers or VMs remain a possible later additional tier, not the default path. The common interface already exists: `Sandbox::run_managed` selects the platform backend, the backend descriptor is part of the approval hash, and Werk Protocol and the provider integration are independent of it. For child processes, therefore, neither changes to Werk Protocol nor to werk1112 are needed.
 
-Ein Host kann `ww rpc` als Betriebssystem-Kind starten und über stdin/stdout steuern, das Rust-SDK kann dieselbe Engine einbetten. Dieser Plan betrifft die Programme, die die Engine für `process.run` startet. [Hostbeispiel](../examples/jsonl_client.py) · [Lokales Steuerprotokoll](protocol.md) · [Runtime-Dispatch](../src/runtime.rs)
+A host can start `ww rpc` as an operating-system child and control it over stdin/stdout; the Rust SDK can embed the same engine. This plan concerns the programs that the engine starts for `process.run`. [Host example](../examples/jsonl_client.py) · [Local control protocol](protocol.md) · [Runtime dispatch](../src/runtime.rs)
 
-## Stand
+## Status
 
-| Plattform | Umsetzung | Nächster Schritt |
+| Platform | Implementation | Next step |
 | --- | --- | --- |
-| Windows | Baumprofil umgesetzt: dediziertes Konto, write-restricted Token mit Writer-Gruppe und Everyone, AppContainer ohne Capabilities, privater Desktop, Host-eigener Job, kontobezogene WFP-Filter. Einrichtung und Entfernung über `ww-windows-provision --request` / `--deprovision`. Das LPAC-Einzelprozessprofil bleibt Standard. | End-to-End-Lauf mit `scripts/windows-tree-e2e.py` auf jedem Zielhost. [Einrichtung und Grenzen](windows-process-tree-provisioning.md) |
-| Linux | Bubblewrap startet das Programm in eigenen Namespaces; das Programm kann Kinder starten. Nur `/usr` ist eingebunden. `RLIMIT_NPROC` zählt Tasks der Host-UID. | Toolchain einbinden, cgroup v2 pro Auftrag (Abschnitt 2). |
-| macOS | Einzelprozessprofil: Ein Supervisor startet ein Programm, Seatbelt verbietet `fork`/`posix_spawn`. | Eigenes Baumprofil (Abschnitt 3). |
+| Windows | Tree profile implemented: dedicated account, write-restricted token with writer group and Everyone, AppContainer without capabilities, private desktop, host-owned job, account-scoped WFP filters. Setup and removal via `ww-windows-provision --request` / `--deprovision`. The LPAC single-process profile remains the default. | End-to-end run with `scripts/windows-tree-e2e.py` on each target host. [Setup and boundaries](windows-process-tree-provisioning.md) |
+| Linux | Bubblewrap starts the program in its own namespaces; the program can start children. Only `/usr` is mounted. `RLIMIT_NPROC` counts tasks of the host UID. | Mount the toolchain, cgroup v2 per job (section 2). |
+| macOS | Single-process profile: a supervisor starts one program, Seatbelt forbids `fork`/`posix_spawn`. | Own tree profile (section 3). |
 
-### Ursache des früheren Windows-Startfehlers
+### Cause of the earlier Windows start failure
 
-Das Baumprofil war zuvor hart mit `sandbox_unqualified` abgeschaltet, weil jede Rust-Toolchain im Payload mit `0xC0000142` endete. Ursache war die Liste der einschränkenden SIDs: Sie enthielt nur die private Writer-Gruppe. `bcrypt.dll` öffnet beim Laden `\Device\KsecDD` mit Schreibzugriff, und dieses Gerät gewährt Schreibrechte nur Everyone und den Application-Package-Gruppen. Mit Everyone als zusätzlicher einschränkender SID startet Cargo. Weil die AppContainer-Prüfung Everyone-ACEs ignoriert, bleiben gewöhnliche, für Everyone beschreibbare Hostobjekte trotzdem geschlossen. Der Unit-Test `native_bcrypt_import_requires_everyone_restricting_sid` belegt Ursache und Korrektur ohne Provisionierung. Die zwischenzeitlich verfolgten Wege über PSEC/MXC und HCS-Container sind damit hinfällig und wurden entfernt.
+The tree profile was previously hard-disabled with `sandbox_unqualified`, because every Rust toolchain in the payload ended with `0xC0000142`. The cause was the list of restricting SIDs: it contained only the private writer group. `bcrypt.dll` opens `\Device\KsecDD` with write access when it loads, and this device grants write permissions only to Everyone and the Application Package groups. With Everyone as an additional restricting SID, Cargo starts. Because the AppContainer check ignores Everyone ACEs, ordinary host objects that are writable by Everyone nevertheless stay closed. The unit test `native_bcrypt_import_requires_everyone_restricting_sid` demonstrates cause and fix without provisioning. The routes via PSEC/MXC and HCS containers that were pursued in the meantime are thereby obsolete and have been removed.
 
-## 1. Gemeinsamer Produktnachweis
+## 1. Common proof of product
 
-`scripts/windows-tree-e2e.py` ist die Vorlage. Das Offline-Testprojekt, die lokale Tool-Freigabe über `--script` und die Auswertung des Toolresultats aus dem Session-Store sind plattformunabhängig. OS-spezifisch bleiben Provisionierung und Beobachtung der Prozesse.
+`scripts/windows-tree-e2e.py` is the template. The offline test project, the local tool approval via `--script` and the evaluation of the tool result from the session store are platform-independent. Provisioning and observation of the processes remain OS-specific.
 
-- Die CLI führt `cargo test --offline` in einem frisch erzeugten Crate aus. Die Tests starten einen Enkelprozess, schreiben im Workspace und müssen beim Schreiben außerhalb sowie beim Netzwerkzugriff scheitern. Geprüft werden `executed=true`, Exitcode 0 und die Marker der Tests.
-- Nach dem Lauf wird alles Erzeugte entfernt.
-- Linux und macOS bekommen eine Variante desselben Skripts, sobald ihre Baumprofile stehen.
+- The CLI runs `cargo test --offline` in a freshly created crate. The tests start a grandchild process, write in the workspace, and must fail when writing outside and when accessing the network. `executed=true`, exit code 0 and the markers of the tests are checked.
+- After the run, everything that was created is removed.
+- Linux and macOS get a variant of the same script as soon as their tree profiles are in place.
 
-## 2. Linux auf Basis von Bubblewrap vervollständigen
+## 2. Complete Linux based on Bubblewrap
 
-1. Prüfen, ob Cargo, rustc, Linker und Sysroot im schreibgeschützten `/usr` sichtbar sind. Liegt die Toolchain außerhalb (rustup unter `~/.rustup`), genau deren Verzeichnis schreibgeschützt einhängen. Für Cargo-Cache, temporäre Dateien und Build-Ausgaben private bzw. freigegebene Schreiborte vorsehen. [Bubblewrap-Aufbau und Umgebung](../src/runtime.rs)
-2. Für das strikte Baumprofil eine delegierte cgroup v2 pro Auftrag anlegen, `pids.max` vor dem ersten Payload setzen und die cgroup-Verwaltung außerhalb der Sandbox halten. Die Zähleinheit sind Tasks einschließlich Threads. Auf Hosts ohne Delegation liefert dieses Profil vor dem Payload einen klaren Fehler. [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html)
-3. Die PID-Namespace-Bereinigung mit Abbruch, Timeout und abruptem Hostverlust prüfen; im strikten Pfad die cgroup als Ganzes beenden und `cgroup.events` auf `populated 0` prüfen, bevor der Workspace erneut vergeben wird. [Isolationstests](../tests/isolation.rs) · [Lebenszyklustests](../tests/native_lifecycle.rs)
-4. Netzwerk nur über einen Host-Proxy mit Domain-Allowlist (Unix-Socket in die Sandbox eingebunden), dazu ein seccomp-Filter gegen weitere Unix-Sockets und verschachtelte Namespaces.
+1. Check whether Cargo, rustc, linker and sysroot are visible in the read-only `/usr`. If the toolchain lies outside (rustup under `~/.rustup`), mount exactly its directory read-only. Provide private or shared write locations for the Cargo cache, temporary files and build output. [Bubblewrap setup and environment](../src/runtime.rs)
+2. For the strict tree profile, create a delegated cgroup v2 per job, set `pids.max` before the first payload and keep cgroup management outside the sandbox. The counting unit is tasks including threads. On hosts without delegation, this profile returns a clear error before the payload. [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html)
+3. Check PID namespace cleanup with abort, timeout and abrupt host loss; in the strict path, end the cgroup as a whole and check `cgroup.events` for `populated 0` before the workspace is assigned again. [Isolation tests](../tests/isolation.rs) · [Lifecycle tests](../tests/native_lifecycle.rs)
+4. Network only through a host proxy with a domain allowlist (Unix socket mounted into the sandbox), plus a seccomp filter against further Unix sockets and nested namespaces.
 
-## 3. macOS um ein eigenständiges Baumprofil erweitern
+## 3. Extend macOS with a standalone tree profile
 
-1. Die Einzelprozess-Suite samt Fork-Verbot beibehalten. Ein getrenntes Seatbelt-Profil mit `(allow process-fork)`; Seatbelt vererbt sich auf alle Kinder. Im Kandidaten die Vererbung der Datei-, Netzwerk-, FD- und Mach-IPC-Grenzen bei `fork`, `posix_spawn` und `exec` mit Linker, SDK und dem im Workspace gebauten Testprogramm prüfen. [Grenzen und Host-Opt-ins](cross-platform-sandbox.md)
-2. Lebenszyklus: eigene Prozessgruppe, Supervisor mit `killpg` und Nachverfolgung abgekoppelter Nachkommen; Prozessbudget über `RLIMIT_NPROC`. Ein Äquivalent zum Job Object gibt es nicht; diese Grenze wird dokumentiert. [Supervisor](../src/runtime/macos.rs) · [Native Gegenproben](../tests/macos_process.rs)
-3. Netzwerk nur zum lokalen Proxy-Port, analog zu Linux.
+1. Keep the single-process suite including the fork ban. A separate Seatbelt profile with `(allow process-fork)`; Seatbelt is inherited by all children. In the candidate, check the inheritance of the file, network, FD and Mach IPC boundaries across `fork`, `posix_spawn` and `exec` with the linker, SDK and the test program built in the workspace. [Boundaries and host opt-ins](cross-platform-sandbox.md)
+2. Lifecycle: own process group, supervisor with `killpg` and tracking of detached descendants; process budget via `RLIMIT_NPROC`. There is no equivalent to the Job Object; this limit is documented. [Supervisor](../src/runtime/macos.rs) · [Native counter-checks](../tests/macos_process.rs)
+3. Network only to the local proxy port, analogous to Linux.
 
-## Abnahme
+## Acceptance
 
-| Pflichtfall | Erwartete Beobachtung |
+| Required case | Expected observation |
 | --- | --- |
-| Prozessbaum | Root, Kind und Enkel führen erlaubte Arbeit aus; Cargo baut und testet offline. |
-| Rechte | Schreiben im Workspace gelingt, außerhalb scheitert. Hostdateien und Profile des Hostbenutzers bleiben unverändert. |
-| Netzwerk | Direkte TCP/UDP-Verbindungen über IPv4 und IPv6 scheitern; DNS-Anfragen der Sandbox erreichen keinen Server. |
-| Prozessbudget | Am festgelegten Limit wird der zusätzliche Start bei der Erzeugung abgewiesen. |
-| Lebenszyklus | Reguläres Ende, Startfehler, Timeout, Abbruch und Hostverlust hinterlassen keine Prozesse; der Workspace ist danach wieder vergebbar. |
-| Aufräumen | Die Entfernung einer Provisionierung hinterlässt keine Konten, Gruppen, Profile, Filter oder Verzeichnisse. |
+| Process tree | Root, child and grandchild perform allowed work; Cargo builds and tests offline. |
+| Permissions | Writing in the workspace succeeds, outside it fails. Host files and profiles of the host user remain unchanged. |
+| Network | Direct TCP/UDP connections over IPv4 and IPv6 fail; DNS requests of the sandbox reach no server. |
+| Process budget | At the configured limit, the additional start is rejected at creation. |
+| Lifecycle | Regular end, start failure, timeout, abort and host loss leave no processes; the workspace can be assigned again afterwards. |
+| Cleanup | Removing a provisioning leaves no accounts, groups, profiles, filters or directories. |

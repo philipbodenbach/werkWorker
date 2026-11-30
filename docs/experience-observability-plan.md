@@ -1,235 +1,235 @@
-# Plan: Experience, Wertigkeit und Observability
+# Plan: Experience, Quality and Observability
 
-Ziel ist eine Experience, die bei Sicherheit **und** Bedienung „sehr gut bis exzellent“ ist. Leitsatz: **Der sichere Weg ist der bequemste Weg.** Ein sicheres System, das man nur mit Admin-Handarbeit, JSON-Requests und rohen Fehlercodes betreiben kann, wird umgangen oder falsch konfiguriert.
+The goal is an Experience that is "very good to excellent" in both security **and** usability. Guiding principle: **the secure path is the most convenient path.** A secure system that can only be operated with manual admin work, JSON requests and raw error codes will be bypassed or misconfigured.
 
-Dieser Plan baut auf dem Windows-Baumprofil auf ([Einrichtung und Grenzen](windows-process-tree-provisioning.md), [Plan für native Kindprozesse](native-child-process-plan.md)). Linux und macOS folgen derselben Experience, sobald ihre Baumprofile stehen.
+This plan builds on the Windows tree profile ([Setup and limits](windows-process-tree-provisioning.md), [Native child process plan](native-child-process-plan.md)). Linux and macOS follow the same Experience once their tree profiles are in place.
 
-## Leitlinien
+## Guidelines
 
-- **Sicherheit bleibt unverändert streng.** Keine Erleichterung darf eine Grenze aufweichen. Jede Komfortfunktion arbeitet über die bestehenden geprüften Pfade (Provisionierung, Approval-Hash, Deprovisionierung).
-- **Klartext statt Codes.** Der Nutzer sieht nie nur `sandbox_unavailable` oder `0xC0000142`, sondern Ursache und nächsten Schritt. Maschinenlesbare Codes bleiben für Skripte erhalten.
-- **Observability nach werk1112-Konvention.** Begrenzt und inhaltsfrei, fehlende Werte fehlen (keine erfundenen Nullen), nur wenige begrenzte Labels, `n/a` in Anzeigen. Die Repos bleiben getrennt: werkWorker exportiert selbst, Prometheus fragt beide ab, Grafana zeigt beide.
-- **Opt-in und lokal.** Export nur nach ausdrücklicher Aktivierung, nur auf Loopback, mit eigenem API-Key. `docs/security.md` wird entsprechend angepasst.
+- **Security stays just as strict.** No convenience may soften a boundary. Every convenience feature works through the existing verified paths (provisioning, approval hash, deprovisioning).
+- **Plain text instead of codes.** The user never sees only `sandbox_unavailable` or `0xC0000142`, but the cause and the next step. Machine-readable codes remain for scripts.
+- **Observability following the werk1112 convention.** Bounded and content-free, missing values are missing (no invented zeros), only a few bounded labels, `n/a` in displays. The repos stay separate: werkWorker exports on its own, Prometheus scrapes both, Grafana shows both.
+- **Opt-in and local.** Export only after explicit activation, only on loopback, with its own API key. `docs/security.md` is updated accordingly.
 
-## Erkenntnisse aus der Bestandsaufnahme
+## Findings from the inventory
 
-| Bereich | Stand | Folge für den Plan |
+| Area | Current state | Consequence for the plan |
 | --- | --- | --- |
-| Session-Store | Eine SQLite-Tabelle `sessions(id, revision, data)`; `data` ist das komplette `SessionData`-JSON mit Läufen, Tool-Ergebnissen (`Outcome`, `error_code`, `Effect`), Freigaben, `Metrics`, Subagents. WAL-Modus, App-seitiges Owner-Lock. | Metriken lassen sich aus dauerhaft gespeicherten Fakten ableiten, auch für kurze `ww run`-Aufrufe. Ein Exporter braucht einen rein lesenden Zugang ohne Owner-Lock. |
-| Fehlerdarstellung | `main` gibt `code: message` aus; `ww run` zeigt fehlgeschlagene Tools gar nicht; die TUI zeigt `Failed <code>`; `ww sandbox doctor` gibt rohes JSON aus. | Ein zentraler Fehlerkatalog, der von CLI, TUI und Doctor genutzt wird. |
-| Sandbox-Konfiguration | Nur über `--native-sandbox-config` und `--process-limits`, nicht gespeichert. Provisionierung ist ein separater Admin-Schritt mit Hand-Request. | Geführtes Einrichten und Entfernen mit gespeicherter, vertrauenswürdiger Host-Konfiguration. |
-| Provider-Routing | Die Wahl lokal oder Drittanbieter steht in `provider.discovery["routing"]`, aber nicht pro Lauf. Die werk1112-`request_id` wird validiert, aber nur in Fehlertexten verwendet. | Route und `request_id` pro Modellanfrage festhalten. Das macht den Frontier-Anteil sichtbar und Agent- und Inferenzsicht korrelierbar. |
-| werk1112 | `/metrics` (Prometheus 0.0.4, API-Key, Loopback), `/werk/v1/observability` mit Envelope und `schema_version`, `werk top`, Grafana-Dashboard `werk-observability` mit `DS_PROMETHEUS`, `validate.py` und `smoke.py`. | Diese Konventionen werden 1:1 übernommen. |
-| Tests | Unter Windows schlagen rund 30 Integrationstests fehl, einer hängt; dieselben Fehler bestehen in HEAD. | Ein grüner Testlauf ist Voraussetzung für „sehr gut“ und kommt zuerst. |
+| Session store | One SQLite table `sessions(id, revision, data)`; `data` is the complete `SessionData` JSON with runs, tool results (`Outcome`, `error_code`, `Effect`), approvals, `Metrics`, subagents. WAL mode, app-side owner lock. | Metrics can be derived from durably stored facts, including for short `ww run` invocations. An exporter needs read-only access without the owner lock. |
+| Error display | `main` prints `code: message`; `ww run` does not show failed tools at all; the TUI shows `Failed <code>`; `ww sandbox doctor` prints raw JSON. | A central error catalog used by CLI, TUI and Doctor. |
+| Sandbox configuration | Only via `--native-sandbox-config` and `--process-limits`, not stored. Provisioning is a separate admin step with a hand-written request. | Guided setup and removal with a stored, trusted host configuration. |
+| Provider routing | The choice of local or third-party provider is in `provider.discovery["routing"]`, but not per run. The werk1112 `request_id` is validated, but only used in error texts. | Record the route and `request_id` per model request. This makes the frontier share visible and makes the agent and inference views correlatable. |
+| werk1112 | `/metrics` (Prometheus 0.0.4, API key, loopback), `/werk/v1/observability` with envelope and `schema_version`, `werk top`, Grafana dashboard `werk-observability` with `DS_PROMETHEUS`, `validate.py` and `smoke.py`. | These conventions are adopted 1:1. |
+| Tests | On Windows around 30 integration tests fail and one hangs; the same failures exist in HEAD. | A green test run is a prerequisite for "very good" and comes first. |
 
-## Arbeitspakete
+## Work packages
 
-### AP0 – Fundament: rote Windows-Tests
+### AP0 – Foundation: red Windows tests
 
-Die vorbestehenden Fehlschläge in `work_cycle`, `completion`, `isolation`, `output_recovery`, `process_input`, `subagents`, `harness`, `session_management`, `browser_view` sowie der Hänger in `read_loop_recovery` werden behoben. Ursachen sind Unix-Annahmen (`/bin/sh`) und Tests, die das LPAC-Backend mit gewöhnlichen Temp-Verzeichnissen statt vorbereiteter Workspaces nutzen.
+The pre-existing failures in `work_cycle`, `completion`, `isolation`, `output_recovery`, `process_input`, `subagents`, `harness`, `session_management`, `browser_view` and the hang in `read_loop_recovery` are fixed. The causes are Unix assumptions (`/bin/sh`) and tests that use the LPAC backend with ordinary temp directories instead of prepared workspaces.
 
-- Tests, die eine echte Sandbox brauchen, legen ihren Workspace über den vorgesehenen Weg an oder werden plattformgerecht übersprungen, mit sichtbarer Begründung.
-- Kein Test darf hängen: Jeder Prozess-Test erhält eine Zeitgrenze.
+- Tests that need a real sandbox create their workspace through the intended path or are skipped as appropriate for the platform, with a visible reason.
+- No test may hang: every process test gets a time limit.
 
-**Abnahme:** `cargo test --locked` ist unter Windows vollständig grün und endet in begrenzter Zeit. Linux- und macOS-CI bleiben grün.
+**Acceptance:** `cargo test --locked` is fully green on Windows and finishes in bounded time. Linux and macOS CI stay green.
 
-### AP1 – Fehlerkatalog und Klartext (alle Plattformen)
+### AP1 – Error catalog and plain text (all platforms)
 
-Ein zentraler Katalog ordnet jedem `WorkerError`- und `ToolResult`-Code einen Eintrag zu:
+A central catalog maps every `WorkerError` and `ToolResult` code to an entry:
 
-- Titel, Ursache in einem Satz, nächster Schritt, Verweis auf die Doku,
-- Kategorie für die Metriken: `sandbox_denied_write`, `sandbox_denied_network`, `limit_process`, `limit_memory`, `limit_time`, `setup_required`, `cleanup_required`, `approval`, `provider`, `internal`.
+- title, cause in one sentence, next step, pointer to the docs,
+- category for the metrics: `sandbox_denied_write`, `sandbox_denied_network`, `limit_process`, `limit_memory`, `limit_time`, `setup_required`, `cleanup_required`, `approval`, `provider`, `internal`.
 
-Windows-Statuscodes von Payloads werden übersetzt. Beispiel: `0xC0000142` wird zu „Ein Programm konnte unter der Sandbox nicht initialisieren“; Zugriffsverweigerung im Sandbox-Kontext wird zu „Die Sandbox hat Schreiben außerhalb von Workspace und Temp blockiert“.
+Windows status codes from payloads are translated. Example: `0xC0000142` becomes "A program could not initialize under the sandbox"; an access denied in the sandbox context becomes "The sandbox blocked writing outside the workspace and temp".
 
-Genutzt wird der Katalog an diesen Stellen:
-- `main` (Meldung plus Hinweis und passender Exitcode),
-- `ww run` (fehlgeschlagene Tool-Ergebnisse werden dargestellt),
-- TUI (`tool_result_label`, Transcript),
-- Setup (`error_message` als Vorbild),
+The catalog is used in these places:
+- `main` (message plus hint and matching exit code),
+- `ww run` (failed tool results are displayed),
+- TUI (`tool_result_label`, transcript),
+- Setup (`error_message` as the model),
 - Doctor.
 
-`--json` und die Codes bleiben unverändert.
+`--json` and the codes stay unchanged.
 
-**Abnahme:** Ein Test extrahiert alle im Quellcode erzeugten Codes und scheitert bei einem Code ohne Katalogeintrag. Snapshot-Tests decken die Darstellung in CLI und TUI ab. Kein Nutzerpfad zeigt mehr einen nackten Code.
+**Acceptance:** A test extracts all codes produced in the source code and fails on a code without a catalog entry. Snapshot tests cover the display in CLI and TUI. No user path shows a bare code any more.
 
-### AP2 – Transparenz der Grenzen
+### AP2 – Transparency of the boundaries
 
-- **`ww sandbox doctor`** gibt standardmäßig eine lesbare Zusammenfassung aus: aktives Profil, Dateien (Workspace und Temp schreibbar, Rest gesperrt), Netzwerk, Prozesse und Limits, Zustand der Provisionierung, offene Aufräumquittungen. Jeder Mangel kommt mit dem nächsten Schritt aus AP1. `--json` liefert das heutige Format.
-- **TUI:** Ein Tab „Sandbox“ zeigt dieselben Angaben. Die Freigabe-Abfrage für Prozess-Tools nennt die wirksame Grenze („läuft im Sandbox-Konto, kein Netzwerk, max. 64 Prozesse, 8 GB, 10 min“).
-- **Quittung pro Lauf:** Nach jedem `process.run` erscheint eine kurze Zeile mit Profil, Dauer, Exit-Klasse, blockierten Zugriffen nach Kategorie und bestätigtem Aufräumen.
+- **`ww sandbox doctor`** prints a readable summary by default: active profile, files (workspace and temp writable, rest blocked), network, processes and limits, provisioning state, open cleanup receipts. Every defect comes with the next step from AP1. `--json` provides today's format.
+- **TUI:** A "Sandbox" tab shows the same information. The approval prompt for process tools names the effective boundary ("runs in the sandbox account, no network, max. 64 processes, 8 GB, 10 min").
+- **Receipt per run:** After every `process.run` a short line appears with profile, duration, exit class, blocked accesses by category and confirmed cleanup.
 
-**Abnahme:** Doctor und TUI zeigen die Grenzen ohne Fachjargon. Jede Quittung stimmt mit den Metriken aus AP4 überein.
+**Acceptance:** Doctor and TUI show the boundaries without jargon. Every receipt matches the metrics from AP4.
 
-### AP3 – Geführtes Einrichten und Entfernen (Windows)
+### AP3 – Guided setup and removal (Windows)
 
 - **`ww sandbox setup`**:
-  - erkennt Rust-Sysroot, MSVC (über vswhere) und Windows SDK,
-  - wählt die schmalen Teilbäume aus,
-  - zeigt vorher, was angelegt wird (Konto, Gruppe, Filter, Verzeichnisse, Größe),
-  - holt eine einzige ausdrückliche UAC-Zustimmung (startet `ww-windows-provision` mit `runas`),
-  - prüft danach selbst mit Doctor und einem kleinen Cargo-Lauf.
-- **Gespeicherte Host-Konfiguration:** Profil und Limits liegen in einer vertrauenswürdigen globalen Datei (`%APPDATA%\werkworker\native-sandbox.json`, ACL nur Host und Admins, nie im Workspace). Dann ist kein `--native-sandbox-config` mehr nötig. Das Flag bleibt als Override.
-- **Linker ohne Projektänderung:** Der Host setzt `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` auf den provisionierten Linker. Die Umgebungs-Allowlist wird genau dafür erweitert. Kein `.cargo/config.toml` mehr nötig.
-- **`ww sandbox remove`**: zeigt, was entfernt wird, fragt nach dem Workspace und ruft `--deprovision` mit UAC auf. Der Bericht wird lesbar ausgegeben.
-- **`ww sandbox status`**: Kurzfassung der Provisionierung (Konto, Filter, Größe, letzte Nutzung).
-- **Anmeldesitzung:** Die Provisionierung ist heute an die Windows-Sitzungs-ID gebunden. Prüfen, ob sie Abmelden und Neustart übersteht. Falls nicht: die Bindung so umbauen, dass sie den Benutzer statt der Sitzungsnummer prüft, ohne die Grenze zu schwächen, oder Doctor erklärt klar die Neu-Provisionierung.
-- **Integration ins interaktive Setup:** `cli_setup.rs` bietet nach Profil und Zugriff einen optionalen Schritt „Prozess-Sandbox“ an, der Doctor ausführt und bei Bedarf `ww sandbox setup` startet.
+  - detects the Rust sysroot, MSVC (via vswhere) and the Windows SDK,
+  - selects the narrow subtrees,
+  - shows beforehand what will be created (account, group, filter, directories, size),
+  - obtains a single explicit UAC consent (starts `ww-windows-provision` with `runas`),
+  - afterwards verifies itself with Doctor and a small Cargo run.
+- **Stored host configuration:** Profile and limits live in a trusted global file (`%APPDATA%\werkworker\native-sandbox.json`, ACL host and admins only, never in the workspace). `--native-sandbox-config` is then no longer needed. The flag remains as an override.
+- **Linker without project changes:** The host sets `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` to the provisioned linker. The environment allowlist is extended for exactly this purpose. No `.cargo/config.toml` needed any more.
+- **`ww sandbox remove`**: shows what will be removed, asks about the workspace and calls `--deprovision` with UAC. The report is printed in readable form.
+- **`ww sandbox status`**: short summary of the provisioning (account, filter, size, last use).
+- **Logon session:** The provisioning is currently bound to the Windows session ID. Check whether it survives logoff and reboot. If not: rework the binding so that it checks the user instead of the session number, without weakening the boundary, or Doctor clearly explains the re-provisioning.
+- **Integration into the interactive setup:** After profile and access, `cli_setup.rs` offers an optional "Process sandbox" step that runs Doctor and, if needed, starts `ww sandbox setup`.
 
-**Abnahme:**
-- Eine frische Maschine kommt mit einem Befehl und einer UAC-Zustimmung zu einem funktionierenden Cargo-Lauf, ohne JSON von Hand.
-- `ww sandbox remove` hinterlässt nachweislich keine Objekte.
-- Die Provisionierung übersteht Ab- und Anmelden, oder Doctor sagt genau, was zu tun ist.
+**Acceptance:**
+- A fresh machine reaches a working Cargo run with one command and one UAC consent, without hand-written JSON.
+- `ww sandbox remove` demonstrably leaves no objects behind.
+- The provisioning survives logoff and logon, or Doctor says exactly what to do.
 
-### AP4 – Observability (Option A: eigener Export, getrennte Repos)
+### AP4 – Observability (option A: own export, separate repos)
 
-**a) Fehlende Fakten erfassen** (inhaltsfrei):
-- pro Modellanfrage: Route (Name, Transport, `local` bei Loopback, sonst `remote`) und die werk1112-`request_id`, gespeichert in `ModelCompleted.metadata` bzw. `AttemptFailed`;
-- pro `process.run`: Backend, Exit-Klasse (`zero`, `nonzero`, `timeout`, `cancelled`, `start_failed`), Dauer, Kategorie aus AP1, Spitzenzahl der Prozesse im Job (wo messbar), Aufräumen bestätigt ja oder nein.
+**a) Capture missing facts** (content-free):
+- per model request: route (name, transport, `local` for loopback, otherwise `remote`) and the werk1112 `request_id`, stored in `ModelCompleted.metadata` or `AttemptFailed`;
+- per `process.run`: backend, exit class (`zero`, `nonzero`, `timeout`, `cancelled`, `start_failed`), duration, category from AP1, peak number of processes in the job (where measurable), cleanup confirmed yes or no.
 
-Die Felder werden per Whitelist erzeugt; Pfade, Argumente und Ausgaben werden nie übernommen.
+The fields are produced via an allowlist; paths, arguments and outputs are never taken over.
 
-**b) Telemetrie-Modul** nach dem Vorbild von `werk1112/src/observability.rs`: begrenzte Summen, aktive Läufe (Obergrenze), ein Ring der letzten Läufe. Gespeist wird es an der zentralen Stelle `SessionData::emit`.
+**b) Telemetry module** modelled on `werk1112/src/observability.rs`: bounded totals, active runs (upper limit), a ring of the most recent runs. It is fed at the central point `SessionData::emit`.
 
-**c) Exporter `ww observe serve`**: ein lang laufender, rein lesender Prozess.
-- Er öffnet die Session-Stores ohne Owner-Lock und ohne Schreibzugriff (SQLite WAL erlaubt parallele Leser) und leitet die Summen aus den gespeicherten Läufen ab. So werden auch kurze `ww run`-Aufrufe erfasst, und Neustarts verlieren nichts.
-- Laufende TUI- und RPC-Sitzungen liefern zusätzlich Live-Gauges wie aktive Läufe und offene Freigaben.
-- Endpunkte:
+**c) Exporter `ww observe serve`**: a long-running, read-only process.
+- It opens the session stores without the owner lock and without write access (SQLite WAL allows parallel readers) and derives the totals from the stored runs. This also captures short `ww run` invocations, and restarts lose nothing.
+- Running TUI and RPC sessions additionally provide live gauges such as active runs and open approvals.
+- Endpoints:
   - `/metrics` (Prometheus 0.0.4, `text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`),
-  - `/werkworker/v1/observability` (Envelope `{protocol, request_id, data{schema_version: 1, …}}`).
-- Nur auf Loopback, mit eigenem API-Key (`ww observe key generate`, Bearer oder `X-API-Key`), standardmäßig aus.
+  - `/werkworker/v1/observability` (envelope `{protocol, request_id, data{schema_version: 1, …}}`).
+- Loopback only, with its own API key (`ww observe key generate`, Bearer or `X-API-Key`), off by default.
 
-**d) Metriken** (Präfix `werkworker_`, Einheiten im Namen, `_total` für Zähler, nur begrenzte Labels; IDs nur im JSON, nie als Label):
+**d) Metrics** (prefix `werkworker_`, units in the name, `_total` for counters, only bounded labels; IDs only in the JSON, never as labels):
 
-| Metrik | Typ | Labels |
+| Metric | Type | Labels |
 | --- | --- | --- |
-| `werkworker_runs_total` | Zähler | `status` |
-| `werkworker_runs_active` | Gauge | – |
-| `werkworker_model_requests_total` | Zähler | `route` (`local`/`remote`) |
-| `werkworker_input_tokens_total`, `werkworker_output_tokens_total` | Zähler | `route` |
-| `werkworker_tool_invocations_total` | Zähler | `tool`, `outcome` |
-| `werkworker_approvals_total` | Zähler | `decision` |
-| `werkworker_approval_wait_seconds_total` | Zähler | – |
-| `werkworker_process_runs_total` | Zähler | `backend`, `result` |
-| `werkworker_process_duration_seconds_total` | Zähler | `backend` |
-| `werkworker_sandbox_denials_total` | Zähler | `backend`, `kind` |
-| `werkworker_sandbox_errors_total` | Zähler | `backend`, `category` |
-| `werkworker_process_last_success_timestamp_seconds` | Gauge | `backend` (letzter Lauf mit Exit-Klasse `zero` und bestätigtem Aufräumen; fehlt ohne solchen Lauf) |
-| `werkworker_process_last_run_timestamp_seconds` | Gauge | `backend` |
-| `werkworker_cleanup_pending` | Gauge | – |
-| `werkworker_subagents_active`, `werkworker_subagents_total` | Gauge/Zähler | – |
-| `werkworker_store_sessions`, `werkworker_store_read_errors_total`, `werkworker_uptime_seconds` | Gauge/Zähler/Gauge | – |
+| `werkworker_runs_total` | counter | `status` |
+| `werkworker_runs_active` | gauge | – |
+| `werkworker_model_requests_total` | counter | `route` (`local`/`remote`) |
+| `werkworker_input_tokens_total`, `werkworker_output_tokens_total` | counter | `route` |
+| `werkworker_tool_invocations_total` | counter | `tool`, `outcome` |
+| `werkworker_approvals_total` | counter | `decision` |
+| `werkworker_approval_wait_seconds_total` | counter | – |
+| `werkworker_process_runs_total` | counter | `backend`, `result` |
+| `werkworker_process_duration_seconds_total` | counter | `backend` |
+| `werkworker_sandbox_denials_total` | counter | `backend`, `kind` |
+| `werkworker_sandbox_errors_total` | counter | `backend`, `category` |
+| `werkworker_process_last_success_timestamp_seconds` | gauge | `backend` (last run with exit class `zero` and confirmed cleanup; absent if there is no such run) |
+| `werkworker_process_last_run_timestamp_seconds` | gauge | `backend` |
+| `werkworker_cleanup_pending` | gauge | – |
+| `werkworker_subagents_active`, `werkworker_subagents_total` | gauge/counter | – |
+| `werkworker_store_sessions`, `werkworker_store_read_errors_total`, `werkworker_uptime_seconds` | gauge/counter/gauge | – |
 
-Der Anteil der Frontier-Nutzung ergibt sich als `rate(werkworker_model_requests_total{route="remote"})` im Verhältnis zur Gesamtrate.
+The frontier usage share is given by `rate(werkworker_model_requests_total{route="remote"})` relative to the total rate.
 
-**e) Grafana und Prometheus** unter `utils/observability/`:
-- Dashboard „werkWorker · Agent & Sandbox“, `uid: werkworker-observability`, `DS_PROMETHEUS`, `job="werkworker"`, `spanNulls: false`, stabile Panel-IDs, Farben passend zu werk1112.
-- Panels: Läufe und Status, Modellanfragen lokal gegenüber remote, Tokens, Tool-Ergebnisse, Freigaben und Wartezeit, Sandbox-Läufe nach Ergebnis, Blockierungen nach Art, Fehlerkategorien, Verfügbarkeit, offene Aufräumquittungen, Subagents.
-- `prometheus.yml` mit Job `werkworker`, Bearer-`credentials_file`.
-- `validate.py` und `smoke.py` analog zu werk1112: isolierter Exporter, 401 ohne Key, Schema-Prüfung, kein Modell nötig.
-- `cargo test-observability`-Alias.
+**e) Grafana and Prometheus** under `utils/observability/`:
+- Dashboard "werkWorker · Agent & Sandbox", `uid: werkworker-observability`, `DS_PROMETHEUS`, `job="werkworker"`, `spanNulls: false`, stable panel IDs, colours matching werk1112.
+- Panels: runs and status, model requests local versus remote, tokens, tool results, approvals and wait time, sandbox runs by result, blocks by kind, error categories, availability, open cleanup receipts, subagents.
+- `prometheus.yml` with job `werkworker`, Bearer `credentials_file`.
+- `validate.py` and `smoke.py` analogous to werk1112: isolated exporter, 401 without key, schema check, no model needed.
+- `cargo test-observability` alias.
 
-**f) Korrelation:** Das JSON pro Lauf enthält die werk1112-`request_id`s. Damit lässt sich ein Agent-Lauf neben die passenden Inferenzanfragen in `werk top` und in den werk1112-Logs legen, ohne IDs als Prometheus-Labels.
+**f) Correlation:** The JSON per run contains the werk1112 `request_id`s. This allows an agent run to be placed next to the matching inference requests in `werk top` and in the werk1112 logs, without IDs as Prometheus labels.
 
-**Abnahme:**
-- Prometheus fragt werk1112 und werkWorker gemeinsam ab, beide Dashboards laufen nebeneinander.
-- Alle Metriken sind ohne Inhalte; ein Test prüft die Label-Whitelist und dass keine Pfade oder Texte in der Ausgabe landen.
-- Ein kurzer `ww run` erscheint nachträglich in den Zählern.
-- `validate.py` und `smoke.py` sind grün.
+**Acceptance:**
+- Prometheus scrapes werk1112 and werkWorker together, both dashboards run side by side.
+- All metrics are content-free; a test checks the label allowlist and that no paths or texts end up in the output.
+- A short `ww run` shows up afterwards in the counters.
+- `validate.py` and `smoke.py` are green.
 
-**Telemetriedatenmodell (AP4a/b, umgesetzt):**
+**Telemetry data model (AP4a/b, implemented):**
 
-Gespeicherte Felder (alle per Whitelist erzeugt, nie Pfade, Argumente, Ausgaben, Prompts oder URLs; fehlende Werte fehlen, sie werden nie als 0 erfunden):
-- `EventKind::ModelCompleted.metadata`: `route` (`local` nur bei literaler Loopback-Origin, sonst `remote`), `transport` (`werk_protocol` oder `openai_compatible`), `route_name` (Name des gewählten Kandidaten, nur bei Routing) und `werk_request_id` (validierter `x-werk-request-id`, nur bei Werk-Transport). Fehlt ein Wert, fehlt das Feld.
-- Fehlgeschlagene Versuche: dieselben Felder in `Run.attempts[].route`; `werk_request_id` nur, wenn der Protokollfehler eine ID trägt. `EventKind::AttemptFailed` selbst bleibt unverändert (`attempt_id`, `code`).
-- `ToolResult.data.sandbox_receipt` bei `process.run` (Ergebnis, auch bei Fehlern), bei `process.start` in den Ergebnissen von `process.status` und `process.wait`, sobald der Job beendet ist: `{"schema":1,"backend":…,"duration_ms":…,"exit_class":"zero|nonzero|timeout|cancelled|start_failed","limit":"process|memory|cpu|output" (nur wenn beobachtet),"total_processes":… (nur wenn messbar),"cleanup_confirmed":true|false}`.
-  - `backend` ist die ID aus der Sandbox-Beschreibung (`windows-account-job-tree`, `windows-lpac-job`, `bubblewrap`, `seatbelt-single-process`).
-  - `limit` kommt aus den Job-Benachrichtigungen (Windows-Account-Job-Tree: Prozess-, Speicher- und CPU-Zeit-Limit) oder `output` bei abgeschnittener Ausgabe; die anderen Backends melden sonst keines.
-  - `total_processes` liefern die beiden Windows-Backends (Job-Buchhaltung); bubblewrap und Seatbelt lassen es weg.
-- Die Fehlerkategorie wird nicht gespeichert; sie folgt aus `error_code` über `werk_worker::error_guide::category(code)`.
+Stored fields (all produced via an allowlist, never paths, arguments, outputs, prompts or URLs; missing values are missing, they are never invented as 0):
+- `EventKind::ModelCompleted.metadata`: `route` (`local` only for a literal loopback origin, otherwise `remote`), `transport` (`werk_protocol` or `openai_compatible`), `route_name` (name of the chosen candidate, only with routing) and `werk_request_id` (validated `x-werk-request-id`, only with the Werk transport). If a value is missing, the field is missing.
+- Failed attempts: the same fields in `Run.attempts[].route`; `werk_request_id` only if the protocol error carries an ID. `EventKind::AttemptFailed` itself stays unchanged (`attempt_id`, `code`).
+- `ToolResult.data.sandbox_receipt` for `process.run` (result, also on errors), for `process.start` in the results of `process.status` and `process.wait` once the job has finished: `{"schema":1,"backend":…,"duration_ms":…,"exit_class":"zero|nonzero|timeout|cancelled|start_failed","limit":"process|memory|cpu|output" (only if observed),"total_processes":… (only if measurable),"cleanup_confirmed":true|false}`.
+  - `backend` is the ID from the sandbox description (`windows-account-job-tree`, `windows-lpac-job`, `bubblewrap`, `seatbelt-single-process`).
+  - `limit` comes from the job notifications (Windows account job tree: process, memory and CPU time limit) or `output` when the output is truncated; the other backends report none otherwise.
+  - `total_processes` is provided by the two Windows backends (job accounting); bubblewrap and Seatbelt omit it.
+- The error category is not stored; it follows from `error_code` via `werk_worker::error_guide::category(code)`.
 
-Telemetriemodul `src/observability.rs`: `Telemetry::record` faltet jedes Ereignis in begrenzte Summen (Läufe nach Status, Modellanfragen und Tokens nach Route, Werkzeuge nach Name und Ergebnis, Freigaben und Wartezeit, Prozessläufe nach Backend und Exit-Klasse, Sandbox-Fehler nach Backend und Kategorie, Limit-Treffer, Subagents, `cleanup_pending`), aktive Läufe (Obergrenze 128) und einen Ring der letzten 64 Läufe. Gespeist wird es in `SessionData::emit`; `aggregate(&[SessionData])` leitet dieselben Summen aus gespeicherten Sitzungen ab (für den Exporter in Phase C). Werkzeugnamen außerhalb der eingebauten Liste erscheinen als `other`.
+Telemetry module `src/observability.rs`: `Telemetry::record` folds every event into bounded totals (runs by status, model requests and tokens by route, tools by name and result, approvals and wait time, process runs by backend and exit class, sandbox errors by backend and category, limit hits, subagents, `cleanup_pending`), active runs (upper limit 128) and a ring of the last 64 runs. It is fed in `SessionData::emit`; `aggregate(&[SessionData])` derives the same totals from stored sessions (for the exporter in phase C). Tool names outside the built-in list appear as `other`.
 
-### AP5 – Messbare Sicherheit
+### AP5 – Measurable security
 
-- **Audit der Everyone-Fläche:** `ww sandbox doctor --audit` listet Hostobjekte (Dateisystem-Wurzeln, Registry-Hives, Geräte), die das Sandbox-Konto mit seinem tatsächlichen Token beschreiben kann. Das macht den bewussten Kompromiss überprüfbar.
-- **Volle native Suite regelmäßig:** `tests/windows_process_tree.rs` mit Timeout, Abbruch, Host-Absturz, Prozessbudget und DNS, auf einem Self-hosted-Runner. Ergebnis als Badge oder Bericht.
-- **Win32k:** Entscheidung dokumentieren. Win32k bleibt offen, solange Toolchains User32 brauchen; der private Desktop und die Job-UI-Grenzen begrenzen die Wirkung.
+- **Audit of the Everyone surface:** `ww sandbox doctor --audit` lists host objects (file system roots, registry hives, devices) that the sandbox account can write with its actual token. This makes the deliberate trade-off verifiable.
+- **Full native suite on a regular basis:** `tests/windows_process_tree.rs` with timeout, cancellation, host crash, process budget and DNS, on a self-hosted runner. Result as a badge or report.
+- **Win32k:** Document the decision. Win32k stays open as long as toolchains need User32; the private desktop and the job UI limits bound the impact.
 
-**Abnahme:** Das Audit läuft auf diesem Host und dokumentiert die Restfläche. Die native Suite läuft automatisiert und ist grün.
+**Acceptance:** The audit runs on this host and documents the residual surface. The native suite runs automatically and is green.
 
-**Stand (Umsetzung):** `ww sandbox doctor --audit [--json] [--out DATEI]` ist umgesetzt (rein lesend, ohne Administratorrechte, ohne Prozess; Anmeldung des Sandbox-Kontos, Nutzer-Token mit der Funktion des Runners, daraus ein AppContainer-Token per `NtCreateLowBoxToken`; das Urteil trifft `AccessCheck`, die DACL erklärt nur, welcher Eintrag gewährt; nicht bewertbare Objekte werden mit Pfad aufgelistet; Grenzen 4000 Objekte, 1000 Einträge je Wurzel, 60 s). `scripts/run-native-suite.ps1` führt die native Suite nicht erhöht gegen eine bestehende Provisionierung aus und schreibt ein Ergebnis-JSON ohne Inhalte; Win32k-Entscheidung und Selbsthosted-Betrieb stehen in `docs/security.md` und `docs/windows-process-tree-provisioning.md`. Offen bis zur Abnahme: Lauf des Audits und der Suite auf dem Provisionierungs-Host durch den Nutzer.
+**Status (implementation):** `ww sandbox doctor --audit [--json] [--out FILE]` is implemented (read-only, without administrator rights, without a process; logon of the sandbox account, user token with the runner's function, from it an AppContainer token via `NtCreateLowBoxToken`; the verdict is made by `AccessCheck`, the DACL only explains which entry grants; objects that cannot be evaluated are listed with their path; limits 4000 objects, 1000 entries per root, 60 s). `scripts/run-native-suite.ps1` runs the native suite non-elevated against an existing provisioning and writes a result JSON without contents; the Win32k decision and self-hosted operation are in `docs/security.md` and `docs/windows-process-tree-provisioning.md`. Open until acceptance: the user runs the audit and the suite on the provisioning host.
 
-### AP6 – Datenlebenszyklus: alles Gespeicherte ist auffindbar und löschbar
+### AP6 – Data lifecycle: everything stored is discoverable and deletable
 
-Kein werkWorker-Bestandteil darf Daten ansammeln, die sich nicht mit einem Befehl finden und entfernen lassen. Vorbild sind `ww tmp` / `ww cache purge` und das Gegenstück in werk1112: Liste, `--dry-run`, Löschen per ID oder `--all`, `--json`, Altersfilter, nie Symlinks folgen, aktive Daten schützen.
+No werkWorker component may accumulate data that cannot be found and removed with one command. The models are `ww tmp` / `ww cache purge` and the counterpart in werk1112: list, `--dry-run`, delete by ID or `--all`, `--json`, age filter, never follow symlinks, protect active data.
 
-| Gespeicherte Daten | Heute | Ziel |
+| Stored data | Today | Target |
 | --- | --- | --- |
-| Temporäre Dateien | `ww tmp purge` | unverändert |
-| Build-Verzeichnisse, Backups, geteilte Caches | `ww cache purge` | unverändert |
-| Session-Stores (SQLite inkl. `-wal`/`-shm`, Owner-Lock, Anhänge) | einzeln über `ww sessions` | Aufbewahrungsregel und `ww sessions prune --older-than-days N`, Löschen inklusive Anhänge |
-| Konfiguration (global, Verbindungen pro Workspace, Projektpräferenzen, gespeicherte Workspace-Rechte) | nicht abgedeckt | `ww data list --kind config` / `purge`, nur mit ausdrücklicher Auswahl |
-| LPAC-AppContainer-Profile | `ww sandbox remove-workspace-profiles` | in die Übersicht aufgenommen |
-| Windows-Baum-Provisionierung | `ww-windows-provision --deprovision` | `ww sandbox remove` (AP3) |
-| Privates Temp und Cargo-Home des Sandbox-Kontos | wächst unbegrenzt | `ww sandbox prune` leert sie ohne Deprovisionierung und ohne Admin-Rechte |
-| Gespeicherte Sandbox-Konfiguration (AP3) | neu | wird von `ww sandbox remove` mit entfernt |
-| Observability: Exporter-Key (AP4) | neu | `ww observe key remove`; Telemetrie selbst bleibt rein im Speicher |
-| Browser-Runtime, Bubblewrap pro Benutzer | Installationsskripte | in die Übersicht aufgenommen, mit Entfernen |
+| Temporary files | `ww tmp purge` | unchanged |
+| Build directories, backups, shared caches | `ww cache purge` | unchanged |
+| Session stores (SQLite incl. `-wal`/`-shm`, owner lock, attachments) | individually via `ww sessions` | Retention rule and `ww sessions prune --older-than-days N`, deletion including attachments |
+| Configuration (global, connections per workspace, project preferences, stored workspace permissions) | not covered | `ww data list --kind config` / `purge`, only with explicit selection |
+| LPAC AppContainer profiles | `ww sandbox remove-workspace-profiles` | included in the overview |
+| Windows tree provisioning | `ww-windows-provision --deprovision` | `ww sandbox remove` (AP3) |
+| Private temp and Cargo home of the sandbox account | grows without limit | `ww sandbox prune` empties them without deprovisioning and without admin rights |
+| Stored sandbox configuration (AP3) | new | removed along with `ww sandbox remove` |
+| Observability: exporter key (AP4) | new | `ww observe key remove`; telemetry itself stays purely in memory |
+| Browser runtime, per-user Bubblewrap | install scripts | included in the overview, with removal |
 
-**Inventar vom 22. November 2026 – Lücken ohne Löschweg (Stand 22. November 2026: Lücken 1–5 und 7 geschlossen, 6 bis auf zwei Teile, siehe jeweils "Geschlossen"):**
+**Inventory of 22 November 2026 – gaps without a deletion path (status 22 November 2026: gaps 1–5 and 7 closed, 6 except for two parts, see "Closed" in each):**
 
-1. Session-Store mit `-wal`, `-shm`, `.owner.lock` und `artifacts/`: nur einzelne Sessions sind löschbar. Artefakte laufen nach 7 Tagen nur beim Lesen ab und werden nie physisch entfernt. **Geschlossen:** `ww data purge --kind store|artifacts` (Store immer samt `-wal`/`-shm`/Owner-Lock, bei laufendem Host verweigert), `ww data purge --kind artifacts --expired` und `ww sessions prune --older-than-days N` entfernen auch die Artefakte, auf die keine verbleibende Session verweist.
-2. Konfiguration: `config.json`, `connections/<hash>.json` (für Nutzer nicht zuordenbar), `workspace-access/v2-*.json` (verwaiste Einträge gelöschter Workspaces) und liegengebliebene `*.tmp` bei fehlgeschlagenem Speichern. **Geschlossen:** `ww data list` führt `config`, `connections` (mit Workspace, soweit eine gespeicherte Session ihn bestimmt), `access` (verwaiste markiert) und `stray`; `ww data purge --kind config|connections|access|stray`, `config` und `access` nur mit `--include-config`, `--orphaned` für verwaiste Einträge.
-3. Browser-Runtime und Bubblewrap pro Benutzer unter `~/.local/share/werk-worker/tools`. **Geschlossen:** Kind `tools` in `ww data list`, `ww data purge --kind tools`.
-4. Installierte Binaries und der vom Windows-Installer gesetzte PATH-Eintrag: keine Deinstallation. **Geschlossen:** `ww uninstall [--dry-run] [--remove-path] [--keep-data]` (Windows: verzögertes Löschen der laufenden `ww.exe` über ein Hilfsskript in `%TEMP%`, Weigerung bei bestehender Provisionierung, in Git-Repositories und unter `target/`).
-5. macOS: `werk_process_*`-Temp-Ordner nach Abstürzen; das Präfix fehlt in `ww tmp`. **Geschlossen:** `ww tmp` erkennt das Präfix.
-6. Windows: keine Liste und kein `--dry-run` für AppContainer-Profile und Provisionierungen. ACL und Low-Label aus `create-workspace` werden nicht zurückgenommen. Die Absturzquittung `incomplete-run.json` lässt sich nicht einsehen. **Geschlossen:** `ww sandbox list` (LPAC-Profile und Provisionierung, rein lesend), `ww data list` führt `lpac-profiles` und `windows-tree`, `ww sandbox remove-workspace-profiles` nimmt ACL und Low-Label zurück, wenn sie exakt die von `create-workspace` gesetzten sind. `ww-windows-provision --list` und `--deprovision --dry-run` sowie die Anzeige der Absturzquittung in `ww sandbox status` und `ww sandbox doctor` kamen mit AP3.
-7. Backups: Leser vorhanden, Schreiber nicht gefunden; klären, ob die Datenart noch erzeugt wird. **Geklärt und geschlossen:** In `src/` und `scripts/` schreibt nichts nach `werk-worker/backups` oder `binary-backups`; die Datenart entsteht nur noch durch Altbestände. Sie bleibt als Kind `backups` in `ww data list` sichtbar (Entfernen: `ww cache purge --all --kind backup`).
+1. Session store with `-wal`, `-shm`, `.owner.lock` and `artifacts/`: only individual sessions can be deleted. Artifacts expire after 7 days only on read and are never physically removed. **Closed:** `ww data purge --kind store|artifacts` (store always together with `-wal`/`-shm`/owner lock, refused while a host is running), `ww data purge --kind artifacts --expired` and `ww sessions prune --older-than-days N` also remove the artifacts that no remaining session references.
+2. Configuration: `config.json`, `connections/<hash>.json` (not attributable for the user), `workspace-access/v2-*.json` (orphaned entries of deleted workspaces) and leftover `*.tmp` after a failed save. **Closed:** `ww data list` lists `config`, `connections` (with workspace, as far as a stored session determines it), `access` (orphaned marked) and `stray`; `ww data purge --kind config|connections|access|stray`, `config` and `access` only with `--include-config`, `--orphaned` for orphaned entries.
+3. Browser runtime and per-user Bubblewrap under `~/.local/share/werk-worker/tools`. **Closed:** kind `tools` in `ww data list`, `ww data purge --kind tools`.
+4. Installed binaries and the PATH entry set by the Windows installer: no uninstall. **Closed:** `ww uninstall [--dry-run] [--remove-path] [--keep-data]` (Windows: deferred deletion of the running `ww.exe` via a helper script in `%TEMP%`, refusal when a provisioning exists, in Git repositories and under `target/`).
+5. macOS: `werk_process_*` temp folders after crashes; the prefix is missing in `ww tmp`. **Closed:** `ww tmp` recognises the prefix.
+6. Windows: no list and no `--dry-run` for AppContainer profiles and provisionings. ACL and Low label from `create-workspace` are not reverted. The crash receipt `incomplete-run.json` cannot be inspected. **Closed:** `ww sandbox list` (LPAC profiles and provisioning, read-only), `ww data list` lists `lpac-profiles` and `windows-tree`, `ww sandbox remove-workspace-profiles` reverts ACL and Low label if they are exactly those set by `create-workspace`. `ww-windows-provision --list` and `--deprovision --dry-run` as well as the display of the crash receipt in `ww sandbox status` and `ww sandbox doctor` came with AP3.
+7. Backups: reader exists, writer not found; clarify whether the data kind is still produced. **Clarified and closed:** Nothing in `src/` and `scripts/` writes to `werk-worker/backups` or `binary-backups`; the data kind now arises only from legacy data. It remains visible as kind `backups` in `ww data list` (removal: `ww cache purge --all --kind backup`).
 
-**Geplante Befehle:**
+**Planned commands:**
 
-- `ww data list [--json]` als vollständige, rein lesende Übersicht mit Ort, Größe und Zustand.
-- `ww data purge --kind store|artifacts|config|connections|access|tools [--dry-run] [--all]`. Ein aktiver Host (Owner-Lock) schützt den Store, und `-wal`/`-shm` werden immer zusammen mit der Datenbank entfernt.
-- `ww sessions prune --older-than-days N` und `ww data purge --kind artifacts --expired` für abgelaufene Artefakte.
-- `ww tmp` erkennt zusätzlich `werk_process_`.
-- `ww uninstall [--dry-run] [--remove-path]` mit verzögertem Selbstlöschen unter Windows.
-- `ww sandbox list` (LPAC-Profile und Provisionierungen), `ww sandbox remove-workspace-profiles` nimmt auch ACL und Label zurück, `ww-windows-provision --list` und `--deprovision --dry-run`, `ww sandbox status` zeigt Absturzquittungen.
+- `ww data list [--json]` as a complete, read-only overview with location, size and state.
+- `ww data purge --kind store|artifacts|config|connections|access|tools [--dry-run] [--all]`. An active host (owner lock) protects the store, and `-wal`/`-shm` are always removed together with the database.
+- `ww sessions prune --older-than-days N` and `ww data purge --kind artifacts --expired` for expired artifacts.
+- `ww tmp` additionally recognises `werk_process_`.
+- `ww uninstall [--dry-run] [--remove-path]` with deferred self-deletion on Windows.
+- `ww sandbox list` (LPAC profiles and provisionings), `ww sandbox remove-workspace-profiles` also reverts ACL and label, `ww-windows-provision --list` and `--deprovision --dry-run`, `ww sandbox status` shows crash receipts.
 
-`ww data list` zeigt alle Arten mit Ort und Größe, `ww data purge` löscht gezielt. Eine vollständige Entfernung („Deinstallation“) ist `ww sandbox remove` plus `ww data purge --all --include-config`. Repos und deren `target`-Experimente liegen außerhalb dieser Verwaltung und werden nie angefasst.
+`ww data list` shows all kinds with location and size, `ww data purge` deletes selectively. A complete removal ("uninstall") is `ww sandbox remove` plus `ww data purge --all --include-config`. Repos and their `target` experiments are outside this management and are never touched.
 
-**Abnahme:** Jede neue Funktion dieses Plans führt ihre Datenorte im Inventar. Ein Test legt alle Datenarten an und prüft, dass nach `purge --all` nichts übrig ist. Ein Lauf der Testsuite hinterlässt selbst keine Daten.
+**Acceptance:** Every new feature of this plan lists its data locations in the inventory. A test creates all data kinds and checks that nothing is left after `purge --all`. A run of the test suite itself leaves no data behind.
 
-## Reihenfolge und Arbeitsteilung
+## Order and division of labour
 
-Opus plant, schreibt die Aufträge und nimmt ab. Sonnet implementiert und schreibt die Tests. Haiku führt Builds und Tests aus und fasst zusammen. Fehler gehen an den zuständigen Sonnet-Agenten zurück.
+Opus plans, writes the assignments and accepts. Sonnet implements and writes the tests. Haiku runs builds and tests and summarises. Failures go back to the responsible Sonnet agent.
 
-| Phase | Parallel laufende Pakete | Abhängigkeit |
+| Phase | Packages running in parallel | Dependency |
 | --- | --- | --- |
-| A | AP0 (Tests) ∥ AP1 (Fehlerkatalog) ∥ AP6-Inventar (nur Erhebung) | – |
-| B | AP2 (Transparenz) ∥ AP4a+b (Fakten, Telemetrie-Modul) | AP1 |
-| C | AP3 (Setup und Entfernen) ∥ AP4c–f (Exporter, Dashboard) ∥ AP6-Befehle | AP2, AP4a+b |
-| D | AP5, Abnahme gesamt, Doku | alle |
+| A | AP0 (tests) ∥ AP1 (error catalog) ∥ AP6 inventory (survey only) | – |
+| B | AP2 (transparency) ∥ AP4a+b (facts, telemetry module) | AP1 |
+| C | AP3 (setup and removal) ∥ AP4c–f (exporter, dashboard) ∥ AP6 commands | AP2, AP4a+b |
+| D | AP5, overall acceptance, docs | all |
 
-Pro Phase: Sonnet-Agents mit klar getrennten Dateibereichen, danach ein Haiku-Lauf (Build, Clippy, rustfmt, Tests, E2E), danach Review durch Opus, Rückläufer an Sonnet. Admin-Schritte (UAC) führt der Nutzer aus. Aufgeräumt wird nachweislich am Ende jeder Phase.
+Per phase: Sonnet agents with clearly separated file areas, then a Haiku run (build, Clippy, rustfmt, tests, E2E), then review by Opus, rework goes back to Sonnet. Admin steps (UAC) are performed by the user. Cleanup is demonstrably done at the end of each phase.
 
-## Maßstab „sehr gut bis exzellent“
+## Yardstick "very good to excellent"
 
-| Kriterium | Ziel |
+| Criterion | Target |
 | --- | --- |
-| Einrichtung | Ein Befehl, eine UAC-Zustimmung, ohne JSON; Selbstprüfung am Ende |
-| Entfernen | Ein Befehl, nachweislich ohne Rückstände; alle gespeicherten Daten auffindbar und löschbar |
-| Fehler | Kein nackter Code im Nutzerpfad; jede Blockierung mit Ursache und nächstem Schritt |
-| Transparenz | Grenzen vor der Freigabe sichtbar, Quittung nach jedem Lauf |
-| Observability | Agent, Sandbox und Frontier-Anteil in Grafana; Korrelation mit werk1112; ohne Inhalte |
-| Verlässlichkeit | Volle Testsuite unter Windows grün, native Suite automatisiert |
-| Sicherheit | Grenzen unverändert; Restfläche durch Audit belegt |
+| Setup | One command, one UAC consent, no JSON; self-check at the end |
+| Removal | One command, demonstrably without leftovers; all stored data discoverable and deletable |
+| Errors | No bare code in the user path; every block with cause and next step |
+| Transparency | Boundaries visible before approval, receipt after every run |
+| Observability | Agent, sandbox and frontier share in Grafana; correlation with werk1112; content-free |
+| Reliability | Full test suite green on Windows, native suite automated |
+| Security | Boundaries unchanged; residual surface evidenced by the audit |
 
-## Entscheidungen (22. November 2026)
+## Decisions (22 November 2026)
 
-1. **Exporter-Datenquelle:** rein lesend aus dem Session-Store abgeleitet; laufende Sitzungen liefern zusätzlich Live-Gauges.
-2. **API-Key des Exporters:** eigener Key, getrennt von werk1112.
-3. **Gespeicherte Sandbox-Konfiguration:** global unter `%APPDATA%\werkworker`, ACL nur Host und Administratoren.
-4. **Sprache der Meldungen:** Englisch wie die übrige CLI und TUI; Übersetzung später.
-5. **Netzwerk-Proxy mit Allowlist und Arbeit im echten Checkout:** nächste Ausbaustufe mit eigenem Plan.
-6. **Datenlebenszyklus:** Alle gespeicherten Daten müssen auffindbar und löschbar sein (AP6).
+1. **Exporter data source:** derived read-only from the session store; running sessions additionally provide live gauges.
+2. **Exporter API key:** its own key, separate from werk1112.
+3. **Stored sandbox configuration:** global under `%APPDATA%\werkworker`, ACL host and administrators only.
+4. **Language of messages:** English like the rest of the CLI and TUI; translation later.
+5. **Network proxy with allowlist and work in the real checkout:** next expansion stage with its own plan.
+6. **Data lifecycle:** All stored data must be discoverable and deletable (AP6).

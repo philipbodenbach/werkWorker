@@ -422,6 +422,10 @@ pub struct ModelAttempt {
     pub started_at_ms: u64,
     pub completed: bool,
     pub error: Option<WorkerError>,
+    /// Content-free route facts of a failed attempt (route, transport,
+    /// route_name, werk_request_id); absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Value>,
     pub partial_text: String,
 }
 
@@ -648,6 +652,9 @@ pub struct SessionData {
     pub revision: u64,
     pub workspace: PathBuf,
     pub workspace_identity: String,
+    /// Host-owned first-hop and model authorization for explicitly routed sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_disclosure_binding: Option<String>,
     pub sandbox_id: String,
     pub principal: String,
     pub profile: crate::profiles::AgentProfile,
@@ -663,7 +670,7 @@ pub struct SessionData {
 }
 impl SessionData {
     pub fn emit(&mut self, run_id: Option<&str>, event: EventKind) {
-        self.events.push(WorkerEvent {
+        let event = WorkerEvent {
             schema_version: 1,
             event_id: id("evt"),
             session_id: self.id.clone(),
@@ -671,7 +678,10 @@ impl SessionData {
             cursor: self.events.len() as u64 + 1,
             timestamp_ms: now_ms(),
             event,
-        });
+        };
+        // The single choke point for live telemetry; content-free and cheap.
+        crate::observability::global().record(&event);
+        self.events.push(event);
     }
     pub fn run(&self, run_id: &str) -> Result<&Run> {
         self.runs

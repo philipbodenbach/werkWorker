@@ -1,3 +1,6 @@
+#[path = "support/platform.rs"]
+mod platform;
+
 #[path = "support/prefill.rs"]
 mod prefill;
 use futures_util::StreamExt;
@@ -64,12 +67,12 @@ async fn repeated_tests_after_workspace_changes_are_allowed_but_no_progress_is_b
         return;
     }
     for progress in [true, false] {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = platform::workspace().await;
         std::fs::write(workspace.path().join("counter"), "one").unwrap();
         let check = || {
             call(
                 "process.run",
-                json!({"argv":["/bin/cat","counter"],"cwd":"/workspace"}),
+                json!({"argv":platform::cat_bin("counter"),"cwd":"/workspace"}),
             )
         };
         let mut turns = vec![check()];
@@ -84,7 +87,7 @@ async fn repeated_tests_after_workspace_changes_are_allowed_but_no_progress_is_b
                 check(),
                 call(
                     "process.run",
-                    json!({"argv":["/bin/sh","-c","printf three > counter"]}),
+                    json!({"argv":platform::write_file("counter","three")}),
                 ),
             ]);
         } else {
@@ -157,7 +160,8 @@ async fn repeated_tests_after_workspace_changes_are_allowed_but_no_progress_is_b
                 .invocations
                 .iter()
                 .filter(|i| {
-                    i.call.arguments == json!({"argv":["/bin/cat","counter"],"cwd":"/workspace"})
+                    i.call.arguments
+                        == json!({"argv":platform::cat_bin("counter"),"cwd":"/workspace"})
                 })
                 .map(|i| i.result.as_ref().unwrap().data["stdout"].as_str().unwrap())
                 .collect();
@@ -176,11 +180,11 @@ async fn workspace_aliases_support_long_edit_validate_repair_cycles() {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = platform::workspace().await;
     let mut turns = vec![
         call(
             "process.run",
-            json!({"argv":["mkdir","-p","/workspace/src"]}),
+            json!({"argv":platform::make_dir("/workspace/src","src")}),
         ),
         call(
             "files.write",
@@ -202,8 +206,7 @@ async fn workspace_aliases_support_long_edit_validate_repair_cycles() {
             call("files.read", json!({"path":"/workspace/src/counter"})),
             call("files.edit", json!({"path":"/workspace/src/counter", "old":previous,
                 "new":next,"expected_hash":hash(&previous)})),
-            call("process.run", json!({"argv":["/bin/sh","-c",
-                "value=$(cat /workspace/src/counter); printf '%s\\n' \"$value\"; test \"$value\" -ge 0"],"cwd":"/workspace/src"})),
+            call("process.run", json!({"argv":platform::print_unless_negative("/workspace/src/counter","counter"),"cwd":"/workspace/src"})),
         ]);
         previous = next;
     }

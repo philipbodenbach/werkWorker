@@ -102,7 +102,7 @@ async fn continuous_reviews_and_explicit_deadlines_keep_the_shared_provider_usab
     for (streaming, before_headers) in [(true, true), (true, false), (false, true)] {
         let server = Server::with_chat_delays(
             |request| {
-                if request.path != "/v1/chat/completions" {
+                if request.path != "/werk/v1/chat/completions" {
                     return discovery(request);
                 }
                 let messages = request.body["messages"].as_array().unwrap();
@@ -148,11 +148,12 @@ async fn continuous_reviews_and_explicit_deadlines_keep_the_shared_provider_usab
                 .await
                 .unwrap(),
         );
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
         let engine = WorkerEngine::builder(provider.clone())
             .build()
             .await
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("review.txt"), "Review evidence").unwrap();
         let session = engine
             .create_session(
@@ -224,7 +225,6 @@ async fn continuous_reviews_and_explicit_deadlines_keep_the_shared_provider_usab
         assert!(result.metrics.model_requests >= 3);
         let saved = session.snapshot().await.unwrap();
         assert!(saved.events.iter().any(|e| matches!(&e.event, EventKind::Subagent { error:Some(error), .. } if error.code == "delegated_report_missing")));
-        let other_dir = tempfile::tempdir().unwrap();
         let other = engine
             .create_session(
                 profile(false),
@@ -272,7 +272,7 @@ async fn expired_request_cleanup_remains_bounded_and_uncertain_results_stay_bloc
     for terminal in [false, true] {
         let server = Server::with_chat_delays(
             move |r| {
-                if r.path != "/v1/chat/completions" {
+                if r.path != "/werk/v1/chat/completions" {
                     return discovery(r);
                 }
                 reply(
@@ -293,6 +293,7 @@ async fn expired_request_cleanup_remains_bounded_and_uncertain_results_stay_bloc
             .await
             .unwrap(),
         );
+        let dir = tempfile::tempdir().unwrap();
         let engine = WorkerEngine::builder(provider.clone())
             .harness(werk_worker::harness::HarnessConfig {
                 coding_checks: false,
@@ -301,7 +302,6 @@ async fn expired_request_cleanup_remains_bounded_and_uncertain_results_stay_bloc
             .build()
             .await
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         let session = engine
             .create_session(
                 profile(false),
@@ -344,7 +344,7 @@ async fn expired_request_cleanup_remains_bounded_and_uncertain_results_stay_bloc
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|r| r.path == "/v1/chat/completions")
+                .filter(|r| r.path == "/werk/v1/chat/completions")
                 .count(),
             1
         );
@@ -360,8 +360,8 @@ async fn explicit_cancellation_interrupts_deadline_cleanup() {
             .await
             .unwrap(),
     );
-    let engine = WorkerEngine::builder(provider).build().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let engine = WorkerEngine::builder(provider).build().await.unwrap();
     let session = engine
         .create_session(
             profile(false),
@@ -413,11 +413,11 @@ async fn engine_shutdown_interrupts_deadline_cleanup_and_keeps_uncertain_guard()
             .await
             .unwrap(),
     );
+    let dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(provider.clone())
         .build()
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let session = engine
         .create_session(
             profile(false),
@@ -468,7 +468,7 @@ async fn deadline_while_waiting_for_capacity_never_dispatches_or_starts_cleanup(
         {
             let dispatched = dispatched.clone();
             move |request| {
-                if request.path != "/v1/chat/completions" {
+                if request.path != "/werk/v1/chat/completions" {
                     return discovery(request);
                 }
                 dispatched.notify_one();
@@ -488,6 +488,8 @@ async fn deadline_while_waiting_for_capacity_never_dispatches_or_starts_cleanup(
             .await
             .unwrap(),
     );
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
     let engine = WorkerEngine::builder(provider)
         .execution(werk_worker::parallel::ExecutionConfig {
             max_model_requests: 1,
@@ -496,8 +498,6 @@ async fn deadline_while_waiting_for_capacity_never_dispatches_or_starts_cleanup(
         .build()
         .await
         .unwrap();
-    let first_dir = tempfile::tempdir().unwrap();
-    let second_dir = tempfile::tempdir().unwrap();
     let first = engine
         .create_session(
             profile(false),
@@ -549,7 +549,7 @@ async fn deadline_while_waiting_for_capacity_never_dispatches_or_starts_cleanup(
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.path == "/v1/chat/completions")
+            .filter(|r| r.path == "/werk/v1/chat/completions")
             .count(),
         1
     );

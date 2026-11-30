@@ -1,4 +1,5 @@
 [alias]
+test-observability = "test --locked --lib observab"
 build-linux = "build --release --locked --bins --target x86_64-unknown-linux-gnu"
 build-linux-aarch64 = "build --release --locked --bins --target aarch64-unknown-linux-gnu"
 build-windows = "build --release --locked --bins --target x86_64-pc-windows-msvc"

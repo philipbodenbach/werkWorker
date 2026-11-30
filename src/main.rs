@@ -2,8 +2,24 @@
 mod cli_cleanup;
 #[path = "cli_config.rs"]
 mod cli_config;
+#[path = "cli_console.rs"]
+mod cli_console;
+#[path = "cli_data.rs"]
+mod cli_data;
 #[path = "cli_effort.rs"]
 mod cli_effort;
+#[path = "cli_observe.rs"]
+mod cli_observe;
+#[path = "cli_sandbox.rs"]
+mod cli_sandbox;
+#[path = "cli_sandbox_fetch.rs"]
+mod cli_sandbox_fetch;
+#[path = "cli_sandbox_net.rs"]
+mod cli_sandbox_net;
+#[path = "cli_sandbox_setup.rs"]
+mod cli_sandbox_setup;
+#[path = "cli_sandbox_tui.rs"]
+mod cli_sandbox_tui;
 #[path = "cli_setup.rs"]
 mod cli_setup;
 #[path = "cli_start.rs"]
@@ -12,14 +28,17 @@ mod cli_start;
 mod cli_transcript;
 #[path = "cli_tui.rs"]
 mod cli_tui;
+#[path = "cli_uninstall.rs"]
+mod cli_uninstall;
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 use werk_worker::{
+    error_guide,
     profiles::AgentProfile,
     providers::{
-        EnvironmentSecrets, ModelProvider, ScriptedProvider, ScriptedTurn, SecretResolver,
-        WerkConfig, WerkProvider,
+        EnvironmentSecrets, ModelProvider, ProviderRouting, ProviderTransport, ScriptedProvider,
+        ScriptedTurn, SecretResolver, WerkConfig, WerkProvider,
     },
     runtime::{ArtifactStore, Sandbox},
     sessions::SqliteStore,
@@ -34,6 +53,9 @@ use werk_worker::{
     about = "werkWorker general-purpose local agent engine"
 )]
 struct Cli {
+    /// Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR).
+    #[arg(long, global = true)]
+    plain: bool,
     /// Open the interactive connection setup, even with an explicit configuration.
     #[arg(long)]
     setup: bool,
@@ -70,6 +92,12 @@ struct Cli {
     /// Explicit Werk transport/model configuration JSON; no credentials inside.
     #[arg(long)]
     werk_config: Option<PathBuf>,
+    /// Explicit third-party OpenAI-compatible configuration, with its own origin and credential.
+    #[arg(long, conflicts_with_all = ["werk_config", "setup", "script"])]
+    openai_compatible_config: Option<PathBuf>,
+    /// Host environment variable containing an ordered provider routing and disclosure policy.
+    #[arg(long, conflicts_with_all = ["werk_config", "openai_compatible_config", "setup", "script", "secret_env"])]
+    provider_routing_env: Option<String>,
     #[arg(long)]
     secret_env: Option<String>,
     /// Explicit deterministic offline responses, never a provider fallback.
@@ -90,6 +118,18 @@ enum Command {
     Cache {
         #[command(subcommand)]
         action: cli_cleanup::CacheCommand,
+    },
+    /// List and remove everything werkWorker stores: sessions, artifacts, settings, tools.
+    Data {
+        #[command(subcommand)]
+        action: cli_data::DataCommand,
+    },
+    /// Remove stored data, the installed binaries and (Windows) the PATH entry the installer added.
+    Uninstall(cli_uninstall::UninstallArgs),
+    /// Opt-in metrics exporter (read-only, loopback, content-free) and its key.
+    Observe {
+        #[command(subcommand)]
+        action: cli_observe::ObserveCommand,
     },
     /// Interactive agent UI (the default when no command is supplied).
     Tui {
@@ -158,6 +198,14 @@ enum SessionCommand {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Delete conversations (with subagents) idle for N days, and artifacts no remaining session references.
+    Prune {
+        #[arg(long)]
+        older_than_days: u64,
+        /// Show what would be deleted without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 #[derive(Clone, Subcommand)]
 enum ListCommand {
@@ -170,20 +218,59 @@ enum InspectCommand {
 }
 #[derive(Clone, Subcommand)]
 enum DoctorCommand {
-    Doctor,
+    /// Check the process sandbox. Prints a short summary; exits with status 3 when process
+    /// tools are unavailable. `--json` prints the full machine-readable report (exit 0).
+    Doctor {
+        /// Print the full JSON report instead of the summary.
+        #[arg(long)]
+        json: bool,
+        /// Include identifiers (account, container, paths) and error details in the summary.
+        #[arg(long)]
+        verbose: bool,
+        /// Measure what the sandbox payload could write on this host (read-only, Windows
+        /// process-tree sandbox): volume roots and their first-level folders, shared folders,
+        /// registry roots and key devices, checked with the real restricted token.
+        #[arg(long)]
+        audit: bool,
+        /// With `--audit`: also save the JSON report to this new file (never overwritten).
+        #[arg(long, requires = "audit")]
+        out: Option<PathBuf>,
+    },
     /// Create a NEW dedicated Windows AppContainer workspace (never adopt an existing directory).
-    CreateWorkspace {
-        path: PathBuf,
+    CreateWorkspace { path: PathBuf },
+    /// Remove dedicated Windows AppContainer profile storage after all workspace engines have closed;
+    /// also restores the workspace ACL and integrity label that `create-workspace` set when they are unchanged.
+    RemoveWorkspaceProfiles { path: PathBuf },
+    /// List LPAC AppContainer profiles and the process-tree provisioning (read-only).
+    List {
+        #[arg(long)]
+        json: bool,
     },
-    /// Remove dedicated Windows AppContainer profile storage after all workspace engines have closed.
-    RemoveWorkspaceProfiles {
-        path: PathBuf,
-    },
+    /// Windows: guided one-time setup of the process sandbox (one administrator prompt).
+    Setup(cli_sandbox_setup::SetupArgs),
+    /// Windows: remove the process sandbox set up by `ww sandbox setup`.
+    Remove(cli_sandbox_setup::RemoveArgs),
+    /// Windows: show whether the process sandbox is set up and usable (read-only).
+    Status(cli_sandbox_setup::StatusArgs),
+    /// Windows: use an existing project folder as a sandbox workspace (adds permissions; one administrator prompt).
+    Attach(cli_sandbox_setup::AttachArgs),
+    /// Windows: restore an attached project folder's original permissions (one administrator prompt).
+    Detach(cli_sandbox_setup::DetachArgs),
+    /// Windows: list repository/config metadata that a sandboxed run created in an attached folder (blocks further runs until reviewed); `--accept <path>` marks one as reviewed.
+    Review(cli_sandbox_setup::ReviewArgs),
+    /// Windows: load the project's dependencies into the sandbox's offline cargo cache (runs `cargo fetch --locked` outside the sandbox; copies only manifests; no project code runs).
+    Fetch(cli_sandbox_fetch::FetchArgs),
+    /// Approve, list or revoke the exact hosts the sandbox's local proxy may reach (git, pip).
+    Net(cli_sandbox_net::NetArgs),
 }
 #[tokio::main]
 async fn main() {
-    if let Err(error) = execute(Cli::parse()).await {
-        eprintln!("{}", error);
+    let cli = Cli::parse();
+    cli_console::init(cli.plain);
+    let result = execute(cli).await;
+    if let Err(error) = result {
+        eprintln!("{}", error_guide::render_error(&error));
+        cli_console::restore();
         std::process::exit(
             if matches!(
                 error.code.as_str(),
@@ -195,11 +282,18 @@ async fn main() {
             },
         );
     }
+    cli_console::restore();
 }
 async fn execute(mut cli: Cli) -> Result<()> {
     loop {
         if !execute_once(cli.clone()).await? {
             return Ok(());
+        }
+        if cli.provider_routing_env.is_some() {
+            return Err(WorkerError::new(
+                "provider_route_pinned",
+                "Restart with an explicitly selected connection to change a routed session's provider",
+            ));
         }
         cli.setup = true;
         if let Some(Command::Tui {
@@ -223,6 +317,19 @@ async fn execute_once(cli: Cli) -> Result<bool> {
         session: None,
         run_id: None,
     });
+    if matches!(
+        &command,
+        Command::Tui { demo: true, .. } | Command::Run { demo: true, .. }
+    ) && (cli.provider_routing_env.is_some()
+        || cli.werk_config.is_some()
+        || cli.openai_compatible_config.is_some()
+        || cli.setup)
+    {
+        return Err(WorkerError::new(
+            "conflicting_provider",
+            "Offline demo cannot use an inference connection",
+        ));
+    }
     match &command {
         Command::Tmp { action } => {
             cli_cleanup::temporary(action)?;
@@ -230,6 +337,77 @@ async fn execute_once(cli: Cli) -> Result<bool> {
         }
         Command::Cache { action } => {
             cli_cleanup::cache(action, &cli.workspace)?;
+            return Ok(false);
+        }
+        Command::Data { action } => {
+            cli_data::run(action, cli.store.clone()).await?;
+            return Ok(false);
+        }
+        Command::Uninstall(args) => {
+            cli_uninstall::run(args, cli.store.clone()).await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::List { json },
+        } => {
+            cli_data::sandbox_list(&cli_data::Locations::from_env(cli.store.clone()), *json)
+                .await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::Setup(args),
+        } => {
+            cli_sandbox_setup::setup(args, cli.plain).await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::Remove(args),
+        } => {
+            cli_sandbox_setup::remove(args, cli.plain).await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::Status(args),
+        } => {
+            cli_sandbox_setup::status(args, cli.plain).await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::Attach(args),
+        } => {
+            cli_sandbox_setup::attach(args, cli.plain).await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::Detach(args),
+        } => {
+            cli_sandbox_setup::detach(args, cli.plain).await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::Review(args),
+        } => {
+            cli_sandbox_setup::review(args, cli.plain).await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::Fetch(args),
+        } => {
+            cli_sandbox_fetch::fetch(args, cli.plain).await?;
+            return Ok(false);
+        }
+        Command::Sandbox {
+            action: DoctorCommand::Net(args),
+        } => {
+            cli_sandbox_net::run(args, &cli.workspace).await?;
+            return Ok(false);
+        }
+        Command::Observe { action } => {
+            cli_observe::run(
+                action,
+                cli.store.clone().or_else(|| default_store_path().ok()),
+            )
+            .await?;
             return Ok(false);
         }
         _ => {}
@@ -279,7 +457,32 @@ async fn execute_once(cli: Cli) -> Result<bool> {
             "--setup requires the interactive TUI",
         ));
     }
-    let sandbox = Sandbox {
+    // Trusted host configuration (native-sandbox.json in the werkworker folder of %APPDATA%)
+    // applies only when the
+    // matching flag is absent; flags always override. Never read from a workspace.
+    let mut host_config = if cli.native_sandbox_config.is_none() || cli.process_limits.is_none() {
+        werk_worker::native_host_config::load_default()?
+    } else {
+        None
+    };
+    // The saved tree profile is bound to its provisioned workspace; elsewhere the default
+    // single-process profile stays active and doctor explains how to use the tree profile.
+    let outside_tree_workspace = host_config.as_ref().and_then(|config| {
+        werk_worker::native_host_config::outside_provisioned_workspace(config, &cli.workspace)
+    });
+    let outside_manifest = outside_tree_workspace
+        .as_ref()
+        .and(host_config.as_ref())
+        .and_then(|config| config.windows_process_tree.as_ref())
+        .map(|tree| tree.provisioning.clone());
+    if outside_tree_workspace.is_some() {
+        host_config = None;
+    }
+    cli_sandbox::set_outside_tree_workspace(
+        outside_tree_workspace.filter(|_| cli.native_sandbox_config.is_none()),
+        outside_manifest.as_deref(),
+    );
+    let mut sandbox = Sandbox {
         bubblewrap: cli
             .bubblewrap
             .unwrap_or_else(|| Sandbox::default().bubblewrap),
@@ -293,7 +496,12 @@ async fn execute_once(cli: Cli) -> Result<bool> {
             }
             serde_json::from_slice(&tokio::fs::read(path).await?)?
         } else {
-            Default::default()
+            werk_worker::runtime::NativeSandboxConfig {
+                windows_process_tree: host_config
+                    .as_ref()
+                    .and_then(|c| c.windows_process_tree.clone()),
+                ..Default::default()
+            }
         },
         limits: if let Some(path) = &cli.process_limits {
             let metadata = tokio::fs::metadata(path).await?;
@@ -305,12 +513,76 @@ async fn execute_once(cli: Cli) -> Result<bool> {
             }
             serde_json::from_slice(&tokio::fs::read(path).await?)?
         } else {
-            Default::default()
+            host_config
+                .and_then(|c| c.process_limits)
+                .unwrap_or_default()
         },
     };
+    // Hosts approved for this workspace with `ww sandbox net allow`; sessions add their own.
+    if let Ok(workspace) = werk_worker::runtime::Workspace::open(&cli.workspace).await
+        && let Some(file) = cli_sandbox_net::grants_file_of(&workspace)
+    {
+        let grants = werk_worker::net_proxy::grants::active(
+            &file,
+            &workspace.identity,
+            werk_worker::now_ms(),
+        );
+        let policy = werk_worker::policy::HostPolicy {
+            grants,
+            ..Default::default()
+        };
+        sandbox.native.net_allowlist =
+            werk_worker::net_proxy::Allowlist::from_policy(&policy, werk_worker::now_ms());
+        sandbox.native.net_grants_file = Some((file, workspace.identity.clone()));
+    }
+    cli_sandbox::set_host_sandbox(&sandbox);
     if let Command::Sandbox { action } = &command {
         match action {
-            DoctorCommand::Doctor => println!("{}", sandbox.doctor().await?),
+            DoctorCommand::Doctor {
+                json,
+                audit: true,
+                out,
+                ..
+            } => {
+                // The saved profile applies to any folder; the audit is about the whole host.
+                let provisioning = sandbox
+                    .native
+                    .windows_process_tree
+                    .as_ref()
+                    .map(|config| config.provisioning.clone())
+                    .or_else(|| {
+                        werk_worker::native_host_config::load_default()
+                            .ok()
+                            .flatten()
+                            .and_then(|config| config.windows_process_tree)
+                            .map(|config| config.provisioning)
+                    });
+                cli_sandbox::audit(provisioning, *json, out.as_deref())?;
+            }
+            DoctorCommand::Doctor { json, verbose, .. } => {
+                if *json {
+                    let mut report = sandbox.doctor().await?;
+                    // `null`: no provisioning, or it cannot be told; see `ww sandbox status`.
+                    let run_active = sandbox
+                        .native
+                        .windows_process_tree
+                        .as_ref()
+                        .and_then(|tree| tree.provisioning.parent())
+                        .and_then(cli_sandbox::run_active_in);
+                    if let Some(object) = report.as_object_mut() {
+                        object.insert("run_active".into(), serde_json::json!(run_active));
+                    }
+                    println!("{report}");
+                } else {
+                    let report = sandbox.doctor().await?;
+                    let ctx = cli_sandbox::context_for_blocking(&sandbox).await;
+                    print!("{}", cli_sandbox::render_doctor(&report, &ctx, *verbose));
+                    if !cli_sandbox::process_available(&report) {
+                        cli_console::restore();
+                        std::process::exit(3);
+                    }
+                }
+            }
             DoctorCommand::CreateWorkspace { path } => {
                 let workspace = sandbox.create_native_workspace(path).await?;
                 println!(
@@ -318,12 +590,26 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                     serde_json::json!({"workspace":workspace.path,"identity":workspace.identity,"prepared":true})
                 );
             }
+            // Handled before the sandbox is built.
+            DoctorCommand::Setup(_)
+            | DoctorCommand::Remove(_)
+            | DoctorCommand::Status(_)
+            | DoctorCommand::Attach(_)
+            | DoctorCommand::Detach(_)
+            | DoctorCommand::Review(_)
+            | DoctorCommand::Fetch(_)
+            | DoctorCommand::Net(_)
+            | DoctorCommand::List { .. } => {}
             DoctorCommand::RemoveWorkspaceProfiles { path } => {
                 let workspace = werk_worker::runtime::Workspace::open(path).await?;
-                sandbox.remove_native_workspace_profiles(&workspace)?;
+                let restore = sandbox.remove_native_workspace_profiles_and_acl(&workspace)?;
+                let (restored, note) = match restore {
+                    werk_worker::runtime::AclRestore::Restored => (true, None),
+                    werk_worker::runtime::AclRestore::Left(note) => (false, Some(note)),
+                };
                 println!(
                     "{}",
-                    serde_json::json!({"workspace":workspace.path,"profiles_removed":true})
+                    serde_json::json!({"workspace":workspace.path,"profiles_removed":true,"acl_restored":restored,"acl_note":note})
                 );
             }
         }
@@ -360,6 +646,8 @@ async fn execute_once(cli: Cli) -> Result<bool> {
     };
     let use_setup = matches!(&command, Command::Tui { demo: false, .. })
         && cli.script.is_none()
+        && cli.openai_compatible_config.is_none()
+        && cli.provider_routing_env.is_none()
         && (cli.setup || cli.werk_config.is_none() || cli.secret_env.is_none());
     let provider: Arc<dyn ModelProvider> = if cli.setup || use_setup {
         let seed = if let Some(path) = &cli.werk_config {
@@ -385,15 +673,47 @@ async fn execute_once(cli: Cli) -> Result<bool> {
         setup_access = connected.access;
         reuse_project_access = connected.reuse_project_access;
         connected.provider
-    } else if let Some(path) = &cli.werk_config {
-        let config: WerkConfig = serde_json::from_slice(&tokio::fs::read(path).await?)?;
-        let secret = cli
-            .secret_env
-            .as_deref()
-            .map(|r| EnvironmentSecrets.resolve(r))
-            .transpose()?
-            .flatten();
-        let provider = WerkProvider::connect(config, secret).await?;
+    } else if cli.provider_routing_env.is_some()
+        || cli.werk_config.is_some()
+        || cli.openai_compatible_config.is_some()
+    {
+        let provider = if let Some(reference) = &cli.provider_routing_env {
+            let raw = EnvironmentSecrets.resolve(reference)?.ok_or_else(|| {
+                WorkerError::new(
+                    "invalid_provider_routing",
+                    "Routing policy environment variable is missing",
+                )
+            })?;
+            if raw.len() > 65536 {
+                return Err(WorkerError::new(
+                    "invalid_provider_routing",
+                    "Routing policy exceeds 64 KiB",
+                ));
+            }
+            serde_json::from_str::<ProviderRouting>(&raw)?
+                .connect(&EnvironmentSecrets)
+                .await?
+        } else {
+            let path = cli
+                .werk_config
+                .as_ref()
+                .or(cli.openai_compatible_config.as_ref())
+                .expect("explicit provider configuration");
+            let config: WerkConfig = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+            let secret = cli
+                .secret_env
+                .as_deref()
+                .map(|r| EnvironmentSecrets.resolve(r))
+                .transpose()?
+                .flatten();
+            let transport = if cli.openai_compatible_config.is_some() {
+                ProviderTransport::OpenAiCompatible
+            } else {
+                ProviderTransport::Werk
+            };
+            WerkProvider::connect_explicit(transport, config, secret, cli.secret_env.as_deref())
+                .await?
+        };
         if matches!(command, Command::Diagnose) {
             println!(
                 "{}",
@@ -422,7 +742,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
     } else {
         return Err(WorkerError::new(
             "provider_required",
-            "Select --werk-config or --script; run --demo is explicitly offline",
+            "Select --werk-config, --openai-compatible-config or --script; run --demo is explicitly offline",
         ));
     };
     let policy = if let Some(path) = cli.grants {
@@ -690,6 +1010,18 @@ async fn execute_once(cli: Cli) -> Result<bool> {
 }
 async fn manage_sessions(path: PathBuf, action: &SessionCommand) -> Result<()> {
     use werk_worker::sessions::SessionStore;
+    let artifacts_dir = path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("artifacts");
+    if matches!(action, SessionCommand::Prune { .. }) && !path.exists() {
+        // Pruning never creates a store.
+        println!(
+            "{}",
+            serde_json::json!({"sessions":[],"artifacts":[],"skipped":[]})
+        );
+        return Ok(());
+    }
     let store = Arc::new(SqliteStore::open(path).await?);
     let engine = WorkerEngine::builder(Arc::new(ScriptedProvider::new(vec![])))
         .store(store.clone())
@@ -705,6 +1037,10 @@ async fn manage_sessions(path: PathBuf, action: &SessionCommand) -> Result<()> {
             SessionCommand::Rename { id, title } => {
                 engine.rename_session(id, title).await?;
                 println!("{}", serde_json::json!({"session_id":id,"title":title.trim()}));
+            }
+            SessionCommand::Prune { older_than_days, dry_run } => {
+                let report = werk_worker::data_lifecycle::prune_sessions(&engine, &*store, &artifacts_dir, *older_than_days, *dry_run).await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
             SessionCommand::Delete { id, yes } => {
                 validate_id(id)?;
@@ -741,7 +1077,11 @@ async fn display(run: &RunHandle) -> Result<()> {
                 Some(Err(error))=>return Err(error),
                 Some(Ok(event))=>match event.event{
                     EventKind::TextDelta{text,..}=>print!("{text}"),
+                    EventKind::ToolCompleted{result,..}=>{if let Some(line)=failed_tool_line(&result){eprintln!("
+        {line}");}
+                        if let Some(line)=cli_sandbox::receipt_line(&result.data){eprintln!("{line}");}},
                     EventKind::ApprovalRequested{request}=>{
+                        if let Some(line)=cli_sandbox::boundary_line(&request.description["arguments"]["sandbox"]){eprintln!("{line}");}
                         eprintln!("\nApproval {}:\n{}\nAllow once? [y/N]",request.request_id,serde_json::to_string_pretty(&request.description)?);
                         let mut line=String::new();tokio::select!{_=tokio::signal::ctrl_c()=>{run.cancel("Ctrl-C",&id("cancel")).await?;},_=input.read_line(&mut line)=>{run.respond_to_approval(&request.request_id,if line.trim()=="y"{ApprovalDecision::AllowOnce}else{ApprovalDecision::Deny},&id("approval_command")).await?;}}
                     },
@@ -762,6 +1102,31 @@ async fn display(run: &RunHandle) -> Result<()> {
     Ok(())
 }
 
+fn failed_tool_line(result: &ToolResult) -> Option<String> {
+    let mut line = match result.error_code.as_deref() {
+        Some(code) => format!("Tool failed: {}", error_guide::render_tool_error(code)),
+        None => String::new(),
+    };
+    if result.error_code.is_some()
+        && let Some(detail) = cli_sandbox::tool_error_detail(&result.data)
+    {
+        line.push_str(&format!(" Detail: {detail}"));
+    }
+    if let Some(note) = error_guide::process_exit_note(result) {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&format!("Process: {note}"));
+    }
+    if let Some(note) = error_guide::process_hint_note(result) {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&note);
+    }
+    (!line.is_empty()).then_some(line)
+}
+
 fn default_store_path() -> Result<PathBuf> {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -776,4 +1141,164 @@ fn default_store_path() -> Result<PathBuf> {
                 "Set --store or configure the user's state directory",
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_tool_results_render_guide_text() {
+        let failed = ToolResult::error(Outcome::Failed, "path_denied");
+        assert_eq!(
+            failed_tool_line(&failed).unwrap(),
+            "Tool failed: Path not allowed - Use a path inside the workspace; writes are allowed only in the workspace and its private temp directory. [path_denied]"
+        );
+        let mut crashed = ToolResult::ok(serde_json::json!({"exit_code": 0xC000_0005u32 as i32}));
+        crashed.status = Outcome::Succeeded;
+        assert_eq!(
+            failed_tool_line(&crashed).unwrap(),
+            "Process: exit code 0xC0000005: The program crashed with an access violation."
+        );
+        assert!(failed_tool_line(&ToolResult::ok(serde_json::json!({"exit_code": 0}))).is_none());
+    }
+
+    /// A background job's finished status (what `process.wait`/`process.status` return) carries
+    /// the receipt and the opaque ids of the local notes. The real `ww run` path is engine event
+    /// then `receipt_line`: the engine must hand them through (also when the result is so large
+    /// that it is cut down to an excerpt) and the console line must show the local text.
+    struct JobStatusProbe(serde_json::Value);
+    #[async_trait::async_trait]
+    impl werk_worker::tools::Tool for JobStatusProbe {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "fixture.job_status".into(),
+                version: "1".into(),
+                description: "A finished job status".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+                effect: Effect::Internal,
+                timeout_ms: 1000,
+                output_limit: 2048,
+                concurrency_safe: true,
+            }
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &werk_worker::tools::ToolContext,
+        ) -> Result<ToolResult> {
+            Ok(ToolResult::ok(self.0.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_status_reaches_the_console_receipt_line_through_the_engine() {
+        let id_hosts =
+            werk_worker::runtime::network_notes::stash(&["other.example:443".into()]).unwrap();
+        let id_scan = werk_worker::runtime::attach_notes::stash(&[
+            "protected new repository metadata: C:/p/sub/.git".into(),
+        ])
+        .unwrap();
+        let base = serde_json::json!({"job_id":"job_1","status":"finished",
+            "output":{"exit_code":0},
+            "sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
+                "exit_class":"zero","network":{"allowed_connections":1,"denied_connections":1}},
+            "net_note":id_hosts,"attach_note":id_scan,
+            "net_unavailable":"The proxy could not start."});
+        let mut huge = base.clone();
+        huge["output"]["stdout"] = serde_json::json!("x".repeat(20_000));
+        for (label, data) in [("small", base), ("oversized", huge)] {
+            // Declared before the engine so it drops after it: the engine's open workspace
+            // holds a directory handle that blocks removing the folder until the engine is gone.
+            let dir = tempfile::tempdir().unwrap();
+            let mut tools = tools::ToolRegistry::default();
+            tools.register(Arc::new(JobStatusProbe(data))).unwrap();
+            let engine = WorkerEngine::builder(Arc::new(ScriptedProvider::new(vec![
+                ScriptedTurn::calls(
+                    "",
+                    vec![ToolCall {
+                        id: id("call"),
+                        name: "fixture.job_status".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+                ScriptedTurn::text("done"),
+            ])))
+            .tools(tools)
+            .build()
+            .await
+            .unwrap();
+            let session = engine
+                .create_session(
+                    AgentProfile {
+                        schema_version: 1,
+                        name: "fixture".into(),
+                        prompt: "fixture".into(),
+                        tools: vec!["fixture.job_status".into()],
+                        skills: vec![],
+                    },
+                    dir.path(),
+                    werk_worker::policy::HostPolicy::default(),
+                    serde_json::Value::Null,
+                )
+                .await
+                .unwrap();
+            let run = session
+                .submit("go", "c", Limits::default(), None)
+                .await
+                .unwrap();
+            let mut events = run.events(0);
+            let mut line = None;
+            while let Some(event) = events.next().await {
+                if let EventKind::ToolCompleted { result, .. } = event.unwrap().event {
+                    line = cli_sandbox::receipt_line(&result.data);
+                    break;
+                }
+            }
+            let line = line.unwrap_or_else(|| panic!("{label}: no receipt line"));
+            for part in [
+                "network: 1 allowed",
+                "1 denied host",
+                "denied hosts (requested by the sandbox, not verified): other.example:443",
+                "ww sandbox net allow other.example:443",
+                "network not available: The proxy could not start.",
+                "protected new repository metadata: C:/p/sub/.git",
+            ] {
+                assert!(line.contains(part), "{label}: {part}\n{line}");
+            }
+            engine.close().await.unwrap();
+        }
+    }
+
+    /// The guide says "the port is in the message": the console line must carry that message.
+    #[test]
+    fn a_failed_tool_line_carries_the_tool_message_cleaned_and_bounded() {
+        let mut busy = ToolResult::error(Outcome::Failed, "network_range_busy");
+        busy.data = serde_json::json!({"message":
+            "Port 47825 of the sandbox proxy range 47820-47830 is used by another program (found on 127.0.0.1 / IPv4: x)"});
+        let line = failed_tool_line(&busy).unwrap();
+        assert!(
+            line.starts_with("Tool failed: Sandbox proxy port is in use"),
+            "{line}"
+        );
+        assert!(line.ends_with("[network_range_busy] Detail: Port 47825 of the sandbox proxy range 47820-47830 is used by another program (found on 127.0.0.1 / IPv4: x)"), "{line}");
+        // Escape sequences, line breaks and bidi controls cannot reach the console; length is bounded.
+        busy.data = serde_json::json!({"message": format!("a\u{1b}[31mred\nnext\u{202e}b {}", "z".repeat(900))});
+        let line = failed_tool_line(&busy).unwrap();
+        assert!(
+            !line.contains('\u{1b}') && !line.contains('\u{202e}') && !line.contains('\n'),
+            "{line:?}"
+        );
+        assert!(line.contains("Detail: a [31mred nextb zzz"), "{line}");
+        assert!(
+            line.split("Detail: ").nth(1).unwrap().chars().count() <= 403,
+            "{line}"
+        );
+        // No message, or a message on a result that did not fail: nothing is added.
+        let plain = ToolResult::error(Outcome::Failed, "path_denied");
+        assert!(!failed_tool_line(&plain).unwrap().contains("Detail"));
+        let mut ok = ToolResult::ok(serde_json::json!({"message": "hello", "exit_code": 0}));
+        ok.status = Outcome::Succeeded;
+        assert!(failed_tool_line(&ok).is_none());
+    }
 }

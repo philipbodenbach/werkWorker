@@ -2,6 +2,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use werk_worker::{policy::*, profiles::AgentProfile, providers::*, *};
 
+#[path = "support/platform.rs"]
+mod platform;
+
 fn call(name: &str, arguments: Value) -> ScriptedTurn {
     ScriptedTurn::calls(
         "",
@@ -21,7 +24,7 @@ fn plan(status: &str) -> ScriptedTurn {
 fn verify(expected: &str) -> ScriptedTurn {
     call(
         "process.run",
-        json!({"argv":["/bin/sh","-c",format!("test \"$(cat game.txt)\" = {expected}")],"verification":{"kind":"behavior","criteria":["Fixture file matches expected state"],"paths":["game.txt"]}}),
+        json!({"argv":platform::file_equals("game.txt",expected),"verification":{"kind":"behavior","criteria":["Fixture file matches expected state"],"paths":["game.txt"]}}),
     )
 }
 async fn engine(turns: Vec<ScriptedTurn>, dir: &std::path::Path) -> (WorkerEngine, SessionHandle) {
@@ -75,7 +78,7 @@ async fn incomplete_implementation_and_failed_checks_are_repaired_before_complet
     if !sandbox().await {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let (engine,session)=engine(vec![
         plan("in_progress"), call("files.write", json!({"path":"game.txt","content":"stub"})),
         ScriptedTurn::text("Done"), plan("completed"), ScriptedTurn::text("Done"),
@@ -117,7 +120,7 @@ async fn unrelated_success_cannot_hide_an_unresolved_check_at_completion() {
     if !sandbox().await {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let (engine, session) = engine(
         vec![
             call("files.write", json!({"path":"game.txt","content":"stub"})),
@@ -159,7 +162,7 @@ async fn edits_invalidate_previous_successful_verification() {
     if !sandbox().await {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let (engine, session) = engine(
         vec![
             call("files.write", json!({"path":"game.txt","content":"one"})),
@@ -189,7 +192,7 @@ async fn edits_invalidate_previous_successful_verification() {
 
 #[tokio::test]
 async fn repeated_unverified_finals_never_become_success() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let (engine, session) = engine(
         vec![
             call("files.write", json!({"path":"game.txt","content":"stub"})),
@@ -216,7 +219,7 @@ async fn repeated_unverified_finals_never_become_success() {
 
 #[tokio::test]
 async fn continuous_runs_pass_the_old_step_and_tool_limits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let mut turns: Vec<_> = (0..70)
         .map(|i| {
             call(
@@ -267,11 +270,11 @@ async fn truncated_verification_keeps_durable_evidence_and_current_plan_in_conte
     if !sandbox().await {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let (engine,session)=engine(vec![
         plan("completed"),
         call("files.write",json!({"path":"./game.txt","content":"verified"})),
-        call("process.run",json!({"argv":["/bin/sh","-c","test $(cat game.txt) = verified && seq 1 4000"],"verification":{"kind":"behavior","criteria":["Fixture content is verified"],"paths":["/workspace/game.txt"]}})),
+        call("process.run",json!({"argv":platform::file_equals_then_lines("game.txt","verified",4000),"verification":{"kind":"behavior","criteria":["Fixture content is verified"],"paths":["/workspace/game.txt"]}})),
         ScriptedTurn::text("Verified"),
     ],dir.path()).await;
     let run = session
@@ -333,10 +336,10 @@ async fn a_check_that_changes_its_own_source_is_not_accepted() {
     if !sandbox().await {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let (engine,session)=engine(vec![
         call("files.write",json!({"path":"game.txt","content":"stub"})),
-        call("process.run",json!({"argv":["/bin/sh","-c","printf repaired > game.txt"],"verification":{"kind":"behavior","criteria":["State is correct"],"paths":["game.txt"]}})),
+        call("process.run",json!({"argv":platform::write_file("game.txt","repaired"),"verification":{"kind":"behavior","criteria":["State is correct"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Done"),verify("repaired"),ScriptedTurn::text("Verified after repair"),
     ],dir.path()).await;
     let run = session
@@ -366,7 +369,7 @@ async fn resumed_final_candidate_rechecks_current_files_before_acceptance() {
     if !sandbox().await {
         return;
     }
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = platform::workspace().await;
     let storage = tempfile::tempdir().unwrap();
     let path = storage.path().join("sessions.sqlite");
     let (first, session) = engine(

@@ -2065,6 +2065,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-util",

@@ -4,6 +4,9 @@ use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use werk_worker::{policy::*, profiles::AgentProfile, providers::*, runtime::*, *};
 
+#[path = "support/platform.rs"]
+mod platform;
+
 async fn sandbox() -> Option<Sandbox> {
     let sandbox = Sandbox::default();
     if let Err(error) = sandbox.require_process_backend().await {
@@ -19,14 +22,14 @@ async fn literal_stdin_delivers_eof_without_interpolation_and_keeps_limits() {
     let Some(mut sandbox) = sandbox().await else {
         return;
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let workspace = Workspace::open(dir.path()).await.unwrap();
     let payload = format!("$(touch escaped)\n`touch escaped2`\n{}", "é\n".repeat(9000));
     let out = sandbox
         .run_with_stdin(
             &workspace,
             true,
-            &["cat".into()],
+            &platform::echo_stdin(),
             ".",
             CancellationToken::new(),
             &payload,
@@ -43,7 +46,7 @@ async fn literal_stdin_delivers_eof_without_interpolation_and_keeps_limits() {
             .run_with_stdin(
                 &workspace,
                 true,
-                &["cat".into()],
+                &platform::echo_stdin(),
                 ".",
                 CancellationToken::new(),
                 &too_large
@@ -59,7 +62,7 @@ async fn literal_stdin_delivers_eof_without_interpolation_and_keeps_limits() {
         .run_with_stdin(
             &workspace,
             false,
-            &["true".into()],
+            &platform::exit_immediately(),
             ".",
             CancellationToken::new(),
             &payload,
@@ -68,7 +71,7 @@ async fn literal_stdin_delivers_eof_without_interpolation_and_keeps_limits() {
         .unwrap();
     assert_eq!(out.exit_code, Some(0));
     sandbox.limits.timeout_ms = 200;
-    let argv = ["sh".into(), "-c".into(), "sleep 10".into()];
+    let argv = platform::sleep(10);
     let out = tokio::time::timeout(
         Duration::from_secs(5),
         sandbox.run_with_stdin(
@@ -102,7 +105,7 @@ async fn malformed_check_recovers_in_one_corrected_call_with_input_bound_to_appr
     let Some(sandbox) = sandbox().await else {
         return;
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     std::fs::write(
         dir.path().join("counter.sh"),
         "increment() { echo $(($1 + 1)); }\n",
@@ -124,7 +127,7 @@ async fn malformed_check_recovers_in_one_corrected_call_with_input_bound_to_appr
             json!({"argv":["python3","- <<'PY'\nprint(1)\nPY"],"verification":{"criteria":["Inspect counter"],"paths":["counter.sh"]}}),
         ),
         turn(
-            json!({"argv":["sh"],"stdin":script,"verification":{"kind":"behavior","criteria":["increment(0) is 1"],"paths":["counter.sh"]}}),
+            json!({"argv":platform::shell_stdin(),"stdin":script,"verification":{"kind":"behavior","criteria":["increment(0) is 1"],"paths":["counter.sh"]}}),
         ),
         ScriptedTurn::text("Verified increment"),
     ]));
@@ -167,7 +170,10 @@ async fn malformed_check_recovers_in_one_corrected_call_with_input_bound_to_appr
     .await
     .unwrap();
     assert_eq!(request.description["arguments"]["stdin"], script);
-    assert_eq!(request.description["arguments"]["argv"], json!(["sh"]));
+    assert_eq!(
+        request.description["arguments"]["argv"],
+        json!(platform::shell_stdin())
+    );
     let definition = engine
         .tools()
         .into_iter()

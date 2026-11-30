@@ -17,11 +17,12 @@ use std::{
     time::Duration,
 };
 use werk_worker::{
+    error_guide,
     profiles::AgentProfile,
     project::{Access, Project},
     providers::{
-        EnvironmentSecrets, ModelProvider, ReasoningProfile, ScriptedProvider, ScriptedTurn,
-        SecretResolver, Support, WerkConfig, WerkProvider,
+        EnvironmentSecrets, ModelProvider, ProviderTransport, ReasoningProfile, ScriptedProvider,
+        ScriptedTurn, SecretResolver, Support, WerkConfig, WerkProvider,
     },
     *,
 };
@@ -633,6 +634,12 @@ fn error_message(error: &WorkerError) -> String {
         "missing_key" | "invalid_reasoning_effort" | "invalid_reasoning_tier" => {
             error.message.clone()
         }
+        code if error_guide::guide(code).known
+            && error_guide::guide(code).category != error_guide::ErrorCategory::Internal =>
+        {
+            let guide = error_guide::guide(code);
+            format!("{} ({code}). {}", guide.title, guide.next_step)
+        }
         _ => format!(
             "Connection failed ({}). Check the URL, server and model settings.",
             error.code
@@ -706,7 +713,58 @@ async fn resolve_settings(
     Ok((settings, api_key))
 }
 
+/// Optional last step on Windows: the process sandbox. Shown only while the process tree is
+/// not set up or not usable; it never elevates, it only names the command to run.
+/// `Ok(false)` means the user chose to leave and set it up now.
+async fn process_sandbox_step() -> Result<bool> {
+    let Some(summary) = crate::cli_sandbox_setup::tui_summary().await else {
+        return Ok(true);
+    };
+    let detail = format!("{summary}\nSetup is optional and never starts from this screen.");
+    let choice = crate::cli_start::choose(
+        "Process sandbox",
+        &detail,
+        &[
+            "Continue without it\n  Process tools stay limited".into(),
+            "Set it up now\n  Close werkWorker, then run `ww sandbox setup` in a terminal".into(),
+        ],
+    )
+    .await?;
+    match choice {
+        Some(1) => {
+            println!("Run `ww sandbox setup` (preview first: `ww sandbox setup --dry-run`).");
+            Ok(false)
+        }
+        _ => Ok(true),
+    }
+}
+
 pub async fn show(
+    seed: Option<WerkConfig>,
+    secret_env: Option<String>,
+    custom_policy: bool,
+    workspace: &Path,
+    project: &Project,
+    explicit_profile: Option<&str>,
+    force_setup: bool,
+) -> Result<Option<Connected>> {
+    let connected = show_connection(
+        seed,
+        secret_env,
+        custom_policy,
+        workspace,
+        project,
+        explicit_profile,
+        force_setup,
+    )
+    .await?;
+    if connected.is_some() && cfg!(windows) && !process_sandbox_step().await? {
+        return Ok(None);
+    }
+    Ok(connected)
+}
+
+async fn show_connection(
     seed: Option<WerkConfig>,
     secret_env: Option<String>,
     custom_policy: bool,
@@ -834,7 +892,12 @@ pub async fn show(
             };
             let outcome = crate::cli_start::connecting(
                 &form.settings.werk.base_url,
-                WerkProvider::connect(form.settings.werk.clone(), secret),
+                WerkProvider::connect_explicit(
+                    ProviderTransport::Werk,
+                    form.settings.werk.clone(),
+                    secret,
+                    (form.auth == 1).then_some(form.env_name.as_str()),
+                ),
             )
             .await;
             match outcome {
@@ -1046,7 +1109,13 @@ pub async fn show(
                                     config.options.remove("reasoning_tier");
                                 }
                                 form.error.clear();form.busy=true;
-                                pending.0=Some(tokio::spawn(async move {tokio::time::timeout(Duration::from_secs(20),WerkProvider::connect(config,secret)).await.map_err(|_|WorkerError::new("connection_timeout","Connection timed out"))?}));
+                                let credential_reference = (form.auth == 1).then(|| form.env_name.clone());
+                                pending.0=Some(tokio::spawn(async move {
+                                    tokio::time::timeout(
+                                        Duration::from_secs(20),
+                                        WerkProvider::connect_explicit(ProviderTransport::Werk,config,secret,credential_reference.as_deref()),
+                                    ).await.map_err(|_|WorkerError::new("connection_timeout","Connection timed out"))?
+                                }));
                             },_=>{}
                         }
                     },_=>{}

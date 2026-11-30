@@ -21,6 +21,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[doc(hidden)]
+pub mod attach_notes;
+pub mod network_notes;
 #[cfg(target_os = "macos")]
 mod workspace_macos;
 #[cfg(windows)]
@@ -798,13 +801,74 @@ pub struct NativeSandboxConfig {
     /// launcher authenticates it. This exception permits user-space access to
     /// that system service; it does not permit arbitrary inherited Mach ports.
     pub macos_system_task_access: bool,
+    /// Opt in to the separately provisioned Windows account/process-tree backend.
+    /// Never inferred from workspace files; absent preserves single-process LPAC.
+    pub windows_process_tree: Option<WindowsProcessTreeConfig>,
+    /// Hosts approved for the allowlist proxy (`net.proxy` grants of the current policy),
+    /// computed by the host per tool call; never configuration, so it is neither read from
+    /// nor written to JSON. Empty means no network. Only a provisioning with the proxy option
+    /// can use it.
+    #[serde(skip)]
+    pub net_allowlist: crate::net_proxy::Allowlist,
+    /// The saved grants file of the workspace (`ww sandbox net allow`) and the workspace
+    /// identity it must belong to. The engine re-reads it for every tool call and adds the
+    /// grants to the session policy's own when it computes `net_allowlist`.
+    #[serde(skip)]
+    pub net_grants_file: Option<(std::path::PathBuf, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsProcessTreeConfig {
+    /// Admin-provisioned manifest; its ACLs and active OS policy are revalidated.
+    pub provisioning: PathBuf,
 }
 
 #[cfg(target_os = "macos")]
 mod macos;
 mod sandbox_contract;
+pub use sandbox_contract::AclRestore;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub mod windows_audit;
+#[cfg(windows)]
+mod windows_git_env;
+#[cfg(windows)]
+mod windows_net_env;
+#[cfg(windows)]
+mod windows_net_probe;
+#[cfg(windows)]
+mod windows_net_run;
+#[cfg(windows)]
+mod windows_process_tree;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_provision;
+#[cfg(windows)]
+mod windows_tree_desktop;
+#[cfg(windows)]
+mod windows_tree_launcher;
+#[cfg(windows)]
+mod windows_tree_members;
+#[cfg(windows)]
+mod windows_tree_package_namespace;
+#[cfg(windows)]
+mod windows_tree_runner;
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn windows_process_tree_runner() -> i32 {
+    let first = std::env::args_os().nth(1);
+    if first.as_ref().is_some_and(|arg| arg == "--host-launcher") {
+        windows_tree_launcher::main()
+    } else if first.as_ref().is_some_and(|arg| arg == "--net-probe") {
+        // Payload mode of the provisioned network probe: plain TCP checks, one JSON line.
+        windows_net_probe::main()
+    } else {
+        windows_tree_runner::main()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Sandbox {
@@ -838,11 +902,70 @@ pub struct ProcessOutput {
     pub truncated: bool,
     pub cancelled: bool,
     pub timed_out: bool,
+    /// Backend-observed, content-free facts for the sandbox receipt. Never
+    /// serialized into the process result itself.
+    #[serde(skip)]
+    pub observations: ProcessObservations,
+    /// Proxy facts of a run that was offered the network (counts plus local-only host names).
+    #[serde(skip)]
+    pub network: Option<NetworkObservation>,
+    /// Lines of the launch scan of an attached folder ("protected new repository metadata:
+    /// <path>"). Folder names can come from the sandbox, so the tool result carries an opaque
+    /// note id only (see `attach_notes`).
+    #[serde(skip)]
+    pub attachment_notes: Vec<String>,
+}
+impl ProcessOutput {
+    /// The local-only notes of a finished sandbox run as tool-result fields: `attach_note`
+    /// (launch scan of an attached folder), `net_note` (hosts the proxy refused) and
+    /// `net_unavailable` (why an approved network was not offered). The host names and folder
+    /// names come from the sandbox, so only opaque ids of the in-memory stores are returned;
+    /// the local console looks the text up. Used by a foreground run and by a managed job alike.
+    pub fn local_notes(&self) -> serde_json::Map<String, Value> {
+        let mut notes = serde_json::Map::new();
+        if let Some(id) = attach_notes::stash(&self.attachment_notes) {
+            notes.insert("attach_note".into(), json!(id));
+        }
+        if let Some(net) = &self.network {
+            if let Some(id) = network_notes::stash(&net.denied_hosts) {
+                notes.insert("net_note".into(), json!(id));
+            }
+            if let Some(reason) = &net.unavailable {
+                notes.insert("net_unavailable".into(), json!(reason));
+            }
+        }
+        notes
+    }
+}
+/// What the allowlist proxy saw during one run. Counts feed the content-free receipt. The
+/// refused host names are untrusted text from the sandbox: they stay in this process (see
+/// `network_notes`; the tool result carries an opaque id only), never in metrics, results or
+/// stored sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkObservation {
+    pub allowed_connections: u64,
+    pub denied_connections: u64,
+    /// Distinct denied `host:port` targets (bounded).
+    pub denied_hosts: Vec<String>,
+    /// Number of approved hosts the run started with.
+    pub hosts_approved: u64,
+    /// Plain-text reason when approved hosts existed but the network was not offered.
+    pub unavailable: Option<String>,
+}
+/// Facts a backend could measure; `None` means unknown, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessObservations {
+    /// Peak/lifetime process count of the owned job, where measurable.
+    pub total_processes: Option<u64>,
+    /// `process`, `memory` or `cpu` when the backend observed the limit being hit.
+    pub limit: Option<&'static str>,
 }
 impl Sandbox {
     #[cfg(target_os = "linux")]
-    async fn linux_probe(&self) -> Result<Value> {
-        let dir = std::env::temp_dir().join(id("werk_doctor"));
+    /// `scratch` is the doctor's own `werk_doctor_*` folder; it and this probe's
+    /// sub-folder in it are removed by the caller on every path.
+    async fn linux_probe(&self, scratch: &Path) -> Result<Value> {
+        let dir = scratch.join("process");
         tokio::fs::create_dir(&dir).await?;
         let workspace = Workspace::open(&dir).await?;
         let result = self
@@ -854,7 +977,7 @@ impl Sandbox {
                 CancellationToken::new(),
             )
             .await;
-        let _ = tokio::fs::remove_dir(&dir).await;
+        drop(workspace);
         let output = result?;
         if output.exit_code != Some(0) {
             return Err(WorkerError::new(
@@ -874,8 +997,10 @@ impl Sandbox {
         cwd: &str,
         cancel: CancellationToken,
     ) -> Result<ProcessOutput> {
-        self.run_observed(workspace, writable, argv, cwd, cancel, None, false, None)
-            .await
+        self.run_observed(
+            workspace, writable, argv, cwd, cancel, None, false, None, None,
+        )
+        .await
     }
     /// Supply literal input to a single sandboxed command. EOF is delivered
     /// after the bounded input; cancellation and resource limits still apply.
@@ -904,6 +1029,31 @@ impl Sandbox {
             None,
             false,
             Some(stdin),
+            None,
+        )
+        .await
+    }
+    /// Dispatch a host-owned invocation while its native supervisor retains the
+    /// lease through confirmed cleanup, even if the calling future is dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_managed(
+        &self,
+        workspace: &Workspace,
+        writable: bool,
+        argv: &[String],
+        cwd: &str,
+        cancel: CancellationToken,
+        stdin: Option<&str>,
+        lease: Option<Arc<crate::parallel::WorkspaceLease>>,
+    ) -> Result<ProcessOutput> {
+        if stdin.is_some_and(|input| input.len() > crate::process_input::STDIN_LIMIT) {
+            return Err(WorkerError::new(
+                "invalid_stdin",
+                "Standard input exceeds 32768 bytes; use a workspace script for larger programs",
+            ));
+        }
+        self.run_observed(
+            workspace, writable, argv, cwd, cancel, None, false, stdin, lease,
         )
         .await
     }
@@ -930,6 +1080,7 @@ impl Sandbox {
             None,
             true,
             Some(script),
+            None,
         )
         .await
     }
@@ -1036,6 +1187,10 @@ impl Sandbox {
             "--setenv",
             "LANG",
             "C.UTF-8",
+            // No network namespace access: make cargo fail at once and clearly.
+            "--setenv",
+            "CARGO_NET_OFFLINE",
+            "true",
         ]);
         if browser {
             let runtime = crate::browser::runtime_path().ok_or_else(|| {
@@ -1181,7 +1336,16 @@ impl Sandbox {
         live: Option<Arc<LiveOutput>>,
         browser: bool,
         stdin: Option<&str>,
+        lease: Option<Arc<crate::parallel::WorkspaceLease>>,
     ) -> Result<ProcessOutput> {
+        let _lease = lease;
+        #[cfg(not(windows))]
+        if self.native.windows_process_tree.is_some() {
+            return Err(WorkerError::new(
+                "sandbox_unavailable",
+                "The selected Windows process-tree profile requires native Windows",
+            ));
+        }
         if self.limits.timeout_ms == 0
             || self.limits.memory_bytes == 0
             || self.limits.cpu_seconds == 0
@@ -1203,7 +1367,16 @@ impl Sandbox {
             #[cfg(target_os = "macos")]
             return macos::run(self, workspace, writable, argv, cwd, cancel, live, stdin).await;
             #[cfg(windows)]
-            return windows::run(self, workspace, writable, argv, cwd, cancel, live, stdin).await;
+            {
+                if self.native.windows_process_tree.is_some() {
+                    return windows_process_tree::run(
+                        self, workspace, writable, argv, cwd, cancel, live, stdin, _lease,
+                    )
+                    .await;
+                }
+                return windows::run(self, workspace, writable, argv, cwd, cancel, live, stdin)
+                    .await;
+            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -1309,6 +1482,9 @@ impl Sandbox {
                 truncated: ot || et,
                 cancelled,
                 timed_out,
+                observations: ProcessObservations::default(),
+                network: None,
+                attachment_notes: Vec::new(),
             })
         }
     }
@@ -1366,6 +1542,10 @@ struct Job {
     live: Arc<LiveOutput>,
     finished: Arc<tokio::sync::Notify>,
     notified: bool,
+    /// Content-free sandbox receipt, set when the job finished.
+    receipt: Arc<std::sync::Mutex<Option<Value>>>,
+    /// Opaque ids of the local-only notes of the finished job (see `ProcessOutput::local_notes`).
+    notes: Arc<std::sync::Mutex<serde_json::Map<String, Value>>>,
 }
 #[derive(Default)]
 struct LogBuffer {
@@ -1463,10 +1643,18 @@ pub struct ProcessJob {
     pub argv: Vec<String>,
     pub cwd: String,
     pub lease: Option<Arc<crate::parallel::WorkspaceLease>>,
+    /// Sandbox backend id from the execution description, for the receipt.
+    pub backend: Option<String>,
 }
+type CleanupReceiver = tokio::sync::watch::Receiver<Option<Result<()>>>;
+
 #[derive(Default)]
 pub struct JobManager {
     jobs: Mutex<BTreeMap<String, Job>>,
+    cleanup_tasks: Arc<Mutex<BTreeMap<String, CleanupReceiver>>>,
+    // A failed native cleanup can leave a reaper retaining its workspace lease.
+    // Joining the task alone must not turn that uncertainty into success.
+    cleanup_failure: Arc<std::sync::Mutex<Option<WorkerError>>>,
 }
 impl JobManager {
     pub async fn start(
@@ -1487,6 +1675,7 @@ impl JobManager {
                 argv,
                 cwd,
                 lease: None,
+                backend: None,
             },
         )
         .await
@@ -1499,7 +1688,16 @@ impl JobManager {
             argv,
             cwd,
             lease,
+            backend,
         } = job;
+        let cleanup = self.cleanup_tasks.lock().await;
+        if cleanup.contains_key(run_id) {
+            return Err(WorkerError::new(
+                "cleanup_in_progress",
+                "This run's previous process jobs are still being reaped",
+            ));
+        }
+        self.verify_cleanup()?;
         let mut jobs = self.jobs.lock().await;
         if jobs.len() >= 16 {
             return Err(WorkerError::new("job_limit", "Too many managed jobs"));
@@ -1513,8 +1711,14 @@ impl JobManager {
         let log = live.clone();
         let finished = Arc::new(tokio::sync::Notify::new());
         let wake = finished.clone();
+        let cleanup_failure = self.cleanup_failure.clone();
+        let receipt = Arc::new(std::sync::Mutex::new(None));
+        let receipt_sink = receipt.clone();
+        let notes = Arc::new(std::sync::Mutex::new(serde_json::Map::new()));
+        let notes_sink = notes.clone();
         let task = tokio::spawn(async move {
             let _lease = lease;
+            let started = std::time::Instant::now();
             let result = sandbox
                 .run_observed(
                     &workspace,
@@ -1525,9 +1729,23 @@ impl JobManager {
                     Some(log),
                     false,
                     None,
+                    _lease.clone(),
                 )
                 .await;
-            // A finished notification also promises the workspace is released.
+            let backend = backend.as_deref().unwrap_or("unknown");
+            let elapsed = started.elapsed().as_millis() as u64;
+            *receipt_sink.lock().unwrap() = Some(match &result {
+                Ok(output) => crate::observability::receipt_for_output(backend, elapsed, output),
+                Err(error) => crate::observability::receipt_for_error(backend, elapsed, error),
+            });
+            if let Ok(output) = &result {
+                *notes_sink.lock().unwrap() = output.local_notes();
+            }
+            if let Err(error) = &result {
+                note_cleanup_failure(&cleanup_failure, error);
+            }
+            // Successful completion releases this owner before notification. A
+            // native reaper retains its own lease if cleanup was uncertain.
             drop(_lease);
             *sink.lock().await = Some(result);
             wake.notify_waiters();
@@ -1542,8 +1760,11 @@ impl JobManager {
                 live,
                 finished,
                 notified: false,
+                receipt,
+                notes,
             },
         );
+        drop(cleanup);
         Ok(job_id)
     }
     pub async fn status(&self, run_id: &str, job_id: &str, cancel: bool) -> Result<Value> {
@@ -1556,11 +1777,23 @@ impl JobManager {
             job.cancel.cancel();
         }
         let output = job.output.lock().await;
-        Ok(match output.as_ref() {
+        let receipt = job.receipt.lock().unwrap().clone();
+        let mut status = match output.as_ref() {
             None => json!({"job_id":job_id,"status":"running"}),
             Some(Ok(out)) => json!({"job_id":job_id,"status":"finished","output":out}),
             Some(Err(e)) => json!({"job_id":job_id,"status":"failed","error":e.code}),
-        })
+        };
+        if output.is_some()
+            && let Some(receipt) = receipt
+        {
+            status["sandbox_receipt"] = receipt;
+            // The local console resolves these ids next to the receipt (denied hosts, launch
+            // scan notes); a job's result carries them just like a foreground run's.
+            for (key, value) in job.notes.lock().unwrap().iter() {
+                status[key] = value.clone();
+            }
+        }
+        Ok(status)
     }
     pub async fn wait(
         &self,
@@ -1667,27 +1900,314 @@ impl JobManager {
         ids
     }
     pub async fn cleanup(&self, run_id: &str) -> Result<()> {
-        let mut jobs = self.jobs.lock().await;
-        let ids: Vec<_> = jobs
-            .iter()
-            .filter(|(_, j)| j.run_id == run_id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut removed = Vec::new();
-        for id in ids {
-            if let Some(mut job) = jobs.remove(&id) {
-                job.cancel.cancel();
-                if let Some(task) = job.task.take() {
-                    removed.push(task);
+        let mut pending = self.cleanup_tasks.lock().await;
+        let mut completion = if let Some(existing) = pending.get(run_id) {
+            existing.clone()
+        } else {
+            let mut jobs = self.jobs.lock().await;
+            let ids: Vec<_> = jobs
+                .iter()
+                .filter(|(_, j)| j.run_id == run_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut removed = Vec::new();
+            for id in ids {
+                if let Some(mut job) = jobs.remove(&id) {
+                    job.cancel.cancel();
+                    if let Some(task) = job.task.take() {
+                        removed.push(task);
+                    }
                 }
             }
+            drop(jobs);
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            pending.insert(run_id.into(), receiver.clone());
+            let cleanup_tasks = self.cleanup_tasks.clone();
+            let cleanup_failure = self.cleanup_failure.clone();
+            let run_id = run_id.to_owned();
+            // The drain owns every removed task even if all callers drop their
+            // cleanup futures. Concurrent callers observe the same completion.
+            tokio::spawn(async move {
+                for task in removed {
+                    if task.await.is_err() {
+                        cleanup_failure.lock().unwrap().get_or_insert_with(|| {
+                            WorkerError::new("cleanup_failed", "Job cleanup task failed")
+                        });
+                    }
+                }
+                let result = match cleanup_failure.lock().unwrap().as_ref() {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                };
+                cleanup_tasks.lock().await.remove(&run_id);
+                sender.send_replace(Some(result));
+            });
+            receiver
+        };
+        drop(pending);
+        loop {
+            if let Some(result) = completion.borrow_and_update().clone() {
+                return result;
+            }
+            if completion.changed().await.is_err() {
+                let error = WorkerError::new("cleanup_failed", "Process cleanup supervisor failed");
+                self.record_cleanup_failure(&error);
+                return Err(error);
+            }
         }
-        drop(jobs);
-        for task in removed {
-            task.await
-                .map_err(|_| WorkerError::new("cleanup_failed", "Job cleanup failed"))?;
+    }
+
+    pub(crate) async fn cleanup_all(&self) -> Result<()> {
+        let pending = self.cleanup_tasks.lock().await;
+        let mut runs: std::collections::BTreeSet<String> = pending.keys().cloned().collect();
+        runs.extend(
+            self.jobs
+                .lock()
+                .await
+                .values()
+                .map(|job| job.run_id.clone()),
+        );
+        drop(pending);
+        for run_id in runs {
+            // Always drain the other runs, including after an actor has panicked.
+            if let Err(error) = self.cleanup(&run_id).await {
+                self.record_cleanup_failure(&error);
+            }
         }
-        Ok(())
+        self.verify_cleanup()
+    }
+
+    pub(crate) fn verify_cleanup(&self) -> Result<()> {
+        match self.cleanup_failure.lock().unwrap().as_ref() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn record_cleanup_failure(&self, error: &WorkerError) {
+        note_cleanup_failure(&self.cleanup_failure, error);
+    }
+}
+
+/// Keep the first cleanup failure; the first one also raises the telemetry
+/// gauge of unresolved native cleanups (the failure state is sticky).
+fn note_cleanup_failure(slot: &std::sync::Mutex<Option<WorkerError>>, error: &WorkerError) {
+    if error.code != "cleanup_failed" {
+        return;
+    }
+    let mut slot = slot.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(error.clone());
+        crate::observability::global().add_cleanup_pending();
+    }
+}
+
+#[cfg(test)]
+mod job_cleanup_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn failed_cleanup_still_drains_other_tasks_and_remains_an_error() {
+        let manager = JobManager::default();
+        let drained = Arc::new(AtomicBool::new(false));
+        let marker = drained.clone();
+        let failing = tokio::spawn(async { panic!("synthetic backend task failure") });
+        let finishing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            marker.store(true, Ordering::Release);
+        });
+        for (id, task) in [("a-failure", failing), ("b-drain", finishing)] {
+            manager.jobs.lock().await.insert(
+                id.into(),
+                Job {
+                    run_id: "run".into(),
+                    cancel: CancellationToken::new(),
+                    output: Arc::new(Mutex::new(None)),
+                    task: Some(task),
+                    live: Arc::new(LiveOutput::default()),
+                    finished: Arc::new(tokio::sync::Notify::new()),
+                    notified: false,
+                    receipt: Default::default(),
+                    notes: Default::default(),
+                },
+            );
+        }
+        assert_eq!(
+            manager.cleanup("run").await.unwrap_err().code,
+            "cleanup_failed"
+        );
+        assert!(drained.load(Ordering::Acquire));
+        assert_eq!(
+            manager.cleanup("run").await.unwrap_err().code,
+            "cleanup_failed"
+        );
+    }
+
+    #[test]
+    fn foreground_cleanup_uncertainty_is_retained_for_engine_shutdown() {
+        let manager = JobManager::default();
+        manager.record_cleanup_failure(&WorkerError::new("invalid_argv", "no process launched"));
+        manager.verify_cleanup().unwrap();
+        manager.record_cleanup_failure(&WorkerError::new("cleanup_failed", "Job query failed"));
+        manager.record_cleanup_failure(&WorkerError::new("invalid_argv", "later failure"));
+        let error = manager.verify_cleanup().unwrap_err();
+        assert_eq!(error.code, "cleanup_failed");
+        assert_eq!(error.message, "Job query failed");
+    }
+
+    fn output_with_local_notes() -> ProcessOutput {
+        ProcessOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            cancelled: false,
+            timed_out: false,
+            observations: ProcessObservations::default(),
+            network: Some(NetworkObservation {
+                allowed_connections: 1,
+                denied_connections: 1,
+                denied_hosts: vec!["other.example:443".into()],
+                hosts_approved: 1,
+                unavailable: None,
+            }),
+            attachment_notes: vec!["protected new repository metadata: C:/p/sub/.git".into()],
+        }
+    }
+
+    #[test]
+    fn local_notes_are_opaque_ids_that_resolve_in_the_local_stores() {
+        let notes = output_with_local_notes().local_notes();
+        let hosts = network_notes::lookup(notes["net_note"].as_str().unwrap()).unwrap();
+        assert_eq!(hosts[0].text, "other.example:443");
+        let lines = attach_notes::lookup(notes["attach_note"].as_str().unwrap()).unwrap();
+        assert!(lines[0].starts_with("protected new repository metadata:"));
+        // Nothing the sandbox named is in the fields themselves.
+        assert!(
+            !serde_json::to_string(&notes)
+                .unwrap()
+                .contains("other.example")
+        );
+        // A run without any of it adds nothing.
+        let mut plain = output_with_local_notes();
+        plain.network = None;
+        plain.attachment_notes.clear();
+        assert!(plain.local_notes().is_empty());
+    }
+
+    /// A background job (`process.start`, then `process.wait`/`process.status`) reports its
+    /// denied hosts and launch scan notes like a foreground run: the same ids sit next to the
+    /// receipt, so the console can resolve them (it showed only the count before).
+    #[tokio::test]
+    async fn a_finished_job_status_carries_the_local_note_ids_beside_its_receipt() {
+        let manager = JobManager::default();
+        let output = output_with_local_notes();
+        let receipt =
+            crate::observability::receipt_for_output("windows-account-job-tree", 5, &output);
+        let notes = output.local_notes();
+        manager.jobs.lock().await.insert(
+            "job".into(),
+            Job {
+                run_id: "run".into(),
+                cancel: CancellationToken::new(),
+                output: Arc::new(Mutex::new(Some(Ok(output)))),
+                task: None,
+                live: Arc::new(LiveOutput::default()),
+                finished: Arc::new(tokio::sync::Notify::new()),
+                notified: false,
+                receipt: Arc::new(std::sync::Mutex::new(Some(receipt))),
+                notes: Arc::new(std::sync::Mutex::new(notes)),
+            },
+        );
+        let status = manager.status("run", "job", false).await.unwrap();
+        assert_eq!(
+            status["sandbox_receipt"]["network"]["denied_connections"],
+            1
+        );
+        let hosts = network_notes::lookup(status["net_note"].as_str().unwrap()).unwrap();
+        assert_eq!(hosts[0].text, "other.example:443");
+        assert!(attach_notes::lookup(status["attach_note"].as_str().unwrap()).is_some());
+        // A job still running shows neither.
+        manager
+            .jobs
+            .lock()
+            .await
+            .get("job")
+            .unwrap()
+            .output
+            .lock()
+            .await
+            .take();
+        let running = manager.status("run", "job", false).await.unwrap();
+        assert!(running.get("net_note").is_none() && running.get("attach_note").is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_cleanup_caller_does_not_detach_the_drain() {
+        let manager = Arc::new(JobManager::default());
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(directory.path()).await.unwrap();
+        let access = Arc::new(crate::parallel::WorkspaceAccess::default());
+        let lease = access.try_acquire(&workspace, true, "pending-job").unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let drained = Arc::new(AtomicBool::new(false));
+        let marker = drained.clone();
+        manager.jobs.lock().await.insert(
+            "job".into(),
+            Job {
+                run_id: "run".into(),
+                cancel: CancellationToken::new(),
+                output: Arc::new(Mutex::new(None)),
+                task: Some(tokio::spawn(async move {
+                    let _lease = lease;
+                    gate.notified().await;
+                    marker.store(true, Ordering::Release);
+                })),
+                live: Arc::new(LiveOutput::default()),
+                finished: Arc::new(tokio::sync::Notify::new()),
+                notified: false,
+                receipt: Default::default(),
+                notes: Default::default(),
+            },
+        );
+        let caller = manager.clone();
+        let first = tokio::spawn(async move { caller.cleanup("run").await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager.jobs.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), manager.cleanup("run"))
+                .await
+                .is_err()
+        );
+        assert!(!drained.load(Ordering::Acquire));
+        assert!(access.try_acquire(&workspace, true, "next-call").is_none());
+        let replacement = manager
+            .start(
+                "run",
+                Sandbox::default(),
+                workspace.clone(),
+                false,
+                Vec::new(),
+                ".".into(),
+            )
+            .await;
+        assert_eq!(replacement.unwrap_err().code, "cleanup_in_progress");
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), manager.cleanup_all())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(drained.load(Ordering::Acquire));
+        assert!(access.try_acquire(&workspace, true, "next-call").is_some());
     }
 }
 

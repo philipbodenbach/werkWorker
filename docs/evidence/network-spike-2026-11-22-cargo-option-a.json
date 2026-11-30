@@ -1,0 +1,68 @@
+{
+  "appcontainer": "temporary profile with capability internetClient (S-1-15-3-1), direct internet, no proxy",
+  "date": "2026-11-22",
+  "results": [
+    {
+      "arm": "user token",
+      "client": "custom cargo fetch (non-Schannel libcurl)",
+      "exit_code_hex": "0x00000065",
+      "ok": false,
+      "start_error": null,
+      "stderr": "Updating crates.io index\nerror: failed to get `cfg-if` as a dependency of package `spike v0.0.0 (<stage>\\proj)`\n\nCaused by:\n  failed to load source for dependency `cfg-if`\n\nCaused by:\n  unable to update registry `crates-io`\n\nCaused by:\n  download of config.json failed\n\nCaused by:\n  [35] SSL connect error (failed to build client config: no server certificate verifier was configured on the client config builder)",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "custom cargo fetch (non-Schannel libcurl)",
+      "exit_code_hex": "0x00000065",
+      "ok": false,
+      "start_error": null,
+      "stderr": "Updating crates.io index\nerror: failed to get `cfg-if` as a dependency of package `spike v0.0.0 (<stage>\\proj)`\n\nCaused by:\n  failed to load source for dependency `cfg-if`\n\nCaused by:\n  unable to update registry `crates-io`\n\nCaused by:\n  download of config.json failed\n\nCaused by:\n  [35] SSL connect error (failed to build client config: no server certificate verifier was configured on the client config builder)",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "custom cargo fetch (non-Schannel libcurl)",
+      "exit_code_hex": "0x00000065",
+      "ok": false,
+      "start_error": null,
+      "stderr": "Updating crates.io index\nerror: failed to get `cfg-if` as a dependency of package `spike v0.0.0 (<stage>\\proj)`\n\nCaused by:\n  failed to load source for dependency `cfg-if`\n\nCaused by:\n  unable to update registry `crates-io`\n\nCaused by:\n  download of config.json failed\n\nCaused by:\n  [35] SSL connect error (failed to build client config: no server certificate verifier was configured on the client config builder)",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "user token",
+      "client": "custom cargo fetch (+CARGO_HTTP_CAINFO)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "Updating crates.io index\n     Locking 1 package to latest compatible version\n Downloading crates ...\n  Downloaded cfg-if v1.0.5",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "custom cargo fetch (+CARGO_HTTP_CAINFO)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "Updating crates.io index\n Downloading crates ...\n  Downloaded cfg-if v1.0.5",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "custom cargo fetch (+CARGO_HTTP_CAINFO)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "Updating crates.io index\n Downloading crates ...\n  Downloaded cfg-if v1.0.5",
+      "stdout": "",
+      "timed_out": false
+    }
+  ],
+  "spike": "N0a",
+  "token": "CreateRestrictedToken DISABLE_MAX_PRIVILEGE|LUA_TOKEN|WRITE_RESTRICTED; restricting SIDs = synthetic writer, Everyone, logon SID"
+}

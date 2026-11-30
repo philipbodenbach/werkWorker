@@ -1,0 +1,248 @@
+{
+  "appcontainer": "temporary profile with capability internetClient (S-1-15-3-1), direct internet, no proxy",
+  "date": "2026-11-22",
+  "results": [
+    {
+      "arm": "user token",
+      "client": "cargo fetch (schannel, default)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "Updating crates.io index\n     Locking 1 package to latest compatible version\n Downloading crates ...\n  Downloaded cfg-if v1.0.5",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "cargo fetch (schannel, default)",
+      "exit_code_hex": "0x00000065",
+      "ok": false,
+      "start_error": null,
+      "stderr": "Updating crates.io index\nerror: failed to get `cfg-if` as a dependency of package `spike v0.0.0 (<stage>\\proj)`\n\nCaused by:\n  failed to load source for dependency `cfg-if`\n\nCaused by:\n  unable to update registry `crates-io`\n\nCaused by:\n  download of config.json failed\n\nCaused by:\n  [35] SSL connect error (schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verfügbar.)",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "cargo fetch (schannel, default)",
+      "exit_code_hex": "0x00000065",
+      "ok": false,
+      "start_error": null,
+      "stderr": "Updating crates.io index\nerror: failed to get `cfg-if` as a dependency of package `spike v0.0.0 (<stage>\\proj)`\n\nCaused by:\n  failed to load source for dependency `cfg-if`\n\nCaused by:\n  unable to update registry `crates-io`\n\nCaused by:\n  download of config.json failed\n\nCaused by:\n  [35] SSL connect error (schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verfügbar.)",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "user token",
+      "client": "cargo fetch (CARGO_HTTP_CHECK_REVOKE=false)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "Updating crates.io index\n Downloading crates ...\n  Downloaded cfg-if v1.0.5",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "cargo fetch (CARGO_HTTP_CHECK_REVOKE=false)",
+      "exit_code_hex": "0x00000065",
+      "ok": false,
+      "start_error": null,
+      "stderr": "Updating crates.io index\nerror: failed to get `cfg-if` as a dependency of package `spike v0.0.0 (<stage>\\proj)`\n\nCaused by:\n  failed to load source for dependency `cfg-if`\n\nCaused by:\n  unable to update registry `crates-io`\n\nCaused by:\n  download of config.json failed\n\nCaused by:\n  [35] SSL connect error (schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verfügbar.)",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "cargo fetch (CARGO_HTTP_CHECK_REVOKE=false)",
+      "exit_code_hex": "0x00000065",
+      "ok": false,
+      "start_error": null,
+      "stderr": "Updating crates.io index\nerror: failed to get `cfg-if` as a dependency of package `spike v0.0.0 (<stage>\\proj)`\n\nCaused by:\n  failed to load source for dependency `cfg-if`\n\nCaused by:\n  unable to update registry `crates-io`\n\nCaused by:\n  download of config.json failed\n\nCaused by:\n  [35] SSL connect error (schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verfügbar.)",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "user token",
+      "client": "curl.exe System32 (schannel)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "200",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "curl.exe System32 (schannel)",
+      "exit_code_hex": "0x00000023",
+      "ok": false,
+      "start_error": null,
+      "stderr": "curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verf�gbar.",
+      "stdout": "000",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "curl.exe System32 (schannel)",
+      "exit_code_hex": "0x00000023",
+      "ok": false,
+      "start_error": null,
+      "stderr": "curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verf�gbar.",
+      "stdout": "000",
+      "timed_out": false
+    },
+    {
+      "arm": "user token",
+      "client": "curl.exe System32 --ssl-no-revoke",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "200",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "curl.exe System32 --ssl-no-revoke",
+      "exit_code_hex": "0x00000023",
+      "ok": false,
+      "start_error": null,
+      "stderr": "curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verf�gbar.",
+      "stdout": "000",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "curl.exe System32 --ssl-no-revoke",
+      "exit_code_hex": "0x00000023",
+      "ok": false,
+      "start_error": null,
+      "stderr": "curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verf�gbar.",
+      "stdout": "000",
+      "timed_out": false
+    },
+    {
+      "arm": "user token",
+      "client": "curl.exe System32 static.crates.io",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "200",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "curl.exe System32 static.crates.io",
+      "exit_code_hex": "0x00000023",
+      "ok": false,
+      "start_error": null,
+      "stderr": "curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verf�gbar.",
+      "stdout": "000",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "curl.exe System32 static.crates.io",
+      "exit_code_hex": "0x00000023",
+      "ok": false,
+      "start_error": null,
+      "stderr": "curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verf�gbar.",
+      "stdout": "000",
+      "timed_out": false
+    },
+    {
+      "arm": "user token",
+      "client": "git ls-remote (sslBackend=schannel)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "c251c769a1dd179b7a684baced75ea8291706b06\trefs/heads/gh-pages\n14432a28e180ec717933714aed7828fc7ed2fd29\trefs/heads/main\nb09d253a3747eceeb1048bb51b87999f4f769b86\trefs/heads/release-plz-2025-11-26T18-13-25Z\n6039f9d13db313f23b8eafac60d2fa7496a24eec\trefs/heads/test-ci\n9c4718e1ae055a4b9d222a2a79842ad188398ac1\trefs/heads/test-gh-actions\nb9d552f0018cf3cab0c3bb3ebf2f50b90b837ba6\trefs/heads/tmp-gha",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "git ls-remote (sslBackend=schannel)",
+      "exit_code_hex": "0x00000080",
+      "ok": false,
+      "start_error": null,
+      "stderr": "fatal: unable to access 'https://github.com/rust-lang/cfg-if/': schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verf�gbar.",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "git ls-remote (sslBackend=schannel)",
+      "exit_code_hex": "0x00000080",
+      "ok": false,
+      "start_error": null,
+      "stderr": "fatal: unable to access 'https://github.com/rust-lang/cfg-if/': schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e) - Im Sicherheitspaket sind keine Anmeldeinformationen verf�gbar.",
+      "stdout": "",
+      "timed_out": false
+    },
+    {
+      "arm": "user token",
+      "client": "git ls-remote (sslBackend=openssl + GIT_SSL_CAINFO)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "c251c769a1dd179b7a684baced75ea8291706b06\trefs/heads/gh-pages\n14432a28e180ec717933714aed7828fc7ed2fd29\trefs/heads/main\nb09d253a3747eceeb1048bb51b87999f4f769b86\trefs/heads/release-plz-2025-11-26T18-13-25Z\n6039f9d13db313f23b8eafac60d2fa7496a24eec\trefs/heads/test-ci\n9c4718e1ae055a4b9d222a2a79842ad188398ac1\trefs/heads/test-gh-actions\nb9d552f0018cf3cab0c3bb3ebf2f50b90b837ba6\trefs/heads/tmp-gha",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "git ls-remote (sslBackend=openssl + GIT_SSL_CAINFO)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "c251c769a1dd179b7a684baced75ea8291706b06\trefs/heads/gh-pages\n14432a28e180ec717933714aed7828fc7ed2fd29\trefs/heads/main\nb09d253a3747eceeb1048bb51b87999f4f769b86\trefs/heads/release-plz-2025-11-26T18-13-25Z\n6039f9d13db313f23b8eafac60d2fa7496a24eec\trefs/heads/test-ci\n9c4718e1ae055a4b9d222a2a79842ad188398ac1\trefs/heads/test-gh-actions\nb9d552f0018cf3cab0c3bb3ebf2f50b90b837ba6\trefs/heads/tmp-gha",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "git ls-remote (sslBackend=openssl + GIT_SSL_CAINFO)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "c251c769a1dd179b7a684baced75ea8291706b06\trefs/heads/gh-pages\n14432a28e180ec717933714aed7828fc7ed2fd29\trefs/heads/main\nb09d253a3747eceeb1048bb51b87999f4f769b86\trefs/heads/release-plz-2025-11-26T18-13-25Z\n6039f9d13db313f23b8eafac60d2fa7496a24eec\trefs/heads/test-ci\n9c4718e1ae055a4b9d222a2a79842ad188398ac1\trefs/heads/test-gh-actions\nb9d552f0018cf3cab0c3bb3ebf2f50b90b837ba6\trefs/heads/tmp-gha",
+      "timed_out": false
+    },
+    {
+      "arm": "user token",
+      "client": "python urllib (pypi.org)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "200",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token",
+      "client": "python urllib (pypi.org)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "200",
+      "timed_out": false
+    },
+    {
+      "arm": "restricted token + AppContainer(internetClient)",
+      "client": "python urllib (pypi.org)",
+      "exit_code_hex": "0x00000000",
+      "ok": true,
+      "start_error": null,
+      "stderr": "",
+      "stdout": "200",
+      "timed_out": false
+    }
+  ],
+  "spike": "N0a",
+  "token": "CreateRestrictedToken DISABLE_MAX_PRIVILEGE|LUA_TOKEN|WRITE_RESTRICTED; restricting SIDs = synthetic writer, Everyone, logon SID"
+}

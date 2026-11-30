@@ -848,6 +848,7 @@ async fn small_context_overflow_borrows_output_reserve_without_losing_constraint
         (11866, None, Some("unavailable")),
     ] {
         let scripted = Arc::new(ScriptedProvider::new(vec![ScriptedTurn::text("done")]));
+        let dir = tempfile::tempdir().unwrap();
         let engine = WorkerEngine::builder(Arc::new(Counted {
             inner: scripted.clone(),
             input,
@@ -856,7 +857,6 @@ async fn small_context_overflow_borrows_output_reserve_without_losing_constraint
         .build()
         .await
         .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         let session = engine
             .create_session(
                 AgentProfile::bundled("coding-basic").unwrap(),

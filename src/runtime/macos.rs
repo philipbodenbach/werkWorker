@@ -1171,6 +1171,9 @@ pub(super) async fn run(
         truncated: stdout_truncated || stderr_truncated,
         cancelled: report[0] == 1,
         timed_out: report[0] == 2,
+        observations: Default::default(),
+        network: None,
+        attachment_notes: Vec::new(),
     })
 }
 

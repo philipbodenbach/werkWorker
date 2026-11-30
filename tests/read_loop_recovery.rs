@@ -8,6 +8,9 @@ use werk_worker::{
     *,
 };
 
+#[path = "support/platform.rs"]
+mod platform;
+
 fn call(name: &str, arguments: Value) -> ScriptedTurn {
     ScriptedTurn::calls(
         "",
@@ -492,7 +495,7 @@ impl ModelProvider for ReasoningCounter {
 
 #[tokio::test]
 async fn compaction_preserves_edited_code_when_latest_reads_target_another_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let lines = [
         format!("const G = {{board: []}}; // {}\n", "state α ".repeat(90)),
         format!(
@@ -930,7 +933,7 @@ async fn read_recovery_supports_edit_and_verified_completion() {
                 call(
                     "process.run",
                     json!({
-                        "argv":["/bin/sh","-c","test \"$(cat game.txt)\" = two"],
+                        "argv":platform::file_equals("game.txt","two"),
                         "verification":{"kind":"behavior","criteria":["Final fixture content is two"],"paths":["game.txt"]}
                     }),
                 )
@@ -943,7 +946,7 @@ async fn read_recovery_supports_edit_and_verified_completion() {
             )))
         }
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     std::fs::write(dir.path().join("game.txt"), "one").unwrap();
     let provider = Arc::new(Recovering {
         requests: Default::default(),
@@ -1111,7 +1114,7 @@ fn edit(before: &str, after: &str) -> ScriptedTurn {
 }
 #[tokio::test]
 async fn read_recovery_keeps_reads_when_no_edit_or_check_is_requestable() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     std::fs::write(dir.path().join("game.txt"), "one").unwrap();
     let (engine, session, _) =
         fixture(vec![read("game.txt"), read("game.txt")], dir.path(), false).await;
@@ -1168,7 +1171,7 @@ async fn bounded_read_recovery_can_verify_without_forcing_an_edit() {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     std::fs::write(dir.path().join("game.txt"), "one").unwrap();
     // The model can switch to verification before exhausting recovery.
     let mut turns: Vec<_> = (0..5).map(|_| read("game.txt")).collect();
@@ -1176,7 +1179,7 @@ async fn bounded_read_recovery_can_verify_without_forcing_an_edit() {
         call(
             "process.run",
             json!({
-                "argv":["/bin/sh","-c","test \"$(cat game.txt)\" = one"],
+                "argv":platform::file_equals("game.txt","one"),
                 "verification":{"kind":"behavior","criteria":["Existing content is one"],"paths":["game.txt"]}
             }),
         ),
@@ -1427,7 +1430,7 @@ fn failing_check(n: usize) -> ScriptedTurn {
     call(
         "process.run",
         json!({
-            "argv":["/bin/sh","-c",format!("printf 'TypeError: g.board is undefined\\n' >&2; exit 1 # attempt {n}")],
+            "argv":platform::fail_with("TypeError: g.board is undefined", n),
             "verification":{"kind":"behavior","criteria":[format!("Check the state mismatch, attempt {n}")],"paths":["game.txt"]}
         }),
     )
@@ -1439,7 +1442,7 @@ async fn repeated_failure_survives_searches_new_reads_noop_edits_compaction_and_
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let content = "one\ntwo\nthree\nfour\nfive\nsix\n";
     std::fs::write(dir.path().join("game.txt"), content).unwrap();
     let mut turns = Vec::new();
@@ -1553,11 +1556,11 @@ async fn actual_file_change_rearms_failure_recovery() {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     std::fs::write(dir.path().join("game.txt"), "one").unwrap();
     let (engine,session,provider)=fixture(vec![
         failing_check(1),failing_check(2),edit("one","two"),failing_check(3),failing_check(4),
-        call("process.run",json!({"argv":["/bin/sh","-c","test \"$(cat game.txt)\" = two"],"verification":{"kind":"behavior","replaces":"$unresolved-check","criteria":["Corrected state"],"paths":["game.txt"]}})),
+        call("process.run",json!({"argv":platform::file_equals("game.txt","two"),"verification":{"kind":"behavior","replaces":"$unresolved-check","criteria":["Corrected state"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Verified the correction"),
     ],dir.path(),false).await;
     let run = session
@@ -1598,13 +1601,13 @@ async fn new_diagnostic_results_restore_reads_without_requiring_file_changes() {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     std::fs::write(dir.path().join("game.txt"), "one").unwrap();
     let mut turns = vec![read("game.txt"), read("game.txt")];
     for n in 1..=3 {
         turns.extend([
             call("process.run",json!({
-                "argv":["/bin/sh","-c",format!("printf 'Different diagnostic {n}\\n' >&2; exit 1")],
+                "argv":platform::fail_with(&format!("Different diagnostic {n}"), ""),
                 "verification":{"kind":"behavior","criteria":["Inspect the failure"],"paths":["game.txt"]}
             })),
             read("game.txt"),read("game.txt"),
@@ -1613,7 +1616,7 @@ async fn new_diagnostic_results_restore_reads_without_requiring_file_changes() {
     turns.extend([
         // A declared behavioral check can replace the failed check once it
         // succeeds; untyped legacy commands are diagnostic only.
-        call("process.run",json!({"argv":["/bin/sh","-c","test \"$(cat game.txt)\" = one"],"verification":{"kind":"behavior","replaces":"$unresolved-check","criteria":["Existing state is valid"],"paths":["game.txt"]}})),
+        call("process.run",json!({"argv":platform::file_equals("game.txt","one"),"verification":{"kind":"behavior","replaces":"$unresolved-check","criteria":["Existing state is valid"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Verified existing state"),
     ]);
     let (engine, session, _) = fixture(turns, dir.path(), false).await;
@@ -1671,16 +1674,16 @@ async fn fresh_repeated_reads_restore_content_then_recover_to_verified_completio
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let (engine,session,provider) = fixture(vec![
         call("files.write",json!({"path":"game.txt","content":"one"})),
         read("game.txt"), read("game.txt"),
         call("files.write",json!({"path":"game.txt","content":"overwrite"})),
         edit("one","two"),
         // Review the first recovery increment; its concrete failure permits repair.
-        call("process.run",json!({"argv":["/bin/sh","-c","test \"$(cat game.txt)\" = three"],"verification":{"kind":"behavior","criteria":["Final fixture content is three"],"paths":["game.txt"]}})),
+        call("process.run",json!({"argv":platform::file_equals("game.txt","three"),"verification":{"kind":"behavior","criteria":["Final fixture content is three"],"paths":["game.txt"]}})),
         read("game.txt"), read("game.txt"), edit("two","three"),
-        call("process.run",json!({"argv":["/bin/sh","-c","test \"$(cat game.txt)\" = three"],"verification":{"kind":"behavior","criteria":["Final fixture content is three"],"paths":["game.txt"]}})),
+        call("process.run",json!({"argv":platform::file_equals("game.txt","three"),"verification":{"kind":"behavior","criteria":["Final fixture content is three"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Verified final content"),
     ],dir.path(),false).await;
     let run = session

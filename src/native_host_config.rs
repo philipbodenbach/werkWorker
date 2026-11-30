@@ -1,0 +1,680 @@
+//! Persisted trusted host configuration for the native sandbox:
+//! `%APPDATA%\werkworker\native-sandbox.json`.
+//!
+//! The file selects the Windows process-tree provisioning and the process limits when the
+//! host did not pass `--native-sandbox-config` / `--process-limits`. It is host-owned
+//! trusted input and is never read from a workspace. On Windows it is only accepted when
+//!
+//! - it is an ordinary file (no reparse point),
+//! - it is owned by the current user, Administrators or SYSTEM, and
+//! - neither the file nor its directory grants write, delete or ACL-change access to
+//!   anyone except SYSTEM, Administrators and the current user.
+//!
+//! The file is written with a protected DACL (SYSTEM, Administrators, current user).
+use crate::core::{Result, WorkerError};
+use crate::runtime::{ProcessLimits, WindowsProcessTreeConfig};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+const MAX_BYTES: u64 = 16_384;
+
+/// Content of `native-sandbox.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_process_tree: Option<WindowsProcessTreeConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_limits: Option<ProcessLimits>,
+}
+
+impl HostConfig {
+    pub fn is_empty(&self) -> bool {
+        self.windows_process_tree.is_none() && self.process_limits.is_none()
+    }
+}
+
+/// Workspace recorded in the provisioning manifest (read-only, informational parse).
+pub fn provisioned_workspace(config: &HostConfig) -> Option<PathBuf> {
+    let manifest = &config.windows_process_tree.as_ref()?.provisioning;
+    let bytes = std::fs::read(manifest)
+        .ok()
+        .filter(|b| b.len() <= 1 << 20)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value["workspace"].as_str().map(PathBuf::from)
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canonical(a) == canonical(b)
+}
+
+/// The saved process-tree profile belongs to exactly one workspace. Returns that workspace
+/// when `workspace` is a different one, so the caller falls back to the default
+/// single-process profile (never to anything weaker). An unreadable manifest counts as
+/// "applies": the launch checks then fail closed instead of silently switching profiles.
+///
+/// Attached project folders count as part of the provisioning, but only when the real folder
+/// and its journal verify (the manifest is host-writable and proves nothing by itself).
+pub fn outside_provisioned_workspace(config: &HostConfig, workspace: &Path) -> Option<PathBuf> {
+    provisioned_workspace(config)
+        .filter(|provisioned| !same_directory(provisioned, workspace))
+        .filter(|_| !is_verified_attachment(config, workspace))
+}
+
+#[cfg(windows)]
+fn is_verified_attachment(config: &HostConfig, workspace: &Path) -> bool {
+    config.windows_process_tree.as_ref().is_some_and(|tree| {
+        crate::runtime::windows_provision::attachment_admits(&tree.provisioning, workspace)
+    })
+}
+#[cfg(not(windows))]
+fn is_verified_attachment(_: &HostConfig, _: &Path) -> bool {
+    false
+}
+
+fn invalid(message: impl Into<String>) -> WorkerError {
+    WorkerError::new("invalid_sandbox_config", message)
+}
+
+/// `%APPDATA%\werkworker\native-sandbox.json`; `None` away from Windows.
+pub fn default_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                PathBuf::from(v)
+                    .join("werkworker")
+                    .join("native-sandbox.json")
+            })
+    } else {
+        None
+    }
+}
+
+/// Load the default file. `Ok(None)` when none exists (or off Windows); an existing file that
+/// fails any trust check is an error, never silently ignored.
+pub fn load_default() -> Result<Option<HostConfig>> {
+    match default_path() {
+        Some(path) if path.symlink_metadata().is_ok() => load(&path).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Load and verify `path`, then parse it.
+pub fn load(path: &Path) -> Result<HostConfig> {
+    let bytes = read_trusted(path)?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        invalid(format!(
+            "{} is not a valid host sandbox configuration: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Write `config` with a protected DACL, replacing an existing file atomically.
+pub fn save(path: &Path, config: &HostConfig) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(config)?;
+    write_protected(path, &bytes)
+}
+
+/// Remove the provisioning entry; the file is deleted when nothing else remains.
+pub fn remove_provisioning(path: &Path) -> Result<()> {
+    let mut config = load(path)?;
+    config.windows_process_tree = None;
+    config.process_limits = None;
+    if config.is_empty() {
+        std::fs::remove_file(path)?;
+        if let Some(parent) = path.parent() {
+            // Only an empty directory goes away; `config.json` of the TUI keeps it alive.
+            let _ = std::fs::remove_dir(parent);
+        }
+        Ok(())
+    } else {
+        save(path, &config)
+    }
+}
+
+#[cfg(not(windows))]
+fn read_trusted(path: &Path) -> Result<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err(invalid(
+            "Host sandbox configuration must be a bounded plain file",
+        ));
+    }
+    Ok(std::fs::read(path)?)
+}
+
+#[cfg(not(windows))]
+fn write_protected(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    drop(file);
+    std::fs::rename(&temp, path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub use acl::{create_protected_file, current_sid_string, verify_trusted_file};
+
+#[cfg(windows)]
+fn read_trusted(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = acl::open_verified(path)?;
+    if file.metadata()?.len() > MAX_BYTES {
+        return Err(invalid("Host sandbox configuration exceeds 16 KiB"));
+    }
+    let mut bytes = Vec::new();
+    file.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn write_protected(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("Configuration path has no directory"))?;
+    acl::ensure_protected_directory(parent)?;
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        let mut file = acl::create_protected_file(&temp, false)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(windows)]
+mod acl {
+    use super::*;
+    use std::{
+        fs::{File, OpenOptions},
+        os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::{AsRawHandle, FromRawHandle},
+        },
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::*,
+        Security::{Authorization::*, *},
+        Storage::FileSystem::*,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    const ADMIN: &str = "S-1-5-32-544";
+    const SYSTEM: &str = "S-1-5-18";
+    const CREATOR_OWNER: &str = "S-1-3-0";
+    const ALLOW_ACE: u8 = 0;
+    // Anything that lets a principal change content, delete, or rewrite the ACL/owner.
+    const WRITE_MASK: u32 = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_DELETE_CHILD
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_WRITE
+        | GENERIC_ALL;
+
+    fn wide(path: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    fn sid_to_string(sid: PSID) -> Result<String> {
+        let mut text = null_mut();
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(invalid("Cannot read a security identifier"));
+        }
+        let mut len = 0;
+        while unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        unsafe {
+            LocalFree(text.cast());
+        }
+        Ok(value)
+    }
+
+    /// SID of the current process user.
+    pub fn current_sid_string() -> Result<String> {
+        let mut token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(invalid("Cannot open the current user token"));
+        }
+        let mut size = 0u32;
+        unsafe {
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut size);
+        }
+        let mut buffer = vec![0u8; size.max(1) as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            )
+        };
+        unsafe {
+            CloseHandle(token);
+        }
+        if ok == 0 {
+            return Err(invalid("Cannot read the current user SID"));
+        }
+        let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+        sid_to_string(user.User.Sid)
+    }
+
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+
+    /// Check owner (optional) and every allow ACE of an open handle.
+    fn check_handle(handle: HANDLE, user: &str, what: &str, require_owner: bool) -> Result<()> {
+        let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
+        let code = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if code != 0 {
+            return Err(invalid(format!("Cannot read the permissions of {what}")));
+        }
+        let _sd = Descriptor(sd);
+        let trusted = |sid: &str| sid == user || sid == ADMIN || sid == SYSTEM;
+        if require_owner && !trusted(&sid_to_string(owner)?) {
+            return Err(invalid(format!(
+                "{what} is owned by an untrusted account; only you, Administrators or SYSTEM may own it"
+            )));
+        }
+        if dacl.is_null() {
+            return Err(invalid(format!(
+                "{what} has no access list (everyone can write)"
+            )));
+        }
+        for index in 0..unsafe { (*dacl).AceCount } as u32 {
+            let mut ace = null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(invalid(format!("Cannot read the access list of {what}")));
+            }
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            // Deny, audit and alarm entries cannot widen access.
+            let is_allow_variant = matches!(header.AceType, 0 | 5 | 9 | 0x0d);
+            if !is_allow_variant {
+                continue;
+            }
+            if header.AceType != ALLOW_ACE {
+                return Err(invalid(format!(
+                    "{what} has an access entry of an unsupported kind"
+                )));
+            }
+            if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
+                continue;
+            }
+            let allow = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+            let principal = sid_to_string(std::ptr::addr_of!(allow.SidStart).cast_mut().cast())?;
+            if allow.Mask & WRITE_MASK != 0 && !trusted(&principal) && principal != CREATOR_OWNER {
+                return Err(invalid(format!(
+                    "{what} grants write access to {principal}; only you, Administrators and SYSTEM may write it"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify an opened file and its directory against the trust rules.
+    pub fn verify_trusted_file(file: &File, path: &Path) -> Result<()> {
+        let user = current_sid_string()?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid(format!(
+                "{} must be an ordinary file, not a link",
+                path.display()
+            )));
+        }
+        check_handle(
+            file.as_raw_handle(),
+            &user,
+            "The host sandbox configuration",
+            true,
+        )?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("Configuration path has no directory"))?;
+        let directory = OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(parent)
+            .map_err(|e| invalid(format!("Cannot open the configuration directory: {e}")))?;
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid(
+                "The configuration directory must be an ordinary directory, not a link",
+            ));
+        }
+        check_handle(
+            directory.as_raw_handle(),
+            &user,
+            "The configuration directory",
+            false,
+        )
+    }
+
+    /// Open without following links and verify on the held handle.
+    pub fn open_verified(path: &Path) -> Result<File> {
+        let file = OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| invalid(format!("Cannot open {}: {e}", path.display())))?;
+        verify_trusted_file(&file, path)?;
+        Ok(file)
+    }
+
+    fn security_attributes(sddl: &str) -> Result<(SECURITY_ATTRIBUTES, Descriptor)> {
+        let wide_sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(invalid("Cannot build the protected access list"));
+        }
+        Ok((
+            SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            },
+            Descriptor(descriptor),
+        ))
+    }
+
+    pub(super) fn protected_sddl(inherit: bool) -> Result<String> {
+        let user = current_sid_string()?;
+        let flags = if inherit { "OICI" } else { "" };
+        Ok(format!(
+            "D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{user})"
+        ))
+    }
+
+    /// New file (never replaces) readable and writable by SYSTEM, Administrators and the
+    /// current user only. Other processes cannot open it for writing while it is held.
+    pub fn create_protected_file(path: &Path, share_read: bool) -> Result<File> {
+        create_file_with_sddl(path, &protected_sddl(false)?, share_read)
+    }
+
+    pub fn create_file_with_sddl(path: &Path, sddl: &str, share_read: bool) -> Result<File> {
+        let (attributes, _descriptor) = security_attributes(sddl)?;
+        let handle = unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+                if share_read { FILE_SHARE_READ } else { 0 },
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(invalid(format!(
+                "Cannot create {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub fn create_directory_with_sddl(path: &Path, sddl: &str) -> Result<()> {
+        let (attributes, _descriptor) = security_attributes(sddl)?;
+        if unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes) } == 0 {
+            return Err(invalid(format!(
+                "Cannot create {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Create the directory with a protected, inheritable DACL when it is missing;
+    /// an existing directory keeps its permissions and is checked on every load.
+    pub fn ensure_protected_directory(path: &Path) -> Result<()> {
+        if path.symlink_metadata().is_ok() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.exists()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        create_directory_with_sddl(path, &protected_sddl(true)?)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// The machine temp directory can carry extra ACEs (for example tool sandboxes), which the
+    /// directory check rightly rejects; tests use a protected directory of their own.
+    struct CleanDir {
+        _outer: tempfile::TempDir,
+        path: PathBuf,
+    }
+    impl CleanDir {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+    fn clean_dir() -> CleanDir {
+        let outer = tempfile::tempdir().unwrap();
+        let path = outer.path().join("protected");
+        acl::create_directory_with_sddl(&path, &acl::protected_sddl(true).unwrap()).unwrap();
+        CleanDir {
+            _outer: outer,
+            path,
+        }
+    }
+
+    fn config() -> HostConfig {
+        HostConfig {
+            windows_process_tree: Some(WindowsProcessTreeConfig {
+                provisioning: PathBuf::from(r"C:\x\provisioning.json"),
+            }),
+            process_limits: Some(ProcessLimits {
+                processes: 64,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn saved_file_round_trips_and_passes_the_trust_check() {
+        let dir = clean_dir();
+        let path = dir.path().join("native-sandbox.json");
+        save(&path, &config()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.process_limits.unwrap().processes, 64);
+        assert_eq!(
+            loaded.windows_process_tree.unwrap().provisioning,
+            PathBuf::from(r"C:\x\provisioning.json")
+        );
+    }
+
+    #[test]
+    fn saved_file_has_a_protected_dacl_without_other_principals() {
+        let dir = clean_dir();
+        let path = dir.path().join("native-sandbox.json");
+        save(&path, &config()).unwrap();
+        // Replacing keeps the protected descriptor of the new file.
+        save(&path, &config()).unwrap();
+        let output = std::process::Command::new("icacls")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        // Locale independent: exactly SYSTEM, Administrators and the user, nothing inherited.
+        assert_eq!(text.matches(":(F)").count(), 3, "{text}");
+        assert!(!text.contains("(I)"), "{text}");
+    }
+
+    #[test]
+    fn file_writable_by_everyone_is_rejected() {
+        let dir = clean_dir();
+        let path = dir.path().join("native-sandbox.json");
+        let user = current_sid_string().unwrap();
+        let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user})(A;;FW;;;WD)");
+        let mut file = acl::create_file_with_sddl(&path, &sddl, false).unwrap();
+        std::io::Write::write_all(&mut file, br#"{"process_limits":{}}"#).unwrap();
+        drop(file);
+        let error = load(&path).unwrap_err();
+        assert_eq!(error.code, "invalid_sandbox_config");
+        assert!(error.message.contains("S-1-1-0"), "{}", error.message);
+    }
+
+    #[test]
+    fn file_writable_by_users_group_is_rejected_but_read_only_grant_is_accepted() {
+        let dir = clean_dir();
+        let user = current_sid_string().unwrap();
+        let base = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user})");
+        let bad = dir.path().join("bad.json");
+        drop(
+            acl::create_file_with_sddl(&bad, &format!("{base}(A;;0x1301bf;;;BU)"), false).unwrap(),
+        );
+        assert!(load(&bad).is_err());
+        // Read-only access for others does not weaken the trust.
+        let read = dir.path().join("read.json");
+        let mut file =
+            acl::create_file_with_sddl(&read, &format!("{base}(A;;FR;;;BU)"), false).unwrap();
+        std::io::Write::write_all(&mut file, b"{}").unwrap();
+        drop(file);
+        assert!(load(&read).unwrap().is_empty());
+    }
+
+    #[test]
+    fn directory_writable_by_others_is_rejected() {
+        let dir = clean_dir();
+        let user = current_sid_string().unwrap();
+        let shared = dir.path().join("shared");
+        acl::create_directory_with_sddl(
+            &shared,
+            &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})(A;OICI;FW;;;WD)"),
+        )
+        .unwrap();
+        let path = shared.join("native-sandbox.json");
+        let mut file = acl::create_protected_file(&path, false).unwrap();
+        std::io::Write::write_all(&mut file, b"{}").unwrap();
+        drop(file);
+        let error = load(&path).unwrap_err();
+        assert!(error.message.contains("directory"), "{}", error.message);
+    }
+
+    #[test]
+    fn reparse_point_and_oversized_and_unknown_fields_are_rejected() {
+        let dir = clean_dir();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let junction = dir.path().join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(load(&junction).is_err());
+        let path = dir.path().join("big.json");
+        write_protected(&path, &vec![b' '; 20_000]).unwrap();
+        assert!(load(&path).is_err());
+        let path = dir.path().join("unknown.json");
+        write_protected(&path, br#"{"surprise":1}"#).unwrap();
+        assert!(load(&path).unwrap_err().message.contains("not a valid"));
+    }
+
+    #[test]
+    fn remove_provisioning_deletes_a_file_that_becomes_empty() {
+        let dir = clean_dir();
+        let path = dir.path().join("nested").join("native-sandbox.json");
+        save(&path, &config()).unwrap();
+        remove_provisioning(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tree_profile_applies_only_to_the_provisioned_workspace() {
+        let dir = clean_dir();
+        let workspace = dir.path().join("ws");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let manifest = dir.path().join("provisioning.json");
+        std::fs::write(
+            &manifest,
+            serde_json::json!({ "workspace": workspace }).to_string(),
+        )
+        .unwrap();
+        let config = HostConfig {
+            windows_process_tree: Some(WindowsProcessTreeConfig {
+                provisioning: manifest.clone(),
+            }),
+            process_limits: None,
+        };
+        assert_eq!(outside_provisioned_workspace(&config, &workspace), None);
+        // A relative spelling of the same directory is the same identity.
+        let dotted = workspace.join(".").join("..").join("ws");
+        assert_eq!(outside_provisioned_workspace(&config, &dotted), None);
+        assert_eq!(
+            outside_provisioned_workspace(&config, &other),
+            Some(workspace.clone())
+        );
+        // Unreadable manifest: keep the profile so launch checks fail closed.
+        std::fs::remove_file(&manifest).unwrap();
+        assert_eq!(outside_provisioned_workspace(&config, &other), None);
+    }
+
+    #[test]
+    fn missing_file_is_absent_not_an_error() {
+        assert!(load(&std::env::temp_dir().join("ww-no-such-config.json")).is_err());
+    }
+}

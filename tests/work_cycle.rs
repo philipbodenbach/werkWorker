@@ -8,6 +8,9 @@ use werk_worker::{
     *,
 };
 
+#[path = "support/platform.rs"]
+mod platform;
+
 fn call(name: &str, arguments: Value) -> ScriptedTurn {
     ScriptedTurn::calls(
         "",
@@ -36,7 +39,7 @@ fn verify() -> ScriptedTurn {
     call(
         "process.run",
         json!({
-            "argv":["/bin/sh","-c", ". ./counter.sh; actual=$(increment 0); if [ \"$actual\" != 1 ]; then printf '%s\\n' 'increment(0) must be 1' >&2; exit 1; fi"],
+            "argv":platform::source_and_expect("counter.sh","increment","0","1","increment(0) must be 1"),
             "verification":{"kind":"behavior","criteria":["Public increment advances the count"],"paths":["counter.sh"]}
         }),
     )
@@ -121,7 +124,7 @@ async fn wandering_reads_are_redirected_then_real_review_and_repair_finish() {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let initial = "increment() { printf '%s\\n' \"$1\"; }\n";
     let repaired = "increment() { printf '%s\\n' \"$(($1 + 1))\"; }\n";
     let mut turns = vec![
@@ -136,7 +139,7 @@ async fn wandering_reads_are_redirected_then_real_review_and_repair_finish() {
     for n in 0..5 {
         turns.push(call(
             "process.run",
-            json!({"argv":["/bin/sh","-c",format!("cat counter.sh # inspection {n}")]}),
+            json!({"argv":platform::cat_labeled("counter.sh",&format!("inspection {n}"))}),
         ));
     }
     turns.extend([
@@ -250,13 +253,13 @@ async fn repair_cycle_bounds_changing_failures_but_allows_a_verified_correction(
         call(
             "process.run",
             json!({
-                "argv":["/bin/sh","-c",". ./counter.sh; actual=$(value); if [ \"$actual\" != good ]; then printf 'Expected good, got %s\\n' \"$actual\" >&2; exit 1; fi"],
+                "argv":platform::source_and_expect("counter.sh","value","","good","Expected good, got {}"),
                 "verification":{"kind":"behavior","criteria":["Public value returns good"],"paths":["counter.sh"]}
             }),
         )
     };
     for resolves in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = platform::workspace().await;
         let mut content = "value() { printf '%s' bad0; }\n".to_owned();
         let mut turns = vec![
             call(
@@ -330,11 +333,11 @@ async fn declared_syntax_and_inspection_remain_diagnostics_until_behavior_is_exe
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let (engine,session,_) = fixture(vec![
         call("files.write",json!({"path":"counter.sh","content":"increment() { printf '%s' 1; }\n"})),
-        call("process.run",json!({"argv":["/bin/sh","-c",". ./counter.sh"],"verification":{"kind":"syntax","criteria":["Definitions load"],"paths":["counter.sh"]}})),
-        call("process.run",json!({"argv":["/bin/sh","-c","printf 'inspected'"],"verification":{"kind":"inspection","criteria":["Diagnostics printed"],"paths":["counter.sh"]}})),
+        call("process.run",json!({"argv":platform::source_file("counter.sh"),"verification":{"kind":"syntax","criteria":["Definitions load"],"paths":["counter.sh"]}})),
+        call("process.run",json!({"argv":platform::print_plain("inspected"),"verification":{"kind":"inspection","criteria":["Diagnostics printed"],"paths":["counter.sh"]}})),
         verify(), ScriptedTurn::text("Verified increment(0)"),
     ],dir.path()).await;
     let run = session
@@ -494,7 +497,7 @@ async fn repeated_initial_reads_restore_context_without_forcing_analysis_to_edit
         return;
     }
     for implement in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = platform::workspace().await;
         let before =
             "# Public counter\nincrement() { printf '%s\\n' \"$1\"; }\n# End of implementation\n";
         let after = before.replace("\"$1\"", "\"$(($1 + 1))\"");
@@ -520,7 +523,7 @@ async fn repeated_initial_reads_restore_context_without_forcing_analysis_to_edit
             turns.extend([
                 call("files.edit", json!({"path":"counter.sh","expected_hash":hash(before),"old":before,"new":before})),
                 call("files.edit", json!({"path":"counter.sh","expected_hash":hash(before),"old":before,"new":after})),
-                call("process.run", json!({"argv":["/bin/sh","-n","counter.sh"],
+                call("process.run", json!({"argv":platform::syntax_check("counter.sh"),
                     "verification":{"kind":"behavior","criteria":["Syntax is valid"],"paths":["counter.sh"]}})),
                 verify(),
             ]);
@@ -633,7 +636,7 @@ async fn repeated_small_edits_cannot_postpone_a_behavioral_check() {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let initial = "increment() { printf '%s\\n' \"$1\"; }\n";
     let increment = "increment() { printf '%s\\n' \"$(($1 + 1))\"; }\n";
     let with_default = "increment() { printf '%s\\n' \"$((${1:-0} + 1))\"; }\n";
@@ -657,8 +660,8 @@ async fn repeated_small_edits_cannot_postpone_a_behavioral_check() {
     );
     turns.push(call("files.edit", json!({"path":"counter.sh","expected_hash":hash(with_default),"old":with_default,"new":final_code})));
     // Metadata cannot turn a successful source dump into a behavioral check.
-    turns.push(call("process.run", json!({"argv":["cat","counter.sh"],"verification":{"kind":"behavior","criteria":["Read the public increment function"],"paths":["counter.sh"]}})));
-    turns.push(call("process.run", json!({"argv":["/bin/sh","-n","counter.sh"],"verification":{"kind":"behavior","criteria":["Syntax is valid"],"paths":["counter.sh"]}})));
+    turns.push(call("process.run", json!({"argv":platform::cat("counter.sh"),"verification":{"kind":"behavior","criteria":["Read the public increment function"],"paths":["counter.sh"]}})));
+    turns.push(call("process.run", json!({"argv":platform::syntax_check("counter.sh"),"verification":{"kind":"behavior","criteria":["Syntax is valid"],"paths":["counter.sh"]}})));
     turns.push(ScriptedTurn::text("The source was read successfully; done"));
     turns.extend([verify(), ScriptedTurn::text("Implemented and verified")]);
     let (engine, session, provider) = fixture(turns, dir.path()).await;
@@ -836,7 +839,7 @@ async fn unknown_context_limit_recovers_once_from_checkpoint_with_smaller_input(
         return;
     }
     for reject_again in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = platform::workspace().await;
         let mut turns = vec![call(
             "files.write",
             json!({"path":"counter.sh","content":"increment() { printf '%s\\n' \"$(($1 + 1))\"; }\n"}),
@@ -910,7 +913,7 @@ async fn failed_review_bounds_investigation_then_repairs_and_finishes() {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let initial = "increment() { printf '%s\\n' \"$1\"; }\n";
     let repaired = "increment() { printf '%s\\n' \"$(($1 + 1))\"; }\n";
     let (engine, session, provider) = fixture(vec![
@@ -1017,7 +1020,7 @@ async fn passing_receipt_without_recovery_action_does_not_reopen_exploration() {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let initial = "increment() { printf '%s\\n' \"$1\"; }\n";
     let repaired = "increment() { printf '%s\\n' \"$(($1 + 1))\"; }\n";
     let mut turns = vec![call(
@@ -1027,7 +1030,7 @@ async fn passing_receipt_without_recovery_action_does_not_reopen_exploration() {
     turns.extend((0..4).map(|_| call("files.read", json!({"path":"counter.sh"}))));
     turns.extend([
         // A generic process can exit zero without establishing the task's behavior.
-        call("process.run", json!({"argv":["/bin/sh","-c","printf 'looked at the source\\n'"],"verification":{"kind":"behavior","criteria":["Claimed check"],"paths":["counter.sh"]}})),
+        call("process.run", json!({"argv":platform::print("looked at the source"),"verification":{"kind":"behavior","criteria":["Claimed check"],"paths":["counter.sh"]}})),
         call("files.edit", json!({"path":"counter.sh","expected_hash":hash(initial),"old":initial,"new":repaired})),
         verify(), ScriptedTurn::text("Increment verified"),
     ]);
@@ -1058,7 +1061,7 @@ async fn recovery_can_replace_a_complete_version_without_copying_the_old_anchor(
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let initial = "increment() { printf '%s\\n' \"$1\"; }\n";
     let repaired = "increment() { printf '%s\\n' \"$(($1 + 1))\"; }\n";
     let mut turns = vec![call(

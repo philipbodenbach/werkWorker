@@ -1,3 +1,6 @@
+#[path = "support/platform.rs"]
+mod platform;
+
 #[path = "support/prefill.rs"]
 mod prefill;
 use async_trait::async_trait;
@@ -935,7 +938,10 @@ impl ModelProvider for PollingProvider {
             .find(|m| m.role == Role::Tool)
             .map(|m| serde_json::from_str::<ToolResult>(&m.content).unwrap());
         let mut turn = match result {
-            None => call("process.start", json!({"argv":["/bin/sleep","0.2"]})),
+            None => call(
+                "process.start",
+                json!({"argv":platform::sleep_program("0.2")}),
+            ),
             Some(result) if result.data["status"] == "finished" => {
                 ScriptedTurn::text("Job finished")
             }
@@ -958,7 +964,7 @@ async fn active_owned_job_polling_does_not_require_workspace_writes() {
         eprintln!("SKIP real sandbox: {error}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::workspace().await;
     let engine = WorkerEngine::builder(Arc::new(PollingProvider))
         .harness(HarnessConfig::minimal())
         .build()

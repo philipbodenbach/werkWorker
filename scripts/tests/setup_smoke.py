@@ -63,12 +63,12 @@ class Handler(BaseHTTPRequestHandler):
         routes = {
             '/werk/v1/info': {'service': 'werk1112', 'protocol': {'major': 1, 'minor': 0}, 'active_backend': 'fixture'},
             '/werk/v1/capabilities': {'capabilities': [
+                {'id': 'api.models.list', 'status': 'supported', 'detail': 'fixture', 'operations': ['list']},
+                {'id': 'api.chat.completions', 'status': 'supported', 'detail': 'fixture', 'operations': ['complete', 'stream']},
                 {'id':'api.chat.reasoning','status':'supported','detail':'fixture','operations':['profile','tiers']},
                 {'id': 'runtime.state.persistence', 'status': 'unsupported',
                  'detail': 'fixture backend does not expose this operation'}]},
-            '/v1/capabilities': {'models': [{'id': 'fixture-model', 'available_tasks': ['text_generation']}]},
-            '/v1/models': {'data': [{'id': 'fixture-model'}]},
-            '/v1/parameters?task=text-generation': {'parameters': []},
+            '/werk/v1/models': {'data': [{'id': 'fixture-model'}]},
         }
         if self.path in routes:
             self.respond(routes[self.path], control=self.path.startswith('/werk/'))
@@ -76,6 +76,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond({}, 404)
 
     def do_POST(self):
+        assert self.headers.get('X-Werk-Protocol-Version') == '1.0'
+        assert self.path == '/werk/v1/chat/completions'
         assert self.headers.get('Authorization') == 'Bearer ' + KEY
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         requests.append(body)
@@ -89,10 +91,10 @@ class Handler(BaseHTTPRequestHandler):
                    and source.get('text') == 'fixture project instruction'
                    for source in sources) == 1
         if not any(m['role'] == 'tool' for m in body['messages']):
-            self.respond({'choices': [{'message': {'role': 'assistant', 'content': 'Read approved fixture', 'tool_calls': [{'id': 'read1', 'type': 'function', 'function': {'name': 'files.read', 'arguments': json.dumps({'path': 'notes.md'})}}]}, 'finish_reason': 'tool_calls'}]})
+            self.respond({'choices': [{'message': {'role': 'assistant', 'content': 'Read approved fixture', 'tool_calls': [{'id': 'read1', 'type': 'function', 'function': {'name': 'files.read', 'arguments': json.dumps({'path': 'notes.md'})}}]}, 'finish_reason': 'tool_calls'}]}, control=True)
             return
         assert 'notes fixture content' in json.dumps(body)
-        self.respond({'choices': [{'message': {'role': 'assistant', 'content': 'Setup connected successfully'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 4}})
+        self.respond({'choices': [{'message': {'role': 'assistant', 'content': 'Setup connected successfully'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 4}}, control=True)
 
 binary = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
@@ -306,10 +308,36 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         wait_for('********')
         send('\x11')
         assert exited() == 0
+        # A pasted or file-based key authorizes only its live connection, so
+        # history reopened by a later process must be bound to a stable
+        # credential reference. Create the conversation that the restart below
+        # resumes through an environment reference, as documented for hosts.
+        with closing(sqlite3.connect(root / 'state.sqlite')) as db:
+            earlier_ids = {json.loads(row[0])['id'] for row in db.execute('SELECT data FROM sessions')}
+        screen = Screen()
+        proc = start('--setup')
+        wait_for('Choose how to connect')
+        send('\r')
+        wait_for(origin)
+        send('\t\x1b[C\t\x15WW_SETUP_FIXTURE_KEY\t\r')
+        wait_for('Model and agent settings')
+        wait_for('fixture-model')
+        wait_for('Reasoning effort: Server default')
+        send('\t' * 10 + '\r')
+        wait_for('Ready')
+        send('Hello from configured TUI\r')
+        wait_for('Approval')
+        send('\x19')
+        wait_for('Setup connected successfully')
+        wait_for('Completed')
+        assert len(requests) == 4
+        send('\x11')
+        assert exited() == 0
         # Ordinary restart offers the remembered service and durable root chats.
         with closing(sqlite3.connect(root / 'state.sqlite')) as db:
             old_sessions = [json.loads(row[0]) for row in db.execute('SELECT data FROM sessions')]
-        original = next(data for data in old_sessions if data['runs'])
+        original = next(data for data in old_sessions
+                        if data['runs'] and data['id'] not in earlier_ids)
         # Project connection defaults can be incomplete; Continue must retain the
         # effective capability choices validated during the successful setup.
         defaults = json.loads(local_connection.read_text())
@@ -326,7 +354,7 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         wait_for('Continue previous')
         wait_for('Connect new')
         wait_for('Reasoning effort: Server default')
-        assert len(requests) == 2
+        assert len(requests) == 4
         send('\r')
         wait_for('New / Previous sessions')
         wait_for('Hello from configured TUI')
@@ -339,12 +367,12 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         send('\x1b[B\r')
         wait_for('Opened saved session')
         wait_for('Setup connected successfully')
-        assert len(requests) == 2, 'Opening completed history must not repeat inference or tools'
+        assert len(requests) == 4, 'Opening completed history must not repeat inference or tools'
         send('Follow up in the original conversation\r')
         deadline = time.monotonic() + 15
-        while len(requests) < 3 and time.monotonic() < deadline:
+        while len(requests) < 5 and time.monotonic() < deadline:
             time.sleep(.05)
-        assert len(requests) == 3
+        assert len(requests) == 5
         assert 'reasoning_effort' not in requests[-1]
         assert requests[-1]['werk']['reasoning']['tier'] == 'default'
         assert any(m['role'] == 'user' and m['content'] == 'Hello from configured TUI'
@@ -377,7 +405,7 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         send('\x11')
         assert exited() == 0
         assert termios.tcgetattr(slave) == before
-        assert len(requests) == 3
+        assert len(requests) == 5
         # --session alone opens a completed conversation without requiring a run ID.
         screen = Screen()
         proc = start('tui', '--session', original['id'])
@@ -412,7 +440,7 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         wait_for('Opened saved session')
         send('Do not start another run over unresolved tools\r')
         wait_for('Resume the interrupted run via /sessions')
-        assert len(requests) == 4
+        assert len(requests) == 6
         send('\x15/sessions\r')
         wait_for('New / Previous sessions')
         send('\x1b[B\r')
@@ -420,7 +448,7 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         send('\r')
         wait_for('Approval ·')
         wait_for('Allow once')
-        assert len(requests) == 4, 'Resume must not replay the already committed model tool call'
+        assert len(requests) == 6, 'Resume must not replay the already committed model tool call'
         send('\x19')
         wait_for('Setup connected successfully')
         wait_for('Completed')
@@ -433,7 +461,7 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         recovered_run = recovered['runs'][0]
         assert recovered_run['id'] == pending_run['id'] and recovered_run['status'] == 'completed'
         assert [i['approval']['request_id'] for i in recovered_run['invocations'] if i.get('approval')] == [request_id]
-        assert len(requests) == 5
+        assert len(requests) == 7
         assert termios.tcgetattr(slave) == before
         # Editing project preferences must take effect even through Continue
         # previous, while preserving verified capabilities and local credentials.
@@ -455,7 +483,7 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         wait_for('Completed')
         send('\x11')
         assert exited() == 0
-        assert len(requests) == 7
+        assert len(requests) == 9
         assert all(body['model'] == expected_model
                    and body['max_completion_tokens'] == expected_output
                    and body['werk']['reasoning']['tier'] == 'low'
@@ -474,7 +502,7 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         proc = start()
         wait_for('Continue previous')
         send('\r')
-        wait_for('Connection failed')
+        wait_for('Model provider problem (provider_unavailable)')
         wait_for('Connect new')
         send('\x1b[B\r')
         wait_for('Choose how to connect')
@@ -505,7 +533,7 @@ with tempfile.TemporaryDirectory(prefix='ww-setup-test-') as temp:
         assert len(remembered) == 1
         assert all(KEY not in p.read_text() and p.stat().st_mode & 0o777 == 0o600 for p in remembered)
         assert '/v1/capabilities' not in discovery_requests
-        assert not any(path.startswith('/v1/parameters') for path in discovery_requests)
+        assert all(path.startswith('/werk/v1/') for path in discovery_requests)
         print('PASS: fast discovery omits global backend probes; 20 immediate chat/setup/connection transitions retain keyboard input.')
         print('PASS: remembered connection and capabilities, workspace-filtered sessions, same-session follow-up with model history, --session without run-id, interrupted approval recovery, retry/connect-new after failure; no replay or leaked credentials.')
         print('PASS: PTY setup, reasoning selection and actual request forwarding, global/project persistence and explicit server default on reconnect, masked key paste, auth retry, budgets, authenticated chat and approval, saved configs (0600), project rules and permission separation, environment reference and terminal restoration.')

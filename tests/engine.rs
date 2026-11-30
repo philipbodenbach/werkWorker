@@ -991,3 +991,46 @@ async fn paused_event_subscriber_in_select_cannot_hold_session_lock() {
         drop(events);
     }
 }
+
+/// A provider that panics inside the session actor must surface as an error from
+/// `RunHandle::wait`, not leave the caller polling a run that can never end.
+#[tokio::test]
+async fn actor_panic_ends_wait_with_an_error_instead_of_hanging() {
+    struct PanickingProvider;
+    #[async_trait::async_trait]
+    impl ModelProvider for PanickingProvider {
+        fn identity(&self) -> String {
+            "panicking-fixture".into()
+        }
+        fn capabilities(&self) -> ModelCapabilities {
+            ModelCapabilities::default()
+        }
+        async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+            panic!("synthetic provider failure");
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let engine = WorkerEngine::builder(Arc::new(PanickingProvider))
+        .build()
+        .await
+        .unwrap();
+    let session = engine
+        .create_session(profile(&[]), dir.path(), HostPolicy::default(), Value::Null)
+        .await
+        .unwrap();
+    let run = session
+        .submit("work", "c", Limits::default(), None)
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), run.wait())
+        .await
+        .expect("wait must not hang after an actor panic")
+        .unwrap_err();
+    assert_eq!(error.code, "actor_failed");
+    assert!(error.message.contains("synthetic provider failure"));
+    // Shutdown still reports the failed actor.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), engine.close())
+        .await
+        .expect("close must not hang after an actor panic");
+    assert_eq!(closed.unwrap_err().code, "cleanup_failed");
+}

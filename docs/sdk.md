@@ -81,14 +81,23 @@ unavailable. Check `available`, `probe_verified` and `verified` for each entry;
 `Ok(report)` alone no longer means processes are usable. Call
 `Sandbox::require_process_backend().await` for that gate. Browser probes are
 separate from Doctor's process startup probe.
+Doctor probes inside a scratch folder `werk_doctor_*` of the OS temporary directory and
+always removes it again, also after a failed probe or a dropped future. The report's
+`cleanup` entry is `{"removed":true}`, or `{"removed":false,"path":...,"error":...,"hint":...}`
+when the folder could not be removed (then `ww tmp purge` lists and deletes it).
 
 Windows hosts explicitly call `Sandbox::create_native_workspace(path).await`
 for a new empty directory, then populate it. Its LPAC backend explicitly denies
 child creation and enforces a Job process cap of one. After all engines/jobs are closed,
 `remove_native_workspace_profiles(&workspace)` removes its AppContainer profiles.
+The optional Windows coding profile uses
+`NativeSandboxConfig.windows_process_tree = Some(WindowsProcessTreeConfig {
+provisioning: manifest_path })` and a separately provisioned dedicated account.
+It is disabled by default, requires workspace write authority, and refuses
+missing or changed provisioning. See [setup and native acceptance](windows-process-tree-provisioning.md).
 macOS's constrained mode requires explicit
 `NativeSandboxConfig { macos_path_based_workspace: true,
-macos_system_task_access: true }`. Both options default to false. Existing hosts
+macos_system_task_access: true, ..Default::default() }`. Both options default to false. Existing hosts
 that selected only path-based workspaces must explicitly accept the new
 authenticated system task-access exception before processes can launch. The
 exception retains a readable, usable `com.apple.taskgated` send right; the

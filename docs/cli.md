@@ -167,9 +167,9 @@ Commands:
   create-workspace           Create a NEW dedicated Windows AppContainer workspace (never adopt an existing directory)
   remove-workspace-profiles  Remove dedicated Windows AppContainer profile storage after all workspace engines have closed; also restores the workspace ACL and integrity label that `create-workspace` set when they are unchanged
   list                       List LPAC AppContainer profiles and the process-tree provisioning (read-only)
-  setup                      Windows: guided one-time setup of the process sandbox (one administrator prompt)
-  remove                     Windows: remove the process sandbox set up by `ww sandbox setup`
-  status                     Windows: show whether the process sandbox is set up and usable (read-only)
+  setup                      Windows: guided one-time setup of the process sandbox (one administrator prompt); Linux: select the process-tree profile
+  remove                     Windows or Linux: remove the process sandbox set up by `ww sandbox setup`
+  status                     Windows or Linux: show whether the process sandbox is set up and usable (read-only)
   attach                     Windows: use an existing project folder as a sandbox workspace (adds permissions; one administrator prompt)
   detach                     Windows: restore an attached project folder's original permissions (one administrator prompt)
   fetch                      Windows: load the project's dependencies into the sandbox's offline cargo cache (runs `cargo fetch --locked` outside the sandbox; copies only manifests; no project code runs)
@@ -346,6 +346,31 @@ workspace the default single-process profile stays active (doctor says so and ho
 the tree profile). The flags still override it. It is trusted host input: the file and its
 folder must grant write access only to the current user, Administrators and SYSTEM, and
 a link in its place is rejected.
+
+### sandbox setup, remove and status (Linux)
+
+```text
+ww sandbox setup  [--toolchain DIR] [--yes] [--dry-run [--json]]
+ww sandbox remove [--yes] [--dry-run] [--json]
+ww sandbox status [--json]
+```
+
+On Linux these commands manage the opt-in process-tree profile (backend `bubblewrap-tree`: a
+bubblewrap sandbox in a per-job systemd user scope with cgroup v2 limits and a read-only Rust
+toolchain). The only persisted state is the entry `linux_process_tree.toolchain` in
+`$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/werkworker/native-sandbox.json`).
+
+`setup` checks the toolchain (`bin/cargo` and `bin/rustc`, owned by you or root, not writable by
+others) and the systemd user session, saves the entry and runs the doctor probe as a self-check.
+`--toolchain` names the directory; without it the rustup default toolchain is proposed (read from
+`$RUSTUP_HOME` or `~/.rustup`, rustup is not run) and saved only with `--yes`. If the file has no process limits, setup writes
+coding limits (300 s, 8 GiB for the whole tree, 600 s CPU, 512 tasks); existing limits are kept
+untouched. If `~/.config/werkworker` is yours and writable by group or others (umask 002), setup
+removes those bits so the file is trusted, and reports it (also with `--dry-run`); a folder that is
+not yours is never changed. `remove` deletes the entry (and the file and folder when nothing else
+remains); saved process limits are removed only when they are exactly the ones setup wrote. `status` shows the profile, the toolchain and the session
+check. Job scopes are transient, so nothing else is persisted. Details:
+[Linux process-tree profile](linux-process-tree.md).
 
 ### sandbox doctor
 

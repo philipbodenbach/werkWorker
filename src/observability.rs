@@ -66,6 +66,7 @@ const BACKENDS: &[&str] = &[
     "windows-account-job-tree",
     "windows-lpac-job",
     "bubblewrap",
+    "bubblewrap-tree",
     "seatbelt-single-process",
 ];
 const EXIT_CLASSES: &[&str] = &["zero", "nonzero", "timeout", "cancelled", "start_failed"];
@@ -965,6 +966,24 @@ pub(crate) mod tests {
         }
         assert_eq!(assembler.metadata["werk_request_id"], "req_1");
         assert_eq!(assembler.metadata["werk"]["timings"]["total_seconds"], 1.5);
+    }
+
+    #[test]
+    fn the_linux_tree_backend_is_a_known_label() {
+        assert_eq!(backend_label("bubblewrap-tree"), "bubblewrap-tree");
+        assert_eq!(backend_label("bubblewrap"), "bubblewrap");
+        assert_eq!(backend_label("made-up"), "other");
+        let out = ProcessOutput {
+            observations: crate::runtime::ProcessObservations {
+                total_processes: Some(7),
+                limit: Some("memory"),
+            },
+            ..output(Some(137), false, false, false)
+        };
+        let receipt = receipt_for_output("bubblewrap-tree", 9, &out);
+        assert_eq!(receipt["backend"], "bubblewrap-tree");
+        assert_eq!(receipt["limit"], "memory");
+        assert_eq!(receipt["total_processes"], 7);
     }
 
     #[test]

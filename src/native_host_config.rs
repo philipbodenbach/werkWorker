@@ -1,9 +1,13 @@
 //! Persisted trusted host configuration for the native sandbox:
-//! `%APPDATA%\werkworker\native-sandbox.json`.
+//! `%APPDATA%\werkworker\native-sandbox.json` on Windows and
+//! `$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/werkworker/...`) on Linux.
 //!
-//! The file selects the Windows process-tree provisioning and the process limits when the
-//! host did not pass `--native-sandbox-config` / `--process-limits`. It is host-owned
-//! trusted input and is never read from a workspace. On Windows it is only accepted when
+//! The file selects the Windows process-tree provisioning or the Linux process-tree
+//! toolchain and the process limits when the host did not pass `--native-sandbox-config` /
+//! `--process-limits`. It is host-owned trusted input and is never read from a workspace.
+//! On Linux it is only accepted when it is a plain file (never a symlink) owned by the
+//! current user or root and neither it nor its directory is writable by group or others.
+//! On Windows it is only accepted when
 //!
 //! - it is an ordinary file (no reparse point),
 //! - it is owned by the current user, Administrators or SYSTEM, and
@@ -12,7 +16,7 @@
 //!
 //! The file is written with a protected DACL (SYSTEM, Administrators, current user).
 use crate::core::{Result, WorkerError};
-use crate::runtime::{ProcessLimits, WindowsProcessTreeConfig};
+use crate::runtime::{LinuxProcessTreeConfig, ProcessLimits, WindowsProcessTreeConfig};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -25,12 +29,16 @@ pub struct HostConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_process_tree: Option<WindowsProcessTreeConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_process_tree: Option<LinuxProcessTreeConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub process_limits: Option<ProcessLimits>,
 }
 
 impl HostConfig {
     pub fn is_empty(&self) -> bool {
-        self.windows_process_tree.is_none() && self.process_limits.is_none()
+        self.windows_process_tree.is_none()
+            && self.linux_process_tree.is_none()
+            && self.process_limits.is_none()
     }
 }
 
@@ -77,22 +85,43 @@ fn invalid(message: impl Into<String>) -> WorkerError {
     WorkerError::new("invalid_sandbox_config", message)
 }
 
-/// `%APPDATA%\werkworker\native-sandbox.json`; `None` away from Windows.
-pub fn default_path() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(|v| {
-                PathBuf::from(v)
-                    .join("werkworker")
-                    .join("native-sandbox.json")
-            })
+/// Per-user configuration root: `%APPDATA%` on Windows, else `$XDG_CONFIG_HOME` or
+/// `$HOME/.config`. The `werkworker` folder below it holds `config.json` and the host file.
+pub fn user_config_root() -> Option<PathBuf> {
+    config_root_from(
+        cfg!(windows),
+        std::env::var_os("APPDATA"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn config_root_from(
+    windows: bool,
+    appdata: Option<std::ffi::OsString>,
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if windows {
+        appdata.map(PathBuf::from)
     } else {
-        None
+        xdg.map(PathBuf::from)
+            .or_else(|| home.map(|home| PathBuf::from(home).join(".config")))
     }
 }
 
-/// Load the default file. `Ok(None)` when none exists (or off Windows); an existing file that
+/// `%APPDATA%\werkworker\native-sandbox.json` on Windows and
+/// `$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/...`) on Linux;
+/// `None` on macOS and other systems.
+pub fn default_path() -> Option<PathBuf> {
+    if !cfg!(any(windows, target_os = "linux")) {
+        return None;
+    }
+    let root = user_config_root().filter(|root| !root.as_os_str().is_empty())?;
+    Some(root.join("werkworker").join("native-sandbox.json"))
+}
+
+/// Load the default file. `Ok(None)` when none exists (or on macOS); an existing file that
 /// fails any trust check is an error, never silently ignored.
 pub fn load_default() -> Result<Option<HostConfig>> {
     match default_path() {
@@ -123,6 +152,31 @@ pub fn remove_provisioning(path: &Path) -> Result<()> {
     let mut config = load(path)?;
     config.windows_process_tree = None;
     config.process_limits = None;
+    finish_removal(path, config)
+}
+
+/// Whether two limit sets are identical (compared by their serialized form).
+pub fn same_limits(a: &ProcessLimits, b: &ProcessLimits) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+/// Remove the Linux process-tree entry; the file and its then empty directory are deleted
+/// when nothing else remains. Saved `process_limits` are removed only when they are exactly
+/// `written_by_setup` (what `ww sandbox setup` wrote); limits the user chose stay.
+pub fn remove_linux_process_tree(path: &Path, written_by_setup: &ProcessLimits) -> Result<()> {
+    let mut config = load(path)?;
+    config.linux_process_tree = None;
+    if config
+        .process_limits
+        .as_ref()
+        .is_some_and(|limits| same_limits(limits, written_by_setup))
+    {
+        config.process_limits = None;
+    }
+    finish_removal(path, config)
+}
+
+fn finish_removal(path: &Path, config: HostConfig) -> Result<()> {
     if config.is_empty() {
         std::fs::remove_file(path)?;
         if let Some(parent) = path.parent() {
@@ -135,7 +189,65 @@ pub fn remove_provisioning(path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(not(windows))]
+/// Owner is the current user or root, and group and others cannot write.
+#[cfg(unix)]
+fn trusted_mode(owner: u32, mode: u32, euid: u32) -> bool {
+    (owner == euid || owner == 0) && mode & 0o022 == 0
+}
+
+#[cfg(unix)]
+fn read_trusted(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let untrusted = |what: &str| {
+        invalid(format!(
+            "{} {what}; it must be owned by this user or root and not writable by group or others",
+            path.display()
+        ))
+    };
+    // Never follow a link: the file is opened with O_NOFOLLOW and checked by descriptor, so
+    // nothing can be swapped between the check and the read.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| {
+            invalid(format!(
+                "{} cannot be opened as a plain file (links are refused)",
+                path.display()
+            ))
+        })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err(invalid(
+            "Host sandbox configuration must be a bounded plain file",
+        ));
+    }
+    if !trusted_mode(metadata.uid(), metadata.mode(), euid) {
+        return Err(untrusted("is not trusted"));
+    }
+    if let Some(parent) = path.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let directory = std::fs::metadata(parent)?;
+        if !trusted_mode(directory.uid(), directory.mode(), euid) {
+            return Err(untrusted("lies in a directory that is not trusted"));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid("Host sandbox configuration exceeds 16 KiB"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_trusted(path: &Path) -> Result<Vec<u8>> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > MAX_BYTES {
@@ -148,9 +260,14 @@ fn read_trusted(path: &Path) -> Result<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn write_protected(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        // A new folder is private, so the file passes the trust check on the next read even
+        // under a group-writable umask.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
     }
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut file = std::fs::OpenOptions::new()
@@ -526,6 +643,7 @@ mod tests {
                 processes: 64,
                 ..Default::default()
             }),
+            ..Default::default()
         }
     }
 
@@ -659,6 +777,7 @@ mod tests {
                 provisioning: manifest.clone(),
             }),
             process_limits: None,
+            ..Default::default()
         };
         assert_eq!(outside_provisioned_workspace(&config, &workspace), None);
         // A relative spelling of the same directory is the same identity.
@@ -676,5 +795,169 @@ mod tests {
     #[test]
     fn missing_file_is_absent_not_an_error() {
         assert!(load(&std::env::temp_dir().join("ww-no-such-config.json")).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn linux_config() -> HostConfig {
+        HostConfig {
+            linux_process_tree: Some(LinuxProcessTreeConfig {
+                toolchain: PathBuf::from("/home/u/.rustup/toolchains/stable"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_config_root_follows_xdg_then_home_and_appdata_on_windows() {
+        let os = |text: &str| Some(std::ffi::OsString::from(text));
+        assert_eq!(
+            config_root_from(false, os("A"), os("/x"), os("/h")),
+            Some(PathBuf::from("/x"))
+        );
+        assert_eq!(
+            config_root_from(false, os("A"), None, os("/h")),
+            Some(PathBuf::from("/h/.config"))
+        );
+        assert_eq!(config_root_from(false, None, None, None), None);
+        assert_eq!(
+            config_root_from(true, os("appdata"), os("/x"), os("/h")),
+            Some(PathBuf::from("appdata"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_default_path_sits_next_to_the_settings_file() {
+        if let Some(path) = default_path() {
+            assert!(path.ends_with("werkworker/native-sandbox.json"));
+        }
+    }
+
+    #[test]
+    fn a_saved_linux_profile_round_trips_and_is_trusted() {
+        let dir = private_dir();
+        let path = dir.path().join("werkworker").join("native-sandbox.json");
+        save(&path, &linux_config()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.linux_process_tree.unwrap().toolchain,
+            Path::new("/home/u/.rustup/toolchains/stable")
+        );
+        assert!(loaded.windows_process_tree.is_none());
+        // The created folder is private as well, whatever the umask.
+        let folder = std::fs::metadata(path.parent().unwrap()).unwrap();
+        assert_eq!(folder.permissions().mode() & 0o022, 0);
+    }
+
+    #[test]
+    fn unknown_fields_and_the_test_hook_are_rejected() {
+        let dir = private_dir();
+        let path = dir.path().join("native-sandbox.json");
+        for bad in [
+            r#"{"linux_process_tree":{"toolchain":"/x","runtime_dir":"/tmp"}}"#,
+            r#"{"linux_process_tree":{"toolchain":"/x"},"other":1}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                load(&path).unwrap_err().code,
+                "invalid_sandbox_config",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn untrusted_files_are_refused() {
+        let dir = private_dir();
+        let path = dir.path().join("native-sandbox.json");
+        save(&path, &linux_config()).unwrap();
+        load(&path).unwrap();
+        // Group or other write bit on the file.
+        for mode in [0o620, 0o602] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(load(&path).unwrap_err().code, "invalid_sandbox_config");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Group or other write bit on the directory.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(load(&path).unwrap_err().code, "invalid_sandbox_config");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A symlink to a perfectly good file is refused (O_NOFOLLOW).
+        let link = dir.path().join("link.json");
+        symlink(&path, &link).unwrap();
+        assert_eq!(load(&link).unwrap_err().code, "invalid_sandbox_config");
+        // A directory is not a configuration file.
+        assert!(load(dir.path()).is_err());
+        // Too large.
+        std::fs::write(&path, vec![b' '; (MAX_BYTES + 1) as usize]).unwrap();
+        assert_eq!(load(&path).unwrap_err().code, "invalid_sandbox_config");
+        // Gone.
+        std::fs::remove_file(&path).unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn removing_the_linux_entry_deletes_the_file_and_the_empty_folder() {
+        let dir = private_dir();
+        let folder = dir.path().join("werkworker");
+        let path = folder.join("native-sandbox.json");
+        let setup_limits = ProcessLimits {
+            processes: 512,
+            ..Default::default()
+        };
+        save(&path, &linux_config()).unwrap();
+        assert!(!load(&path).unwrap().is_empty());
+        remove_linux_process_tree(&path, &setup_limits).unwrap();
+        assert!(!path.exists());
+        assert!(!folder.exists());
+        // Other files in the folder keep it alive.
+        save(&path, &linux_config()).unwrap();
+        std::fs::write(folder.join("config.json"), "{}").unwrap();
+        remove_linux_process_tree(&path, &setup_limits).unwrap();
+        assert!(!path.exists());
+        assert!(folder.join("config.json").exists());
+        assert!(HostConfig::default().is_empty());
+        // Limits the user chose survive the removal of the profile.
+        let mut with_limits = linux_config();
+        with_limits.process_limits = Some(ProcessLimits {
+            processes: 77,
+            ..Default::default()
+        });
+        save(&path, &with_limits).unwrap();
+        remove_linux_process_tree(&path, &setup_limits).unwrap();
+        let kept = load(&path).unwrap();
+        assert!(kept.linux_process_tree.is_none());
+        assert_eq!(kept.process_limits.unwrap().processes, 77);
+        // Limits that are exactly what setup wrote go with the profile; the file with them.
+        let mut written = linux_config();
+        written.process_limits = Some(setup_limits.clone());
+        save(&path, &written).unwrap();
+        remove_linux_process_tree(&path, &setup_limits).unwrap();
+        assert!(!path.exists());
+        assert!(same_limits(&setup_limits, &setup_limits));
+        assert!(!same_limits(
+            &setup_limits,
+            &ProcessLimits {
+                processes: 513,
+                ..setup_limits.clone()
+            }
+        ));
     }
 }

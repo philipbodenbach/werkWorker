@@ -14,6 +14,8 @@ mod cli_observe;
 mod cli_sandbox;
 #[path = "cli_sandbox_fetch.rs"]
 mod cli_sandbox_fetch;
+#[cfg(target_os = "linux")]
+mod cli_sandbox_linux;
 #[path = "cli_sandbox_net.rs"]
 mod cli_sandbox_net;
 #[path = "cli_sandbox_setup.rs"]
@@ -246,11 +248,11 @@ enum DoctorCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Windows: guided one-time setup of the process sandbox (one administrator prompt).
+    /// Windows: guided one-time setup of the process sandbox (one administrator prompt); Linux: select the process-tree profile.
     Setup(cli_sandbox_setup::SetupArgs),
-    /// Windows: remove the process sandbox set up by `ww sandbox setup`.
+    /// Windows or Linux: remove the process sandbox set up by `ww sandbox setup`.
     Remove(cli_sandbox_setup::RemoveArgs),
-    /// Windows: show whether the process sandbox is set up and usable (read-only).
+    /// Windows or Linux: show whether the process sandbox is set up and usable (read-only).
     Status(cli_sandbox_setup::StatusArgs),
     /// Windows: use an existing project folder as a sandbox workspace (adds permissions; one administrator prompt).
     Attach(cli_sandbox_setup::AttachArgs),
@@ -500,6 +502,9 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                 windows_process_tree: host_config
                     .as_ref()
                     .and_then(|c| c.windows_process_tree.clone()),
+                linux_process_tree: host_config
+                    .as_ref()
+                    .and_then(|c| c.linux_process_tree.clone()),
                 ..Default::default()
             }
         },

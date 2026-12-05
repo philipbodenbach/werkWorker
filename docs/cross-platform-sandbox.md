@@ -35,6 +35,12 @@ backend. Browser isolation remains a separate capability.
 | One-shot browser check | Existing separate Linux backend | Unavailable | Unavailable |
 | Persistent browser | Existing private network/proxy backend | Unavailable | Unavailable |
 
+On Linux, an opt-in process-tree profile (`bubblewrap-tree`) replaces the UID-wide
+RLIMIT_NPROC and RLIMIT_AS with a per-job cgroup v2 scope (`pids.max`,
+`memory.max`, no swap), mounts the Rust toolchain read-only and ends the whole
+scope with `cgroup.kill`. It needs a systemd user session and is selected with
+`ww sandbox setup`; see [Linux process-tree profile](linux-process-tree.md).
+
 Implementation is not evidence of native conformance. The macOS mode has a
 narrower path, IPC and lifecycle contract than the Linux backend and does not
 provide VM isolation.

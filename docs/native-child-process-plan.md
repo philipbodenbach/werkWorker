@@ -13,7 +13,7 @@ A host can start `ww rpc` as an operating-system child and control it over stdin
 | Platform | Implementation | Next step |
 | --- | --- | --- |
 | Windows | Tree profile implemented: dedicated account, write-restricted token with writer group and Everyone, AppContainer without capabilities, private desktop, host-owned job, account-scoped WFP filters. Setup and removal via `ww-windows-provision --request` / `--deprovision`. The LPAC single-process profile remains the default. | End-to-end run with `scripts/windows-tree-e2e.py` on each target host. [Setup and boundaries](windows-process-tree-provisioning.md) |
-| Linux | Bubblewrap starts the program in its own namespaces; the program can start children. Only `/usr` is mounted. `RLIMIT_NPROC` counts tasks of the host UID. | Mount the toolchain, cgroup v2 per job (section 2). |
+| Linux | Default: bubblewrap starts the program in its own namespaces; the program can start children. Only `/usr` is mounted. `RLIMIT_NPROC` counts tasks of the host UID. Opt-in tree profile `bubblewrap-tree` implemented (section 2, steps 1-3): read-only toolchain mount, one systemd user scope with cgroup v2 `pids.max`/`memory.max` per job behind a start gate, teardown by `cgroup.kill`, `ww sandbox setup/status/remove`, `scripts/linux-tree-e2e.py`. [Setup and boundaries](linux-process-tree.md) | Network proxy with a domain allowlist and seccomp (section 2, step 4). |
 | macOS | Single-process profile: a supervisor starts one program, Seatbelt forbids `fork`/`posix_spawn`. | Own tree profile (section 3). |
 
 ### Cause of the earlier Windows start failure
@@ -26,14 +26,16 @@ The tree profile was previously hard-disabled with `sandbox_unqualified`, becaus
 
 - The CLI runs `cargo test --offline` in a freshly created crate. The tests start a grandchild process, write in the workspace, and must fail when writing outside and when accessing the network. `executed=true`, exit code 0 and the markers of the tests are checked.
 - After the run, everything that was created is removed.
-- Linux and macOS get a variant of the same script as soon as their tree profiles are in place.
+- Linux has its variant, `scripts/linux-tree-e2e.py`; macOS gets one as soon as its tree profile is in place.
 
 ## 2. Complete Linux based on Bubblewrap
 
-1. Check whether Cargo, rustc, linker and sysroot are visible in the read-only `/usr`. If the toolchain lies outside (rustup under `~/.rustup`), mount exactly its directory read-only. Provide private or shared write locations for the Cargo cache, temporary files and build output. [Bubblewrap setup and environment](../src/runtime.rs)
-2. For the strict tree profile, create a delegated cgroup v2 per job, set `pids.max` before the first payload and keep cgroup management outside the sandbox. The counting unit is tasks including threads. On hosts without delegation, this profile returns a clear error before the payload. [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html)
-3. Check PID namespace cleanup with abort, timeout and abrupt host loss; in the strict path, end the cgroup as a whole and check `cgroup.events` for `populated 0` before the workspace is assigned again. [Isolation tests](../tests/isolation.rs) · [Lifecycle tests](../tests/native_lifecycle.rs)
-4. Network only through a host proxy with a domain allowlist (Unix socket mounted into the sandbox), plus a seccomp filter against further Unix sockets and nested namespaces.
+1. (Done) Check whether Cargo, rustc, linker and sysroot are visible in the read-only `/usr`. If the toolchain lies outside (rustup under `~/.rustup`), mount exactly its directory read-only. Provide private or shared write locations for the Cargo cache, temporary files and build output. [Bubblewrap setup and environment](../src/runtime.rs)
+2. (Done) For the strict tree profile, create a delegated cgroup v2 per job, set `pids.max` before the first payload and keep cgroup management outside the sandbox. The counting unit is tasks including threads. On hosts without delegation, this profile returns a clear error before the payload. [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html)
+3. (Done) Check PID namespace cleanup with abort, timeout and abrupt host loss; in the strict path, end the cgroup as a whole and check `cgroup.events` for `populated 0` before the workspace is assigned again. [Isolation tests](../tests/isolation.rs) · [Lifecycle tests](../tests/native_lifecycle.rs)
+4. (Next) Network only through a host proxy with a domain allowlist (Unix socket mounted into the sandbox), plus a seccomp filter against further Unix sockets and nested namespaces.
+
+Steps 1-3 are implemented as the opt-in `bubblewrap-tree` profile; see [Linux process-tree profile](linux-process-tree.md).
 
 ## 3. Extend macOS with a standalone tree profile
 

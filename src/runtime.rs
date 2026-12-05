@@ -804,6 +804,11 @@ pub struct NativeSandboxConfig {
     /// Opt in to the separately provisioned Windows account/process-tree backend.
     /// Never inferred from workspace files; absent preserves single-process LPAC.
     pub windows_process_tree: Option<WindowsProcessTreeConfig>,
+    /// Opt in to the Linux process-tree profile (`bubblewrap-tree`): one systemd user scope
+    /// with cgroup v2 limits per job and a read-only toolchain. Never inferred from workspace
+    /// files. Skipped when absent so default descriptors and approval hashes stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_process_tree: Option<LinuxProcessTreeConfig>,
     /// Hosts approved for the allowlist proxy (`net.proxy` grants of the current policy),
     /// computed by the host per tool call; never configuration, so it is neither read from
     /// nor written to JSON. Empty means no network. Only a provisioning with the proxy option
@@ -824,6 +829,24 @@ pub struct WindowsProcessTreeConfig {
     pub provisioning: PathBuf,
 }
 
+/// Trusted host configuration of the Linux process-tree profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxProcessTreeConfig {
+    /// Rust toolchain directory (`bin/cargo`, `bin/rustc`), mounted read-only at
+    /// `/opt/toolchain`. Validated again at every launch.
+    pub toolchain: PathBuf,
+    /// Test hook: replaces `/run/user/<uid>` to prove the unavailable-session path. Never
+    /// read from or written to configuration (a skipped field is also rejected on input).
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub runtime_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+mod linux_tree;
+#[cfg(target_os = "linux")]
+pub use linux_tree::{Session as LinuxSession, check_toolchain as check_linux_toolchain};
 #[cfg(target_os = "macos")]
 mod macos;
 mod sandbox_contract;
@@ -968,6 +991,11 @@ impl Sandbox {
         let dir = scratch.join("process");
         tokio::fs::create_dir(&dir).await?;
         let workspace = Workspace::open(&dir).await?;
+        if self.native.linux_process_tree.is_some() {
+            let result = linux_tree::probe(self, &workspace).await;
+            drop(workspace);
+            return result;
+        }
         let result = self
             .run(
                 &workspace,
@@ -1102,6 +1130,25 @@ impl Sandbox {
         browser: bool,
         pipe_stdin: bool,
     ) -> Result<tokio::process::Command> {
+        self.build_command(workspace, writable, argv, cwd, browser, pipe_stdin, None)
+            .await
+    }
+
+    /// The bubblewrap command line. `tree` selects the process-tree profile: the same shared
+    /// argument list, started through `systemd-run --scope` with the toolchain and the start
+    /// gate added.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    async fn build_command(
+        &self,
+        workspace: Option<&Workspace>,
+        writable: bool,
+        argv: &[String],
+        cwd: &str,
+        browser: bool,
+        pipe_stdin: bool,
+        tree: Option<&linux_tree::TreePlan>,
+    ) -> Result<tokio::process::Command> {
         if !self.bubblewrap.is_absolute() {
             return Err(WorkerError::new(
                 "sandbox_unavailable",
@@ -1120,9 +1167,19 @@ impl Sandbox {
                     "Configured Bubblewrap launcher is unavailable; no host fallback",
                 )
             })?;
-        let mut command = tokio::process::Command::new(launcher);
+        let mut command = if let Some(tree) = tree {
+            let mut command = tokio::process::Command::new(tree.program());
+            command.args(tree.systemd_args(&self.limits)).arg(&launcher);
+            command
+        } else {
+            tokio::process::Command::new(&launcher)
+        };
+        command.env_clear();
+        if let Some(tree) = tree {
+            // The only variable systemd-run needs to find the user bus.
+            command.env("XDG_RUNTIME_DIR", tree.runtime_dir());
+        }
         command
-            .env_clear()
             .stdin(if pipe_stdin {
                 Stdio::piped()
             } else {
@@ -1180,7 +1237,11 @@ impl Sandbox {
             &format!("/workspace/{cwd}"),
             "--setenv",
             "PATH",
-            "/usr/bin:/bin",
+            if tree.is_some() {
+                linux_tree::TREE_PATH
+            } else {
+                "/usr/bin:/bin"
+            },
             "--setenv",
             "HOME",
             "/tmp",
@@ -1239,17 +1300,57 @@ impl Sandbox {
         if browser && std::env::var("WERK_WORKER_BROWSER_DEBUG").as_deref() == Ok("1") {
             command.args(["--setenv", "DEBUG", "pw:browser"]);
         }
+        let gate_fd = tree.and_then(linux_tree::TreePlan::gate_fd);
+        if let Some(tree) = tree {
+            command.args(tree.bwrap_args());
+        }
         command.arg("--");
         command.args(argv);
         let limits = self.limits.clone();
         // RLIMIT_NPROC is charged to the real host UID, including threads,
         // not to the PID namespace. Reserve a bounded allowance above the
         // current UID baseline. This is a UID-wide ceiling, not a cgroup.
-        let process_ceiling = host_task_baseline().await?.saturating_add(if browser {
-            limits.browser_processes
+        let process_ceiling = if tree.is_some() {
+            0
         } else {
-            limits.processes
-        });
+            host_task_baseline().await?.saturating_add(if browser {
+                limits.browser_processes
+            } else {
+                limits.processes
+            })
+        };
+        // The tree profile replaces RLIMIT_NPROC (a UID-wide ceiling) and RLIMIT_AS (virtual
+        // size, which breaks rustc/LLVM arenas) with the per-job cgroup limits that the host
+        // verifies before the payload starts. CPU, file size, descriptors and core dumps stay
+        // per-process limits.
+        let tree_profile = tree.is_some();
+        let rlimits = if tree_profile {
+            vec![
+                (libc::RLIMIT_CPU, limits.cpu_seconds),
+                (libc::RLIMIT_FSIZE, 1 << 30),
+                (libc::RLIMIT_NOFILE, 1024),
+                (libc::RLIMIT_CORE, 0),
+            ]
+        } else {
+            vec![
+                // Chromium/V8 reserve large *virtual* address arenas.
+                // Browser RSS is independently bounded below.
+                (
+                    libc::RLIMIT_AS,
+                    if browser {
+                        64 * 1024_u64.pow(4)
+                    } else {
+                        limits.memory_bytes
+                    },
+                ),
+                (libc::RLIMIT_CPU, limits.cpu_seconds),
+                (libc::RLIMIT_NPROC, process_ceiling),
+                (libc::RLIMIT_FSIZE, 16 * 1024 * 1024),
+                // Firefox's per-tab IPC brokers need more than 128 FDs.
+                (libc::RLIMIT_NOFILE, if browser { 1024 } else { 128 }),
+                (libc::RLIMIT_CORE, 0),
+            ]
+        };
         // SAFETY: only async-signal-safe libc calls before exec; no allocation/locks.
         unsafe {
             command.pre_exec(move || {
@@ -1259,7 +1360,9 @@ impl Sandbox {
                 if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 4u32) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if workspace_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0) {
+                if workspace_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
+                    || gate_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 if browser {
@@ -1290,24 +1393,7 @@ impl Sandbox {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
-                for (resource, value) in [
-                    // Chromium/V8 reserve large *virtual* address arenas.
-                    // Browser RSS is independently bounded below.
-                    (
-                        libc::RLIMIT_AS,
-                        if browser {
-                            64 * 1024_u64.pow(4)
-                        } else {
-                            limits.memory_bytes
-                        },
-                    ),
-                    (libc::RLIMIT_CPU, limits.cpu_seconds),
-                    (libc::RLIMIT_NPROC, process_ceiling),
-                    (libc::RLIMIT_FSIZE, 16 * 1024 * 1024),
-                    // Firefox's per-tab IPC brokers need more than 128 FDs.
-                    (libc::RLIMIT_NOFILE, if browser { 1024 } else { 128 }),
-                    (libc::RLIMIT_CORE, 0),
-                ] {
+                for &(resource, value) in &rlimits {
                     let limit = libc::rlimit {
                         rlim_cur: value,
                         rlim_max: value,
@@ -1344,6 +1430,13 @@ impl Sandbox {
             return Err(WorkerError::new(
                 "sandbox_unavailable",
                 "The selected Windows process-tree profile requires native Windows",
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        if self.native.linux_process_tree.is_some() {
+            return Err(WorkerError::new(
+                "sandbox_unavailable",
+                "The selected Linux process-tree profile requires Linux",
             ));
         }
         if self.limits.timeout_ms == 0
@@ -1400,14 +1493,26 @@ impl Sandbox {
             {
                 return Err(WorkerError::new("invalid_argv", "Invalid program/argv"));
             }
+            let mut tree_plan = if self.native.linux_process_tree.is_some() {
+                if browser {
+                    return Err(WorkerError::new(
+                        "sandbox_unavailable",
+                        "The Linux process-tree profile does not provide browser isolation",
+                    ));
+                }
+                Some(linux_tree::prepare(self, workspace)?)
+            } else {
+                None
+            };
             let mut command = self
-                .command(
+                .build_command(
                     Some(workspace),
                     writable,
                     argv,
                     cwd,
                     browser,
                     stdin.is_some(),
+                    tree_plan.as_ref(),
                 )
                 .await?;
             let mut child = command.spawn().map_err(|_| {
@@ -1416,8 +1521,21 @@ impl Sandbox {
                     "Cannot start bubblewrap; no host fallback",
                 )
             })?;
+            // Only the child keeps the read end of the start gate.
+            if let Some(plan) = tree_plan.as_mut() {
+                plan.close_read_end();
+            }
             let stdout = child.stdout.take().unwrap();
-            let stderr = child.stderr.take().unwrap();
+            let mut stderr = child.stderr.take().unwrap();
+            // The payload starts only after the host has verified the job scope; any
+            // failure here has killed the launcher before it ran anything.
+            let tree_scope = match tree_plan.as_mut() {
+                Some(plan) => Some(
+                    plan.admit(&mut child, &self.limits, &cancel, &mut stderr)
+                        .await?,
+                ),
+                None => None,
+            };
             let input = child.stdin.take();
             // Poll input concurrently with process completion and output drains.
             // Dropping this future closes the pipe on exit/timeout/cancellation;
@@ -1448,13 +1566,15 @@ impl Sandbox {
             let mut cancelled = false;
             let mut timed_out = false;
             let child_pid = child.id().unwrap_or(0);
+            let scope = tree_scope.as_ref();
             let status = {
                 let status_task = async {
                     Ok::<_, WorkerError>(tokio::select! {
                         s = child.wait() => s?,
-                        _ = cancel.cancelled() => { cancelled=true; child.kill().await?; child.wait().await? },
-                        _ = tokio::time::sleep(Duration::from_millis(self.limits.timeout_ms)) => { timed_out=true; child.kill().await?; child.wait().await? },
+                        _ = cancel.cancelled() => { cancelled=true; scope.map(linux_tree::TreeScope::kill); child.kill().await?; child.wait().await? },
+                        _ = tokio::time::sleep(Duration::from_millis(self.limits.timeout_ms)) => { timed_out=true; scope.map(linux_tree::TreeScope::kill); child.kill().await?; child.wait().await? },
                         _ = browser_memory_limit(child_pid, self.limits.memory_bytes), if browser => { timed_out=true; child.kill().await?; child.wait().await? },
+                        _ = linux_tree::TreeScope::sample_loop(scope) => unreachable!(),
                     })
                 };
                 tokio::pin!(status_task);
@@ -1467,7 +1587,15 @@ impl Sandbox {
                         input_result.and(status)
                     }
                 }
-            }?;
+            };
+            // The tree profile ends the whole job scope on every path (exit, timeout, cancel,
+            // input failure) and waits until it is empty before the lease can be released.
+            let teardown = match &tree_scope {
+                Some(scope) => scope.teardown().await,
+                None => Ok(()),
+            };
+            let status = status?;
+            teardown?;
             // PID namespace teardown kills all descendants, including detached groups.
             let (out, ot) = out_task
                 .await
@@ -1482,7 +1610,10 @@ impl Sandbox {
                 truncated: ot || et,
                 cancelled,
                 timed_out,
-                observations: ProcessObservations::default(),
+                observations: tree_scope
+                    .as_ref()
+                    .map(linux_tree::TreeScope::observations)
+                    .unwrap_or_default(),
                 network: None,
                 attachment_notes: Vec::new(),
             })
@@ -1999,6 +2130,54 @@ fn note_cleanup_failure(slot: &std::sync::Mutex<Option<WorkerError>>, error: &Wo
     if slot.is_none() {
         *slot = Some(error.clone());
         crate::observability::global().add_cleanup_pending();
+    }
+}
+
+#[cfg(test)]
+mod linux_tree_config_tests {
+    use super::*;
+
+    #[test]
+    fn default_native_configuration_serializes_exactly_as_before() {
+        // The whole struct is part of the approval hash: with the profile off the JSON must be
+        // byte-identical to the one produced before the field existed.
+        let text = serde_json::to_string(&NativeSandboxConfig::default()).unwrap();
+        assert_eq!(
+            text,
+            r#"{"macos_path_based_workspace":false,"macos_system_task_access":false,"windows_process_tree":null}"#
+        );
+        assert!(!text.contains("linux_process_tree"));
+    }
+
+    #[test]
+    fn the_profile_round_trips_and_rejects_unknown_or_injected_fields() {
+        let config: NativeSandboxConfig = serde_json::from_str(
+            r#"{"linux_process_tree":{"toolchain":"/home/u/.rustup/toolchains/stable"}}"#,
+        )
+        .unwrap();
+        let tree = config.linux_process_tree.as_ref().unwrap();
+        assert_eq!(
+            tree.toolchain,
+            Path::new("/home/u/.rustup/toolchains/stable")
+        );
+        assert_eq!(tree.runtime_dir, None);
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(
+            text.contains(
+                r#""linux_process_tree":{"toolchain":"/home/u/.rustup/toolchains/stable"}"#
+            )
+        );
+        for bad in [
+            r#"{"linux_process_tree":{"toolchain":"/x","extra":1}}"#,
+            // The test hook is never accepted from configuration.
+            r#"{"linux_process_tree":{"toolchain":"/x","runtime_dir":"/tmp"}}"#,
+            r#"{"linux_process_tree":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<NativeSandboxConfig>(bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
 

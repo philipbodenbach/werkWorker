@@ -62,6 +62,13 @@ is not VM isolation. It is unsuitable for claiming aggregate resource containmen
 against deliberately hostile fork-heavy workloads. The wall deadline and PID
 namespace teardown still bound managed lifetime and reap descendants.
 
+The opt-in Linux process-tree profile (`bubblewrap-tree`) adds what this
+paragraph says is missing: a per-job cgroup v2 quota for tasks and memory in a
+transient systemd user scope, verified by the host before the payload starts
+(start gate), and teardown of the whole scope with `cgroup.kill`. It still
+shares the host kernel, has no network yet and keeps `/usr` and
+`/etc/alternatives` readable; see [Linux process-tree profile](linux-process-tree.md).
+
 No network is provided to processes. A fixed approved program/argv can execute
 arbitrary code from its workspace; the approval UI therefore shows actual mount,
 write and network rights, not a claim to understand subprocess semantics.

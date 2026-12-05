@@ -88,6 +88,8 @@ Windows process tools default to single-process mode and require an explicitly
 provisioned local NTFS workspace. A separate, opt-in
 [Windows coding process-tree profile](docs/windows-process-tree-provisioning.md)
 runs multiprocess tools such as Cargo after explicit administrator provisioning;
+Linux has an opt-in [process-tree profile](docs/linux-process-tree.md) (a per-job
+systemd user scope with cgroup v2 limits and a read-only Rust toolchain);
 macOS has an opt-in Seatbelt single-process mode that requires explicit acceptance
 of path-based workspaces and an authenticated system task-access port exception.
 macOS currently supports fresh live sessions; restoring sessions and saving

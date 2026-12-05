@@ -64,6 +64,11 @@ pub struct SetupArgs {
     /// With --network: do not copy Python.
     #[arg(long, requires = "network")]
     pub no_python: bool,
+    /// Linux: Rust toolchain directory (with bin/cargo and bin/rustc) to mount read-only in
+    /// the process-tree sandbox. Without it the rustup default toolchain is proposed and
+    /// saved only with --yes. Not used on Windows.
+    #[arg(long, value_name = "DIR")]
+    pub toolchain: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -441,7 +446,7 @@ pub fn human_size(bytes: u64) -> String {
 fn not_supported() -> WorkerError {
     WorkerError::new(
         "sandbox_setup_unsupported",
-        "The guided process sandbox setup is not supported yet on this system. It currently exists only for Windows.",
+        "The guided process sandbox setup is not supported yet on this system. It currently exists for Windows (account sandbox) and Linux (`ww sandbox setup`, process-tree profile).",
     )
 }
 
@@ -544,18 +549,22 @@ fn confirm_with(
 // Non-Windows stubs
 // ---------------------------------------------------------------------------------------
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn setup(_: &SetupArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn remove(_: &RemoveArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn status(_: &StatusArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
+/// Linux has the process-tree profile (a toolchain entry in the host file), see
+/// `cli_sandbox_linux`.
+#[cfg(target_os = "linux")]
+pub use crate::cli_sandbox_linux::{remove, setup, status};
 #[cfg(not(windows))]
 pub async fn review(_: &ReviewArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
@@ -1835,6 +1844,7 @@ pub(crate) mod windows {
                     provisioning: manifest.clone(),
                 }),
                 process_limits: Some(plan.limits.clone()),
+                ..Default::default()
             },
         )?;
         Ok(manifest)
@@ -1856,6 +1866,12 @@ pub(crate) mod windows {
     }
 
     pub async fn setup(args: &SetupArgs, plain: bool) -> Result<()> {
+        if args.toolchain.is_some() {
+            return Err(WorkerError::new(
+                "invalid_arguments",
+                "--toolchain applies to the Linux process-tree sandbox only",
+            ));
+        }
         ensure_not_provisioned()?;
         let network = NetworkChoice::from_args(args)?;
         if wants_tui(
@@ -1941,6 +1957,7 @@ pub(crate) mod windows {
                     provisioning: manifest.clone(),
                 }),
                 process_limits: Some(plan.limits.clone()),
+                ..Default::default()
             },
         )?;
         println!(
@@ -4308,6 +4325,7 @@ pub(crate) mod windows {
                 network: true,
                 network_ports: Some("41000-41003".into()),
                 ca_bundle: None,
+                toolchain: None,
             };
             let choice = NetworkChoice::from_args(&args).unwrap().unwrap();
             assert_eq!(
@@ -5380,7 +5398,7 @@ mod tests {
         assert!(parse(&["sandbox", "setup", "extra"]).is_err());
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[tokio::test]
     async fn other_systems_get_a_clear_message() {
         let error = setup(
@@ -5398,6 +5416,7 @@ mod tests {
                 with_python: false,
                 no_git: false,
                 no_python: false,
+                toolchain: None,
             },
             false,
         )

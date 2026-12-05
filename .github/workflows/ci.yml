@@ -181,6 +181,23 @@ jobs:
           # Bound test processes within this job; keep every target and collect
           # all failures. --nocapture would disable nextest's parallel execution.
           cargo nextest run --locked --all-targets --no-fail-fast --test-threads=4 --success-output immediate
+      - name: Test the Linux process-tree profile
+        if: runner.os == 'Linux'
+        env:
+          REQUIRE_LINUX_TREE: "1"
+        run: |
+          # The profile runs every job in a systemd user scope: start the user manager.
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          for _ in $(seq 1 60); do
+            [ -S "/run/user/$uid/bus" ] && break
+            sleep 1
+          done
+          test -S "/run/user/$uid/bus"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
+          cargo nextest run --locked --test linux_process_tree --no-fail-fast
+          python3 scripts/linux-tree-e2e.py
       - name: Install isolated Chromium runtime
         if: runner.os == 'Linux'
         run: sh scripts/install-browser.sh --local-deps chromium

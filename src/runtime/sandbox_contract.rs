@@ -26,6 +26,13 @@ impl Sandbox {
                 "The selected Windows process-tree profile requires native Windows",
             ));
         }
+        #[cfg(not(target_os = "linux"))]
+        if self.native.linux_process_tree.is_some() {
+            return Err(WorkerError::new(
+                "sandbox_unavailable",
+                "The selected Linux process-tree profile requires Linux",
+            ));
+        }
         workspace.revalidate().await?;
         if self.limits.timeout_ms == 0
             || self.limits.memory_bytes == 0
@@ -61,14 +68,19 @@ impl Sandbox {
                 ));
             }
             let bytes = tokio::fs::read(&launcher).await?;
-            json!({
-                "backend":"bubblewrap", "launcher":launcher, "launcher_sha256":hash(bytes),
-                "workspace_view":"/workspace", "network":false, "ipc":"private namespaces",
-                "host_home":false, "runtime_resources":[{"path":"/usr","access":"read-only"}],
-                "temporary_resources":"private /tmp", "descendants":"PID namespace teardown",
-                "host_exit_cleanup":true, "inode_bound_workspace":true,
-                "resource_scope":"per-process rlimits; UID process ceiling, not aggregate cgroup quotas"
-            })
+            if self.native.linux_process_tree.is_some() {
+                linux_tree::description(self, workspace, &launcher, hash(bytes)).await?
+            } else {
+                json!({
+                    "backend":"bubblewrap", "launcher":launcher, "launcher_sha256":hash(bytes),
+                    "workspace_view":"/workspace", "network":false, "ipc":"private namespaces",
+                    "host_home":false, "runtime_resources":[{"path":"/usr","access":"read-only"}],
+                    "temporary_resources":"private /tmp", "descendants":"PID namespace teardown",
+                    "host_exit_cleanup":true, "inode_bound_workspace":true,
+                    "seccomp":linux_seccomp::descriptor(),
+                    "resource_scope":"per-process rlimits; UID process ceiling, not aggregate cgroup quotas"
+                })
+            }
         };
         #[cfg(target_os = "macos")]
         let mut description = macos::description(self, workspace, writable)?;

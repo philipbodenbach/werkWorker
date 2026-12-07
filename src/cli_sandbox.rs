@@ -473,6 +473,10 @@ fn profile_label(backend: &str, platform: &str) -> String {
             "Windows restricted app container (one program per run)".into()
         }
         "bubblewrap" => "Linux bubblewrap (isolated namespaces)".into(),
+        "bubblewrap-tree" => {
+            "Linux process tree (bubblewrap in a systemd scope; a whole program tree per run)"
+                .into()
+        }
         "seatbelt-single-process" | "macos-seatbelt" => {
             "macOS sandbox (one program per run)".into()
         }
@@ -744,6 +748,12 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
                 " or from an attached folder"
             }
         ));
+    } else if backend == "bubblewrap-tree" {
+        out.push_str(
+            "  Linux process tree: one systemd user scope per run (nothing stays installed).
+  The toolchain is mounted read-only; its path is in the host sandbox configuration.
+",
+        );
     } else if ctx.platform == "windows" {
         out.push_str(
             "  Single-process profile; no provisioning needed.\n  Process tree not configured (run `ww sandbox setup`, or see --native-sandbox-config).\n",
@@ -809,6 +819,7 @@ pub fn boundary_line(sandbox: &Value) -> Option<String> {
         "windows-account-job-tree" => "Runs as sandbox account",
         "windows-lpac-job" | "windows-lpac" => "Runs in a restricted app container",
         "bubblewrap" => "Runs in an isolated sandbox",
+        "bubblewrap-tree" => "Runs in an isolated sandbox with a process-tree budget",
         "seatbelt-single-process" | "macos-seatbelt" => "Runs in a macOS sandbox",
         _ => "Runs in the sandbox",
     };
@@ -906,6 +917,7 @@ fn receipt_line_with(
         "windows-account-job-tree" => "process tree".to_string(),
         "windows-lpac-job" | "windows-lpac" => "app container".into(),
         "bubblewrap" => "bubblewrap".into(),
+        "bubblewrap-tree" => "process tree".into(),
         "seatbelt-single-process" | "macos-seatbelt" => "macOS sandbox".into(),
         other => other.into(),
     };
@@ -2034,7 +2046,12 @@ Use --verbose for identifiers or --json for the full report.
         let text = render_doctor(&report, &ctx("windows"), false);
         assert!(text.contains("Network\n  Blocked for programs"), "{text}");
         // execution_description adds `network:false` to every backend.
-        for backend in ["windows-lpac-job", "bubblewrap", "seatbelt-single-process"] {
+        for backend in [
+            "windows-lpac-job",
+            "bubblewrap",
+            "bubblewrap-tree",
+            "seatbelt-single-process",
+        ] {
             assert_eq!(
                 network_state(&json!({"backend":backend,"network":false})),
                 NetworkState::Blocked
@@ -2073,5 +2090,38 @@ Use --verbose for identifiers or --json for the full report.
                 .unwrap()
                 .contains("network unknown")
         );
+    }
+
+    #[test]
+    fn the_linux_process_tree_backend_is_named_in_every_view() {
+        let tree = json!({"backend":"bubblewrap-tree","network":false,"limits":limits()});
+        assert!(
+            profile_label("bubblewrap-tree", "linux").contains("Linux process tree"),
+            "{}",
+            profile_label("bubblewrap-tree", "linux")
+        );
+        let line = boundary_line(&tree).unwrap();
+        assert!(line.contains("process-tree budget"), "{line}");
+        assert!(line.contains("no network"), "{line}");
+        let receipt = json!({"sandbox_receipt":{"schema":1,"backend":"bubblewrap-tree",
+            "exit_class":"zero","cleanup_confirmed":true,"total_processes":4}});
+        let line = receipt_line(&receipt).unwrap();
+        assert!(line.contains("process tree"), "{line}");
+        let report = json!({"capabilities":{"files":{"available":true},
+            "process":{"available":true,"contract":tree}},"resource_limits":limits()});
+        let text = render_doctor(&report, &ctx("linux"), false);
+        assert!(
+            text.contains("Linux process tree (bubblewrap in a systemd scope"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Network
+  Blocked for programs"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("one systemd user scope per run"), "{text}");
+        assert!(!text.contains("No provisioning needed"), "{text}");
     }
 }

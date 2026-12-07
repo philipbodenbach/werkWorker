@@ -894,6 +894,7 @@ fn host_config_accepts_the_primary_workspace_or_a_verified_attachment() {
             provisioning: manifest_path.clone(),
         }),
         process_limits: None,
+        ..Default::default()
     };
     let other = f.project.with_file_name("elsewhere");
     std::fs::create_dir_all(&other).unwrap();

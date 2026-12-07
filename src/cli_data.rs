@@ -859,6 +859,12 @@ impl Collector<'_> {
                             );
                         }
                     }
+                    if let Some(tree) = &config.linux_process_tree {
+                        parts.push(format!(
+                            "Linux process-tree toolchain {}",
+                            tree.toolchain.display()
+                        ));
+                    }
                     if config.process_limits.is_some() {
                         parts.push("process limits".into());
                     }
@@ -1625,7 +1631,11 @@ pub async fn sandbox_list(loc: &Locations, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&reports)?);
     } else {
         print_kinds(&reports, true);
-        if !cfg!(windows) {
+        if cfg!(target_os = "linux") {
+            println!(
+                "The Windows sandbox kinds apply only on Windows. On Linux the process-tree profile is the host-config entry above; `ww sandbox status` shows it."
+            );
+        } else if !cfg!(windows) {
             println!("The Windows sandbox kinds apply only on Windows.");
         }
     }

@@ -57,6 +57,8 @@ pub struct ErrorGuide {
 
 use ErrorCategory as C;
 const WIN_DOC: &str = "docs/windows-process-tree-provisioning.md";
+#[cfg(target_os = "linux")]
+const LINUX_DOC: &str = "docs/linux-process-tree.md";
 const SEC: &str = "docs/security.md";
 const CLEAN: &str = "docs/cleanup.md";
 const BROWSER: &str = "docs/browser-agent-review.md";
@@ -90,12 +92,27 @@ macro_rules! g {
     };
 }
 
+/// `sandbox_unavailable` is shown on every platform; the way out differs per platform.
+#[cfg(windows)]
+const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Windows `ww sandbox setup` sets up the process sandbox; or choose a profile that does not need process tools.";
+#[cfg(target_os = "linux")]
+const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Linux the process-tree profile needs bubblewrap and a systemd user session (see the doc); `ww sandbox setup --toolchain <dir>` selects it. Or choose a profile that does not need process tools.";
+#[cfg(not(any(windows, target_os = "linux")))]
+const SANDBOX_NEXT: &str =
+    "Run `ww sandbox doctor` for details, or choose a profile that does not need process tools.";
+#[cfg(windows)]
+const SANDBOX_DOC: &str = WIN_DOC;
+#[cfg(target_os = "linux")]
+const SANDBOX_DOC: &str = LINUX_DOC;
+#[cfg(not(any(windows, target_os = "linux")))]
+const SANDBOX_DOC: &str = SEC;
+
 #[rustfmt::skip]
 static CATALOG: &[Group] = &[
     // Sandbox and setup
     g!(["sandbox_unavailable"], C::SetupRequired, "Sandbox not available",
         "The process sandbox required by this profile is not set up or failed its probe on this machine.",
-        "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Windows `ww sandbox setup` sets up the process sandbox; or choose a profile that does not need process tools.", WIN_DOC),
+        SANDBOX_NEXT, SANDBOX_DOC),
     g!(["audit_unsupported"], C::SetupRequired, "Sandbox audit not available here",
         "The write-surface audit measures the Windows process-tree sandbox, so it needs Windows and a set-up process sandbox.",
         "Run it on the Windows computer where `ww sandbox setup` was done, or use `ww sandbox doctor` here.", SEC),
@@ -901,8 +918,19 @@ Caused by: offline mode",
         let error = WorkerError::new("sandbox_unavailable", "probe failed");
         assert_eq!(
             render_error(&error),
-            "Error [sandbox_unavailable]: Sandbox not available\n  Cause: The process sandbox required by this profile is not set up or failed its probe on this machine.\n  Next step: Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Windows `ww sandbox setup` sets up the process sandbox; or choose a profile that does not need process tools.\n  Details: probe failed\n  See: docs/windows-process-tree-provisioning.md"
+            format!(
+                "Error [sandbox_unavailable]: Sandbox not available\n  Cause: The process sandbox required by this profile is not set up or failed its probe on this machine.\n  Next step: {SANDBOX_NEXT}\n  Details: probe failed\n  See: {SANDBOX_DOC}"
+            )
         );
+        #[cfg(target_os = "linux")]
+        assert!(
+            SANDBOX_NEXT.contains("setup --toolchain")
+                && SANDBOX_DOC == "docs/linux-process-tree.md"
+        );
+        #[cfg(windows)]
+        assert!(SANDBOX_NEXT.contains("On Windows `ww sandbox setup`") && SANDBOX_DOC == WIN_DOC);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        assert!(!SANDBOX_NEXT.contains("setup"));
         let unknown = WorkerError::new("brand_new_code", "something odd");
         assert_eq!(
             render_error(&unknown),

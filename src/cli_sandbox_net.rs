@@ -76,7 +76,7 @@ pub const PRESETS: [Preset; 3] = [
         name: "rust",
         summary: "crates.io index and downloads",
         hosts: &["index.crates.io", "static.crates.io", "crates.io"],
-        note: "For tools with their own TLS (for example git or pip fetching from crates.io mirrors). It does not enable cargo downloads inside the sandbox: cargo stays offline there; load dependencies with `ww sandbox fetch`.",
+        note: "For tools with their own TLS (for example git or pip fetching from crates.io mirrors). On Windows cargo stays offline in the sandbox (load dependencies with `ww sandbox fetch`); in the Linux process-tree profile cargo downloads go through the run's proxy while index.crates.io and static.crates.io are approved.",
     },
     Preset {
         name: "python",
@@ -537,6 +537,7 @@ mod tests {
         assert!(
             rust.contains("own TLS")
                 && rust.contains("cargo stays offline")
+                && rust.contains("go through the run's proxy while index.crates.io and static.crates.io are approved")
                 && rust.contains("ww sandbox fetch"),
             "{rust}"
         );

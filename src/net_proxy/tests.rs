@@ -1,6 +1,6 @@
 //! Localhost-only tests: every upstream is a 127.0.0.1 test server.
 use super::allowlist::{self, Allowlist, Host, TargetError, grant_for, parse_authority};
-use super::server::{Bind, Limits, ProxyConfig, ProxyHandle, Resolver, start};
+use super::server::{Bind, Limits, ProxyConfig, ProxyHandle, Resolver, start, start_on};
 use super::sni::{build_client_hello, build_hello};
 use super::*;
 use crate::policy::{HostPolicy, ToolPermission};
@@ -722,4 +722,82 @@ async fn unix_bind_does_not_affect_other_threads() {
         .join()
         .expect("probe thread hit an error during the binds");
     assert!(binds > 0 && probes > 0);
+}
+
+async fn start_on_loopback(echo: SocketAddr) -> (ProxyHandle, SocketAddr) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut map = HashMap::new();
+    map.insert("example.test".to_string(), echo);
+    let resolver = Arc::new(MapResolver {
+        map,
+        calls: AtomicUsize::new(0),
+    });
+    // bind and reserve_range are ignored by start_on.
+    let mut c = cfg(Limits::default(), false);
+    c.token = None;
+    c.bind = Bind::Range(1, 2);
+    c.reserve_range = true;
+    let h = start_on(
+        listener,
+        c,
+        Allowlist::from_entries(["example.test"]),
+        resolver,
+    )
+    .await
+    .unwrap();
+    (h, addr)
+}
+
+#[tokio::test]
+async fn start_on_serves_the_given_listener() {
+    let echo = echo_server().await;
+    let (p, addr) = start_on_loopback(echo).await;
+    assert_eq!(p.port(), Some(addr.port()));
+    let raw = "CONNECT example.test:443 HTTP/1.1\r\n\r\n";
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(raw.as_bytes()).await.unwrap();
+    assert!(read_head(&mut s).await.starts_with("HTTP/1.1 407"));
+    let req = format!(
+        "CONNECT example.test:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
+        p.auth_header()
+    );
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    let h = read_head(&mut s).await;
+    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+    s.write_all(b"ping").await.unwrap();
+    let mut b = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&b, b"ping");
+    // Unapproved host: the proxy answers 403 (see `deny`).
+    let req = format!(
+        "CONNECT other.test:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
+        p.auth_header()
+    );
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    assert!(read_head(&mut s).await.starts_with("HTTP/1.1 403"));
+}
+
+#[tokio::test]
+async fn start_on_stops_accepting_after_shutdown() {
+    let echo = echo_server().await;
+    let (p, addr) = start_on_loopback(echo).await;
+    p.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    match TcpStream::connect(addr).await {
+        Err(_) => {}
+        Ok(mut s) => {
+            let _ = s
+                .write_all(b"CONNECT example.test:443 HTTP/1.1\r\n\r\n")
+                .await;
+            let mut b = [0u8; 64];
+            let r = tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await;
+            assert!(matches!(r, Ok(Ok(0)) | Ok(Err(_))), "{r:?}");
+        }
+    }
 }

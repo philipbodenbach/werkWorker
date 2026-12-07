@@ -101,14 +101,9 @@ impl Drop for PasteGuard {
     }
 }
 pub(crate) fn settings_path() -> Result<PathBuf> {
-    let root = if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
-    };
-    root.map(|p| p.join("werkworker/config.json"))
+    // One root for config.json and native-sandbox.json (see `native_host_config`).
+    werk_worker::native_host_config::user_config_root()
+        .map(|p| p.join("werkworker/config.json"))
         .ok_or_else(|| WorkerError::new("config_path", "No user configuration directory available"))
 }
 pub(crate) async fn read_settings(path: &Path) -> std::io::Result<Vec<u8>> {

@@ -80,6 +80,57 @@ pub struct Session {
     pub systemd_run: PathBuf,
     /// Delegated controllers of the user manager (`cgroup.controllers`), e.g. `memory pids`.
     pub controllers: String,
+    /// The scope can carry `OOMPolicy=continue` (systemd 253 or newer). Unknown: false.
+    pub oom_policy_continue: bool,
+}
+
+/// Major version in the first line of `systemd-run --version` (`systemd 255 (255.4-1ubuntu8.4)`).
+fn systemd_major(version_output: &str) -> Option<u32> {
+    let mut words = version_output.lines().next()?.split_whitespace();
+    if words.next()? != "systemd" {
+        return None;
+    }
+    words.next()?.parse().ok()
+}
+
+/// Major systemd version of the checked launcher, asked once per process. Bounded: the child is
+/// killed and reaped when it does not answer in time.
+fn launcher_major(systemd_run: &Path) -> Option<u32> {
+    static MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MAJOR.get_or_init(|| {
+        let mut child = std::process::Command::new(systemd_run)
+            .arg("--version")
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let success = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        if !success {
+            return None;
+        }
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut std::io::Read::take(child.stdout.take()?, 4096),
+            &mut text,
+        )
+        .ok()?;
+        systemd_major(&text)
+    })
 }
 
 impl Session {
@@ -122,11 +173,13 @@ impl Session {
                 )));
             }
         }
+        let oom_policy_continue = launcher_major(&systemd_run).is_some_and(|major| major >= 253);
         Ok(Self {
             uid,
             runtime_dir,
             systemd_run,
             controllers: controllers.trim().to_owned(),
+            oom_policy_continue,
         })
     }
 }
@@ -375,8 +428,15 @@ pub(super) async fn description(
 }
 
 /// Arguments of `systemd-run` up to and including `--`; the bubblewrap program follows.
-fn systemd_run_args(unit: &str, processes: u64, memory_bytes: u64) -> Vec<String> {
-    vec![
+/// With `oom_continue` (systemd 253 or newer) the scope keeps running after an OOM kill: newer
+/// systemd stops a whole scope by default, older versions reject the property.
+fn systemd_run_args(
+    unit: &str,
+    processes: u64,
+    memory_bytes: u64,
+    oom_continue: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "--user".into(),
         "--scope".into(),
         "--quiet".into(),
@@ -390,8 +450,13 @@ fn systemd_run_args(unit: &str, processes: u64, memory_bytes: u64) -> Vec<String
         format!("MemoryMax={memory_bytes}"),
         "-p".into(),
         "MemorySwapMax=0".into(),
-        "--".into(),
-    ]
+    ];
+    if oom_continue {
+        args.push("-p".into());
+        args.push("OOMPolicy=continue".into());
+    }
+    args.push("--".into());
+    args
 }
 
 /// Bubblewrap arguments this profile adds to the shared list (before the `--` of the payload).
@@ -517,6 +582,7 @@ pub(super) struct TreePlan {
     unit: String,
     uid: u32,
     systemd_run: PathBuf,
+    oom_policy_continue: bool,
     runtime_dir: PathBuf,
     toolchain: PathBuf,
     gate_read: Option<OwnedFd>,
@@ -575,6 +641,7 @@ pub(super) fn prepare(sandbox: &Sandbox, workspace: &Workspace) -> Result<TreePl
         unit: format!("ww-job-{}", uuid::Uuid::new_v4().simple()),
         uid: session.uid,
         systemd_run: session.systemd_run,
+        oom_policy_continue: session.oom_policy_continue,
         runtime_dir: session.runtime_dir,
         toolchain,
         gate_read: Some(read),
@@ -596,7 +663,12 @@ impl TreePlan {
         &self.runtime_dir
     }
     pub(super) fn systemd_args(&self, limits: &ProcessLimits) -> Vec<String> {
-        systemd_run_args(&self.unit, limits.processes, limits.memory_bytes)
+        systemd_run_args(
+            &self.unit,
+            limits.processes,
+            limits.memory_bytes,
+            self.oom_policy_continue,
+        )
     }
     /// The payload argv starts with these two entries: the shell runs the gate script.
     pub(super) fn payload_prefix(&self) -> [&'static str; 2] {
@@ -1349,7 +1421,7 @@ mod tests {
 
     #[test]
     fn systemd_run_arguments_carry_exactly_the_job_limits() {
-        let args = systemd_run_args("ww-job-x", 128, 1_073_741_824);
+        let args = systemd_run_args("ww-job-x", 128, 1_073_741_824, false);
         assert_eq!(
             args,
             [
@@ -1368,6 +1440,39 @@ mod tests {
                 "--"
             ]
         );
+    }
+
+    #[test]
+    fn systemd_run_arguments_add_oom_policy_only_when_asked() {
+        let args = systemd_run_args("ww-job-x", 128, 1_073_741_824, true);
+        assert_eq!(
+            args[args.len() - 4..],
+            ["MemorySwapMax=0", "-p", "OOMPolicy=continue", "--"]
+        );
+        assert_eq!(args.len(), 15);
+    }
+
+    #[test]
+    fn systemd_major_reads_the_first_line() {
+        assert_eq!(
+            systemd_major("systemd 255 (255.4-1ubuntu8.4)\n+PAM +AUDIT"),
+            Some(255)
+        );
+        assert_eq!(systemd_major("systemd 249 (249.11-0ubuntu3.23)"), Some(249));
+        assert_eq!(systemd_major("systemd 245 (245.4-4ubuntu3.24)"), Some(245));
+        for bad in ["", "garbage", "systemd x", "systemd"] {
+            assert_eq!(systemd_major(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn launcher_major_is_known_on_this_host() {
+        let Ok(path) = std::fs::canonicalize(SYSTEMD_RUN) else {
+            return;
+        };
+        let major = launcher_major(&path);
+        eprintln!("systemd-run major: {major:?}");
+        assert!(major.is_some());
     }
 
     fn tree_required() -> bool {

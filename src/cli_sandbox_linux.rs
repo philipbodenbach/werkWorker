@@ -713,6 +713,7 @@ mod tests {
                 runtime_dir: PathBuf::from("/run/user/1000"),
                 systemd_run: PathBuf::from("/usr/bin/systemd-run"),
                 controllers: "memory pids".to_owned(),
+                oom_policy_continue: false,
             },
             fix: FolderFix::Fine,
             existing,

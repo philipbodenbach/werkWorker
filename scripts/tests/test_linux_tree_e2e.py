@@ -66,6 +66,65 @@ class Scenario(unittest.TestCase):
         self.assertIn({"call": {"name": "n"}, "result": 1}, list(E2E.objects(nested)))
 
 
+class NetworkMode(unittest.TestCase):
+    def test_without_the_flag_the_run_stays_offline(self):
+        args = E2E.parse_args([])
+        self.assertFalse(args.network)
+        self.assertEqual(E2E.cargo_argv(False)[:3], ["/opt/toolchain/bin/cargo", "test", "--offline"])
+        self.assertNotIn("itoa", E2E.render_cargo_toml(False))
+        self.assertNotIn("itoa", E2E.render_lib_rs(["/usr/x"], False))
+        self.assertIs(E2E.markers(False), E2E.MARKERS)
+
+    def test_the_flag_runs_cargo_online_with_one_pinned_crate(self):
+        self.assertTrue(E2E.parse_args(["--network"]).network)
+        argv = E2E.cargo_argv(True)
+        self.assertEqual(argv[:2], ["/opt/toolchain/bin/cargo", "test"])
+        self.assertNotIn("--offline", argv)
+        self.assertEqual(argv[-3:], ["--", "--nocapture", "--test-threads=1"])
+        self.assertIn('itoa = "=1.0.11"', E2E.render_cargo_toml(True))
+        source = E2E.render_lib_rs(["/usr/x"], True)
+        for marker in E2E.markers(True)[:-1]:
+            self.assertIn(marker, source)
+        self.assertIn("test result: ok. 5 passed; 0 failed;", E2E.markers(True))
+        self.assertNotIn("test result: ok. 4 passed; 0 failed;", E2E.markers(True))
+
+    def test_the_network_receipt_needs_a_counted_tunnel(self):
+        good = {"backend": "bubblewrap-tree", "exit_class": "zero", "total_processes": 3,
+                "cleanup_confirmed": True}
+        self.assertTrue(E2E.receipt_ok(good))
+        self.assertFalse(E2E.receipt_ok(good, network=True))
+        for network in ({"allowed_connections": 0}, {"allowed_connections": None}, {}):
+            self.assertFalse(E2E.receipt_ok({**good, "network": network}, network=True), network)
+        self.assertTrue(E2E.receipt_ok({**good, "network": {"allowed_connections": 2}}, network=True))
+
+    def test_net_commands_use_the_real_cli_flags_and_the_rust_hosts(self):
+        command = E2E.net_command("/x/ww", "/w", "allow", "--preset", "rust", "--project", "--yes")
+        self.assertEqual(command, ["/x/ww", "--workspace", "/w", "sandbox", "net", "allow",
+                                   "--preset", "rust", "--project", "--yes"])
+        self.assertEqual(E2E.NETWORK_HOSTS, ["index.crates.io", "static.crates.io", "crates.io"])
+
+    def test_grants_are_looked_up_in_the_private_configuration_folder(self):
+        home = Path(tempfile.mkdtemp(prefix="ww-e2e-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        self.assertEqual(E2E.grants_files(home), [])
+        folder = home / "werkworker" / "workspace-access"
+        folder.mkdir(parents=True)
+        (folder / "net-v2-abc.json").write_text("{}", encoding="utf-8")
+        (folder / "other.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(E2E.grants_files(home), [str(folder / "net-v2-abc.json")])
+        self.assertEqual(E2E.config_env(home)["XDG_CONFIG_HOME"], str(home))
+
+    def test_the_revoke_runs_in_a_finally_block_and_is_proven_on_disk(self):
+        source = (ROOT / "scripts/linux-tree-e2e.py").read_text(encoding="utf-8")
+        main = source[source.index("def main()"):]
+        self.assertLess(main.index("    try:"), main.index("    finally:"))
+        finally_part = main[main.index("    finally:"):]
+        for fragment in ("for host in NETWORK_HOSTS", '"revoke", host', "grants_files(config_home)",
+                         '"grants_revoked"'):
+            self.assertIn(fragment, finally_part)
+        self.assertIn('outcome.get("grants_revoked", True)', source)
+
+
 class LinuxCiStep(unittest.TestCase):
     def test_step_runs_only_on_linux_after_the_existing_sandbox_tests(self):
         self.assertIn("if: runner.os == 'Linux'", STEP)
@@ -77,8 +136,20 @@ class LinuxCiStep(unittest.TestCase):
                          'export XDG_RUNTIME_DIR="/run/user/$uid"',
                          'REQUIRE_LINUX_TREE: "1"',
                          "cargo nextest run --locked --test linux_process_tree",
-                         "python3 scripts/linux-tree-e2e.py"):
+                         "python3 scripts/linux-tree-e2e.py --network"):
             self.assertIn(fragment, STEP)
+
+    def test_library_tests_of_the_linux_modules_run_with_the_profile_required(self):
+        # The gate, listener and filter tests live in the library and skip without the profile.
+        self.assertIn("cargo nextest run --locked --lib --no-fail-fast", STEP)
+        self.assertIn("test(/linux_tree|linux_netns|linux_seccomp/)", STEP)
+        self.assertLess(STEP.index("--lib"), STEP.index("python3 scripts/linux-tree-e2e.py"))
+
+    def test_the_e2e_runs_offline_first_and_then_online(self):
+        lines = [line.strip() for line in STEP.splitlines()]
+        self.assertEqual(lines.count("python3 scripts/linux-tree-e2e.py"), 1)
+        self.assertLess(lines.index("python3 scripts/linux-tree-e2e.py"),
+                        lines.index("python3 scripts/linux-tree-e2e.py --network"))
 
     def test_the_wait_for_the_bus_is_bounded(self):
         self.assertIn("seq 1 60", STEP)

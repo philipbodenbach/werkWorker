@@ -79,20 +79,13 @@ impl NetRun {
     /// stops; without it (the run's cleanup is unconfirmed, so payload processes may still be
     /// alive) it keeps running and holding the range until the host process exits.
     pub fn finish(self, release: bool) -> NetworkObservation {
-        let totals = self.handle.totals();
-        let receipt = self.handle.receipt();
+        let observation = super::network_observation(&self.handle, self.hosts_approved);
         if release {
             self.handle.shutdown();
         } else {
             std::mem::forget(self.handle);
         }
-        NetworkObservation {
-            allowed_connections: totals.connections_allowed,
-            denied_connections: totals.connections_denied.values().sum(),
-            denied_hosts: receipt.denied_hosts.into_iter().map(|d| d.host).collect(),
-            hosts_approved: self.hosts_approved as u64,
-            unavailable: None,
-        }
+        observation
     }
 }
 

@@ -556,6 +556,57 @@ async fn standard_input_reaches_the_payload() {
 }
 
 #[tokio::test]
+async fn tree_profile_applies_the_seccomp_filter() {
+    let Some(f) = fixture().await else { return };
+    let script = "import ctypes,errno
+libc=ctypes.CDLL(None,use_errno=True)
+r=libc.socket(40,1,0)
+print('vsock',r,ctypes.get_errno()==errno.EPERM)
+r=libc.unshare(0x10000000)
+print('unshare',r,ctypes.get_errno()==errno.EPERM)
+r=libc.syscall(435,0,0)
+print('clone3',r,ctypes.get_errno()==errno.ENOSYS)
+";
+    let output = f
+        .run(
+            limits(64, 1 << 30, 20_000),
+            &["/usr/bin/python3", "-c", script],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        "vsock -1 True
+unshare -1 True
+clone3 -1 True
+"
+    );
+}
+
+/// A Windows executable must not reach Windows from inside the sandbox (WSL interop runs
+/// through binfmt_misc and a socket the sandbox does not have). Only meaningful on WSL.
+#[tokio::test]
+async fn windows_executable_does_not_reach_windows() {
+    let source = Path::new("/mnt/c/Windows/System32/whoami.exe");
+    if !Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists() || !source.is_file() {
+        eprintln!("SKIP windows interop: not WSL or whoami.exe unreadable");
+        return;
+    }
+    let Some(f) = fixture().await else { return };
+    let target = f.path().join("whoami.exe");
+    std::fs::copy(source, &target).unwrap();
+    // Executable bit: a copy from a Windows drive may not carry it.
+    std::fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let output = f
+        .sh(limits(64, 1 << 30, 20_000), "/workspace/whoami.exe")
+        .await;
+    assert_ne!(output.exit_code, Some(0), "{}", output.stdout);
+    assert!(!output.stdout.contains('\\'), "{}", output.stdout);
+}
+
+#[tokio::test]
 async fn the_descriptor_names_the_profile_and_the_default_one_is_unchanged() {
     let Some(f) = fixture().await else { return };
     let tree = f.sandbox(limits(128, 1 << 30, 10_000));
@@ -566,6 +617,17 @@ async fn the_descriptor_names_the_profile_and_the_default_one_is_unchanged() {
     assert_eq!(description["backend"], "bubblewrap-tree");
     assert_eq!(description["network"], json!(false));
     assert_eq!(description["host_home"], json!(false));
+    assert_eq!(description["seccomp"]["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(description["start_gate"]["kind"], "sh-script");
+    assert_eq!(
+        description["start_gate"]["sha256"].as_str().unwrap().len(),
+        64
+    );
+    assert_eq!(description["version"], json!(2));
+    assert!(matches!(
+        description["seccomp"]["arch"].as_str(),
+        Some("x86_64" | "aarch64")
+    ));
     for key in [
         "launcher_sha256",
         "scope_launcher",
@@ -614,6 +676,8 @@ async fn the_descriptor_names_the_profile_and_the_default_one_is_unchanged() {
             .is_none()
     );
     assert!(default.get("scope_launcher").is_none());
+    // Both profiles carry the same filter.
+    assert_eq!(default["seccomp"], description["seccomp"]);
 }
 
 /// Set by the qualification below when it re-executes this test binary as a host that is
@@ -685,4 +749,443 @@ async fn host_process_loss_ends_the_scope() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(f);
+}
+
+// ---- Network through the per-run host proxy (grants present) ----
+
+/// The payload talks to the proxy it finds in `HTTPS_PROXY`: no credentials, then the token
+/// with a host that is not approved. Prints the status line of each answer.
+const PROXY_PROBE: &str = r#"
+import os, re, socket, base64
+url = os.environ["HTTPS_PROXY"]
+token = re.match(r"http://run:([^@]+)@127\.0\.0\.1:47820$", url).group(1)
+def ask(extra, target="denied.invalid:443"):
+    s = socket.create_connection(("127.0.0.1", 47820), 5)
+    s.settimeout(5)
+    s.sendall(("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n" + extra + "\r\n").encode())
+    head = s.recv(600).decode().split("\r\n")
+    s.close()
+    marks = [h for h in head if h.lower().startswith("x-werk-proxy-error")]
+    return head[0] + " | " + " ".join(marks)
+print("anonymous:", ask(""))
+auth = base64.b64encode(("run:" + token).encode()).decode()
+print("token:", ask("Proxy-Authorization: Basic " + auth + "\r\n"))
+if os.environ.get("ASK_LOCALHOST"):
+    print("private:", ask("Proxy-Authorization: Basic " + auth + "\r\n", "localhost:443"))
+"#;
+
+fn with_hosts(mut sandbox: Sandbox, hosts: &[&str]) -> Sandbox {
+    sandbox.native.net_allowlist =
+        werk_worker::net_proxy::Allowlist::from_entries(hosts.iter().copied());
+    sandbox
+}
+
+async fn run_python(
+    f: &Fixture,
+    sandbox: &Sandbox,
+    script: &str,
+) -> werk_worker::Result<ProcessOutput> {
+    let _ = f;
+    sandbox
+        .run(
+            &f.workspace,
+            true,
+            &["/usr/bin/python3".into(), "-c".into(), script.into()],
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn no_grants_means_offline() {
+    let Some(f) = fixture().await else { return };
+    let sandbox = f.sandbox(limits(64, 1 << 30, 20_000));
+    let script = r#"
+import os, socket
+print("offline:", os.environ.get("CARGO_NET_OFFLINE"))
+print("proxy:", "HTTPS_PROXY" in os.environ, "HTTP_PROXY" in os.environ, "SSL_CERT_FILE" in os.environ)
+try:
+    socket.create_connection(("127.0.0.1", 47820), 2)
+    print("listener: connected")
+except OSError as e:
+    print("listener:", type(e).__name__)
+"#;
+    let output = run_python(&f, &sandbox, script).await.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert!(output.stdout.contains("offline: true"), "{}", output.stdout);
+    assert!(
+        output.stdout.contains("proxy: False False False"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("listener: ConnectionRefusedError"),
+        "{}",
+        output.stdout
+    );
+    assert!(output.network.is_none());
+    let description = sandbox
+        .execution_description(&f.workspace, true)
+        .await
+        .unwrap();
+    assert_eq!(description["network"], json!(false));
+    assert!(description.get("network_proxy").is_none_or(|v| v.is_null()));
+}
+
+#[tokio::test]
+async fn proxy_answers_inside_the_job() {
+    let Some(f) = fixture().await else { return };
+    let sandbox = with_hosts(f.sandbox(limits(64, 1 << 30, 20_000)), &["example.com"]);
+    let sockets_before = socket_inodes();
+    let output = run_python(&f, &sandbox, PROXY_PROBE).await.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert!(
+        output.stdout.contains("anonymous: HTTP/1.1 407"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("token: HTTP/1.1 403"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .to_lowercase()
+            .contains("x-werk-proxy-error: proxy_host_denied"),
+        "{}",
+        output.stdout
+    );
+    let network = output.network.as_ref().expect("network observation");
+    assert!(
+        network.denied_connections >= 1,
+        "denied {}",
+        network.denied_connections
+    );
+    assert_eq!(network.hosts_approved, 1);
+    assert!(network.unavailable.is_none());
+    // Host names stay in the local note: the tool result carries an opaque id only.
+    assert!(!format!("{:?}", output.local_notes()).contains("denied.invalid"));
+    let description = sandbox
+        .execution_description(&f.workspace, true)
+        .await
+        .unwrap();
+    assert_eq!(description["network"], json!("proxy"));
+    assert_eq!(description["network_proxy"]["hosts"], json!(1));
+    assert_eq!(description["network_proxy"]["cargo"], json!(false));
+    assert_eq!(
+        description["network_proxy"]["listener"],
+        json!("host-owned loopback in the job network namespace")
+    );
+    assert!(
+        description["runtime_resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == "/etc/ssl/certs")
+    );
+    sandbox
+        .verify_execution_description(&f.workspace, true, &description)
+        .await
+        .unwrap();
+    // The proxy no longer holds anything of this run: no new socket remains in the host.
+    assert_no_new_sockets(&sockets_before).await;
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+#[tokio::test]
+async fn a_private_address_is_refused_with_its_own_reason() {
+    let Some(f) = fixture().await else { return };
+    // `localhost` resolves through /etc/hosts to a loopback address, which the proxy refuses.
+    let sandbox = with_hosts(f.sandbox(limits(64, 1 << 30, 20_000)), &["localhost"]);
+    let script = format!("import os\nos.environ['ASK_LOCALHOST'] = '1'\n{PROXY_PROBE}");
+    let output = run_python(&f, &sandbox, &script).await.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert!(
+        output.stdout.contains("private: HTTP/1.1 403"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .to_lowercase()
+            .contains("x-werk-proxy-error: proxy_private_address"),
+        "{}",
+        output.stdout
+    );
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+#[tokio::test]
+async fn direct_routes_fail() {
+    let Some(f) = fixture().await else { return };
+    let sandbox = with_hosts(f.sandbox(limits(64, 1 << 30, 30_000)), &["example.com"]);
+    let script = r#"
+import socket, errno
+def tcp(family, addr):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect(addr)
+        return "connected"
+    except OSError:
+        return "error"
+    finally:
+        s.close()
+print("tcp4", tcp(socket.AF_INET, ("1.1.1.1", 443)))
+print("tcp6", tcp(socket.AF_INET6, ("2606:4700:4700::1111", 443)))
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.settimeout(1)
+try:
+    u.sendto(b"x", ("8.8.8.8", 53))
+    u.recvfrom(100)
+    print("udp", "answered")
+except OSError:
+    print("udp", "error")
+for name, family, kind in (("vsock", 40, socket.SOCK_STREAM), ("packet", 17, socket.SOCK_RAW)):
+    try:
+        socket.socket(family, kind)
+        print(name, "created")
+    except OSError as e:
+        print(name, errno.errorcode.get(e.errno))
+try:
+    socket.getaddrinfo("example.com", 443)
+    print("dns", "resolved")
+except OSError:
+    print("dns", "error")
+"#;
+    let output = run_python(&f, &sandbox, script).await.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        "tcp4 error\ntcp6 error\nudp error\nvsock EPERM\npacket EPERM\ndns error\n"
+    );
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+#[tokio::test]
+async fn concurrent_network_runs() {
+    let Some(f) = fixture().await else { return };
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Workspace::open(other_dir.path()).await.unwrap();
+    let sandbox = with_hosts(f.sandbox(limits(64, 1 << 30, 30_000)), &["example.com"]);
+    // Each payload asks its own proxy and then keeps the job alive for a second, so the two
+    // jobs provably overlap in time.
+    let script = format!(
+        "import time\nprint('start', time.time(), flush=True)\n{PROXY_PROBE}\ntime.sleep(1)\nprint('end', time.time())\n"
+    );
+    let argv: Vec<String> = ["/usr/bin/python3", "-c", script.as_str()]
+        .map(String::from)
+        .into();
+    let (a, b) = tokio::join!(
+        sandbox.run(&f.workspace, true, &argv, ".", CancellationToken::new()),
+        sandbox.run(&other, true, &argv, ".", CancellationToken::new()),
+    );
+    let mut windows = Vec::new();
+    for output in [a.unwrap(), b.unwrap()] {
+        assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+        assert!(
+            output.stdout.contains("anonymous: HTTP/1.1 407"),
+            "{}",
+            output.stdout
+        );
+        assert!(
+            output.stdout.contains("token: HTTP/1.1 403"),
+            "{}",
+            output.stdout
+        );
+        let stamp = |key: &str| -> f64 {
+            output
+                .stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(key)?.trim().parse().ok())
+                .unwrap_or_else(|| panic!("no {key} in {}", output.stdout))
+        };
+        windows.push((stamp("start "), stamp("end ")));
+    }
+    let latest_start = windows[0].0.max(windows[1].0);
+    let earliest_end = windows[0].1.min(windows[1].1);
+    assert!(
+        latest_start < earliest_end,
+        "the two runs did not overlap: {windows:?}"
+    );
+    drop(other);
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+/// The `socket:[inode]` entries of this process's descriptors.
+fn socket_inodes() -> std::collections::BTreeSet<String> {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let target = std::fs::read_link(entry.path()).ok()?;
+            let target = target.to_string_lossy().into_owned();
+            target.starts_with("socket:").then_some(target)
+        })
+        .collect()
+}
+
+/// Waits (briefly: the proxy's tasks close their sockets asynchronously) until every socket
+/// of this process existed before. Sockets that other code closed meanwhile do not matter;
+/// only a new one that stays is a leak.
+async fn assert_no_new_sockets(before: &std::collections::BTreeSet<String>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let extra: Vec<String> = socket_inodes().difference(before).cloned().collect();
+        if extra.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "sockets left behind: {extra:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Children of this process that were not reaped.
+fn zombie_children() -> Vec<String> {
+    let me = std::process::id();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // "pid (comm) S ppid ..."; comm may contain spaces, so split after the last ')'.
+        let Some(rest) = text.rsplit_once(')').map(|(_, rest)| rest) else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let (state, ppid) = (fields.next(), fields.next());
+        if state == Some("Z") && ppid == Some(&me.to_string()) {
+            found.push(text.clone());
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn network_run_cleanup_on_cancel() {
+    let Some(f) = fixture().await else { return };
+    let sandbox = with_hosts(f.sandbox(limits(64, 1 << 30, 60_000)), &["example.com"]);
+    // Two half-sent requests that need no DNS and no internet: one without credentials, one
+    // with. The proxy holds both open (a client that has not finished its header), and the
+    // job stays alive until it is cancelled.
+    let script = r#"
+import os, re, socket, time, base64
+token = re.match(r"http://run:([^@]+)@", os.environ["HTTPS_PROXY"]).group(1)
+auth = base64.b64encode(("run:" + token).encode()).decode()
+held = []
+for extra in ("", "Proxy-Authorization: Basic " + auth + "\r\n"):
+    s = socket.create_connection(("127.0.0.1", 47820), 5)
+    s.sendall(("CONNECT example.com:443 HTTP/1.1\r\n" + extra).encode())
+    held.append(s)
+print("TUNNEL_REQUESTED", len(held), flush=True)
+open("/workspace/tunnels-ready", "w").close()
+time.sleep(120)
+"#;
+    let before = socket_inodes();
+    let cancel = CancellationToken::new();
+    let started = Instant::now();
+    let job = {
+        let workspace = f.workspace.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            sandbox
+                .run(
+                    &workspace,
+                    true,
+                    &["/usr/bin/python3".into(), "-c".into(), script.into()],
+                    ".",
+                    cancel,
+                )
+                .await
+        })
+    };
+    // Cancel only once the payload has really opened both connections.
+    wait_for_file(&f.path().join("tunnels-ready")).await;
+    cancel.cancel();
+    let output = job.await.unwrap().unwrap();
+    assert!(output.cancelled, "{}", output.stderr);
+    assert!(
+        output.stdout.contains("TUNNEL_REQUESTED 2"),
+        "the cancel did not happen with open connections: {} / {}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let network = output.network.as_ref().expect("network observation");
+    assert_eq!(network.hosts_approved, 1);
+    wait_for_no_scopes().await;
+    assert_no_new_sockets(&before).await;
+    assert_eq!(zombie_children(), Vec::<String>::new());
+    assert_clean("time.sleep(120)").await;
+    drop(f);
+}
+
+#[tokio::test]
+async fn cargo_env_follows_the_crates_hosts() {
+    let Some(f) = fixture().await else { return };
+    let script = r#"
+import os, re
+proxy = os.environ.get("CARGO_HTTP_PROXY")
+print("offline:", os.environ.get("CARGO_NET_OFFLINE"))
+print("cainfo:", os.environ.get("CARGO_HTTP_CAINFO"))
+print("same_as_https_proxy:", proxy is not None and proxy == os.environ.get("HTTPS_PROXY"))
+print("proxy_format:", bool(proxy) and re.fullmatch(r"http://run:[^@:]+@127\.0\.0\.1:47820", proxy) is not None)
+print("HTTPS_PROXY" in os.environ, "https_proxy_present")
+"#;
+    // Both crates hosts: cargo goes through the proxy.
+    let online = with_hosts(
+        f.sandbox(limits(64, 1 << 30, 20_000)),
+        &["index.crates.io", "static.crates.io"],
+    );
+    let output = run_python(&f, &online, script).await.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert!(output.stdout.contains("offline: None"), "{}", output.stdout);
+    assert!(
+        output
+            .stdout
+            .contains("cainfo: /etc/ssl/certs/ca-certificates.crt"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("same_as_https_proxy: True")
+            && output.stdout.contains("proxy_format: True"),
+        "{}",
+        output.stdout
+    );
+    let description = online
+        .execution_description(&f.workspace, true)
+        .await
+        .unwrap();
+    assert_eq!(description["network_proxy"]["cargo"], json!(true));
+    // Only one of them: cargo stays offline, the other tools still get the proxy.
+    let partial = with_hosts(f.sandbox(limits(64, 1 << 30, 20_000)), &["index.crates.io"]);
+    let output = run_python(&f, &partial, script).await.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert!(output.stdout.contains("offline: true"), "{}", output.stdout);
+    assert!(output.stdout.contains("cainfo: None"), "{}", output.stdout);
+    // The other tools still get the proxy.
+    assert!(
+        output.stdout.contains("True https_proxy_present"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("same_as_https_proxy: False"),
+        "{}",
+        output.stdout
+    );
+    let description = partial
+        .execution_description(&f.workspace, true)
+        .await
+        .unwrap();
+    assert_eq!(description["network_proxy"]["cargo"], json!(false));
 }

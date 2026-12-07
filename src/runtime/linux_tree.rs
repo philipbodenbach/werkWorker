@@ -8,22 +8,34 @@
 //!
 //! The scope is created by `systemd-run --user --scope`, which moves itself into the new
 //! scope and then executes bubblewrap, so the sandbox lives in the scope from its first
-//! instruction. Bubblewrap is started with `--block-fd`: it holds the payload back until the
-//! host has found the scope, checked its limits and written one byte to the gate pipe. A
-//! scope that systemd did not create, or created with other limits, never runs the payload.
+//! instruction. The payload is started as `/bin/sh /opt/ww-gate <argv...>`, where the gate
+//! script is read by bubblewrap from a pipe (`--ro-bind-data`): the script stays empty (and
+//! the payload never runs) until the host has found the scope, checked its limits and written
+//! `exec "$@"` to the pipe. A scope that systemd did not create, or created with other
+//! limits, never runs the payload; neither does a host that dies first.
 //! All cgroup management happens here in the host, outside the sandbox.
+use super::linux_net_env::{self, CA_BUNDLE, CA_DIR};
+use super::linux_netns::{self, PROXY_PORT};
 use super::*;
+use crate::net_proxy::{self, Allowlist, ProxyConfig, ProxyHandle, SystemResolver};
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 
 pub(super) const BACKEND: &str = "bubblewrap-tree";
 /// Bump when the launch contract of this profile changes.
-const PROFILE_VERSION: u32 = 1;
+const PROFILE_VERSION: u32 = 2;
+/// The start gate: bubblewrap reads this script from the gate pipe (`--ro-bind-data`) and the
+/// payload is started as `/bin/sh /opt/ww-gate <argv...>`. Until the host writes it the script
+/// is empty, the shell exits and the payload never runs, whatever happens to the host.
+pub(super) const GATE_SCRIPT: &[u8] = b"exec \"$@\"\n";
+pub(super) const GATE_PATH: &str = "/opt/ww-gate";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 /// `PATH` inside the sandbox: the toolchain first, then the read-only system.
 pub(super) const TREE_PATH: &str = "/opt/toolchain/bin:/usr/bin:/bin";
+/// Fixed description of every job scope: no argv, no environment, no host names.
+const SCOPE_DESCRIPTION: &str = "werkWorker job";
 const RESOURCE_SCOPE: &str = "per-job cgroup v2 (pids.max, memory.max, no swap) in a systemd user scope; per-process rlimits";
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -291,6 +303,16 @@ fn sha256_uncached(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// The profile cannot run without the seccomp filter.
+fn require_seccomp() -> Result<()> {
+    if super::linux_seccomp::program().is_none() {
+        return Err(unavailable(
+            "The Linux process-tree profile needs the seccomp filter (x86_64 or aarch64)",
+        ));
+    }
+    Ok(())
+}
+
 /// The linux part of `Sandbox::execution_description` for this profile.
 pub(super) async fn description(
     sandbox: &Sandbox,
@@ -303,14 +325,17 @@ pub(super) async fn description(
         .linux_process_tree
         .clone()
         .ok_or_else(|| unavailable("The Linux process-tree profile is not selected"))?;
+    require_seccomp()?;
     let workspace_path = workspace.path.clone();
     let launcher = launcher.to_owned();
+    let hosts = sandbox.native.net_allowlist.len();
+    let cargo = linux_net_env::cargo_online(&sandbox.native.net_allowlist);
     tokio::task::spawn_blocking(move || {
         let session = Session::check(&config)?;
         let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
         let toolchain =
             validate_toolchain(&config.toolchain, Some(&workspace_path), home.as_deref(), euid())?;
-        Ok(json!({
+        let mut description = json!({
             "backend":BACKEND, "version":PROFILE_VERSION,
             "launcher":launcher, "launcher_sha256":launcher_sha256,
             "scope_launcher":session.systemd_run, "scope_launcher_sha256":sha256_file(&session.systemd_run)?,
@@ -326,8 +351,24 @@ pub(super) async fn description(
             "temporary_resources":"private /tmp",
             "descendants":"cgroup.kill of the per-job scope, then PID namespace teardown",
             "host_exit_cleanup":true, "inode_bound_workspace":true,
+            "seccomp":super::linux_seccomp::descriptor(),
+            "start_gate":{"kind":"sh-script", "sha256":hash(GATE_SCRIPT)},
             "resource_scope":RESOURCE_SCOPE
-        }))
+        });
+        // Only a run that really gets the proxy says so; a host without a trusted CA bundle
+        // offers no network and describes itself as before.
+        if offers_network(hosts, &linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE))) {
+            description["network_proxy"] = json!({
+                "hosts":hosts,
+                "listener":"host-owned loopback in the job network namespace",
+                "cargo":cargo
+            });
+            description["runtime_resources"]
+                .as_array_mut()
+                .expect("runtime_resources is an array")
+                .push(json!({"path":CA_DIR,"access":"read-only"}));
+        }
+        Ok(description)
     })
     .await
     .map_err(|_| unavailable("Process-tree description worker failed"))?
@@ -341,6 +382,8 @@ fn systemd_run_args(unit: &str, processes: u64, memory_bytes: u64) -> Vec<String
         "--quiet".into(),
         "--collect".into(),
         format!("--unit={unit}"),
+        // Without it systemd describes (and logs) the scope with the whole command line.
+        format!("--description={SCOPE_DESCRIPTION}"),
         "-p".into(),
         format!("TasksMax={processes}"),
         "-p".into(),
@@ -352,7 +395,7 @@ fn systemd_run_args(unit: &str, processes: u64, memory_bytes: u64) -> Vec<String
 }
 
 /// Bubblewrap arguments this profile adds to the shared list (before the `--` of the payload).
-fn extra_bwrap_args(toolchain: &Path, gate: RawFd) -> Vec<OsString> {
+fn extra_bwrap_args(toolchain: &Path, gate: RawFd, info: RawFd, network: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "--ro-bind".into(),
         toolchain.into(),
@@ -366,16 +409,24 @@ fn extra_bwrap_args(toolchain: &Path, gate: RawFd) -> Vec<OsString> {
             "--setenv",
             "CARGO_HOME",
             "/tmp/cargo-home",
-            "--block-fd",
         ]
         .map(OsString::from),
     );
+    // bubblewrap reports the sandbox's host pid on this descriptor while it waits for the gate.
+    args.push("--info-fd".into());
+    args.push(info.to_string().into());
+    if network {
+        // Validated by `ca_bundle_ok` before the launch, so a plain bind: no silent skip.
+        args.extend(["--ro-bind", CA_DIR, CA_DIR].map(OsString::from));
+    }
+    args.push("--ro-bind-data".into());
     args.push(gate.to_string().into());
+    args.push(GATE_PATH.into());
     args
 }
 
 /// Move a descriptor out of the stdio range so no redirection can collide with it.
-fn raised(fd: OwnedFd) -> std::io::Result<OwnedFd> {
+pub(super) fn raised(fd: OwnedFd) -> std::io::Result<OwnedFd> {
     // SAFETY: duplicates a descriptor this function owns; the result is wrapped at once.
     let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
     if raw < 0 {
@@ -397,6 +448,70 @@ fn gate_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((raised(read)?, raised(write)?))
 }
 
+/// Info pipe: (read end for the host, write end for bubblewrap). The read end never blocks.
+fn info_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors are fresh and owned here.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (read, write) = (raised(read)?, raised(write)?);
+    // Only the host's read end is non-blocking; bubblewrap's write end stays blocking.
+    // SAFETY: plain flag operations on a descriptor owned here.
+    unsafe {
+        let flags = libc::fcntl(read.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((read, write))
+}
+
+/// Most bytes accepted from bubblewrap's `--info-fd` report (it is a few dozen).
+const INFO_LIMIT: usize = 4096;
+
+/// The sandbox's host pid from bubblewrap's report (`{"child-pid": N}`). `Ok(None)`: the report
+/// is not complete yet. Anything else that is not exactly a report with a pid is an error.
+fn parse_info_pid(bytes: &[u8]) -> Result<Option<u32>> {
+    let bad = || unavailable("bubblewrap reported the sandbox process in an unexpected way");
+    if bytes.len() > INFO_LIMIT {
+        return Err(bad());
+    }
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(value) => value["child-pid"]
+            .as_u64()
+            .filter(|pid| (1..=u64::from(u32::MAX)).contains(pid))
+            .map(|pid| Some(pid as u32))
+            .ok_or_else(bad),
+        Err(error) if error.is_eof() => Ok(None),
+        Err(_) => Err(bad()),
+    }
+}
+
+/// The network offered to one run: the proxy is started at admission, with this token.
+pub(super) struct TreeNetwork {
+    pub token: String,
+    pub hosts: usize,
+    pub cargo: bool,
+}
+
+/// Whether a run with `hosts` approved hosts and this CA verdict gets the network.
+fn offers_network(hosts: usize, ca: &Result<()>) -> bool {
+    hosts > 0 && ca.is_ok()
+}
+
+/// A network failure that keeps the payload from running at all.
+fn network_unavailable(detail: impl std::fmt::Display) -> WorkerError {
+    WorkerError::new(
+        "network_unavailable",
+        format!(
+            "The approved network could not be set up for this run; the program did not start: {detail}"
+        ),
+    )
+}
+
 /// Everything a launch needs before the process exists.
 pub(super) struct TreePlan {
     unit: String,
@@ -406,6 +521,15 @@ pub(super) struct TreePlan {
     toolchain: PathBuf,
     gate_read: Option<OwnedFd>,
     gate_write: Option<OwnedFd>,
+    info_read: Option<OwnedFd>,
+    info_write: Option<OwnedFd>,
+    /// The proxy variables as bubblewrap `--args` (a sealed memfd): they never appear in a
+    /// command line. Closed in the host right after the spawn.
+    args: Option<OwnedFd>,
+    network: Option<TreeNetwork>,
+    allowlist: Allowlist,
+    /// Plain-text reason when approved hosts exist but this run is offline anyway.
+    net_unavailable: Option<String>,
 }
 
 /// Check the session and the toolchain and prepare the launch of one job.
@@ -415,9 +539,38 @@ pub(super) fn prepare(sandbox: &Sandbox, workspace: &Workspace) -> Result<TreePl
         .linux_process_tree
         .as_ref()
         .ok_or_else(|| unavailable("The Linux process-tree profile is not selected"))?;
+    require_seccomp()?;
     let session = Session::check(config)?;
     let toolchain = current_toolchain(config, workspace)?;
     let (read, write) = gate_pipe().map_err(|_| unavailable("Cannot create the start gate"))?;
+    let (info_read, info_write) =
+        info_pipe().map_err(|_| unavailable("Cannot create the sandbox report pipe"))?;
+    let allowlist = sandbox.native.net_allowlist.clone();
+    let hosts = allowlist.len();
+    let ca = linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE));
+    let mut args = None;
+    let (network, net_unavailable) = if offers_network(hosts, &ca) {
+        let network = TreeNetwork {
+            token: net_proxy::server::generate_token(),
+            hosts,
+            cargo: linux_net_env::cargo_online(&allowlist),
+        };
+        let env = linux_net_env::build(&network.token, PROXY_PORT, network.cargo);
+        args = Some(
+            super::linux_seccomp::sealed_bytes_memfd(
+                c"ww-net-env",
+                &linux_net_env::setenv_args(&env),
+            )
+            .map_err(|_| unavailable("Cannot create the network environment"))?,
+        );
+        (Some(network), None)
+    } else {
+        let note = match (hosts, ca) {
+            (0, _) | (_, Ok(())) => None,
+            (_, Err(error)) => Some(format!("{}; the job runs without network", error.message)),
+        };
+        (None, note)
+    };
     Ok(TreePlan {
         unit: format!("ww-job-{}", uuid::Uuid::new_v4().simple()),
         uid: session.uid,
@@ -426,6 +579,12 @@ pub(super) fn prepare(sandbox: &Sandbox, workspace: &Workspace) -> Result<TreePl
         toolchain,
         gate_read: Some(read),
         gate_write: Some(write),
+        info_read: Some(info_read),
+        info_write: Some(info_write),
+        args,
+        network,
+        allowlist,
+        net_unavailable,
     })
 }
 
@@ -439,16 +598,50 @@ impl TreePlan {
     pub(super) fn systemd_args(&self, limits: &ProcessLimits) -> Vec<String> {
         systemd_run_args(&self.unit, limits.processes, limits.memory_bytes)
     }
+    /// The payload argv starts with these two entries: the shell runs the gate script.
+    pub(super) fn payload_prefix(&self) -> [&'static str; 2] {
+        ["/bin/sh", GATE_PATH]
+    }
     pub(super) fn bwrap_args(&self) -> Vec<OsString> {
-        extra_bwrap_args(&self.toolchain, self.gate_fd().unwrap_or(-1))
+        extra_bwrap_args(
+            &self.toolchain,
+            self.gate_fd().unwrap_or(-1),
+            self.info_fd().unwrap_or(-1),
+            self.network.is_some(),
+        )
+    }
+    /// Descriptor number of the write end of the sandbox report, inherited by bubblewrap.
+    pub(super) fn info_fd(&self) -> Option<RawFd> {
+        self.info_write.as_ref().map(AsRawFd::as_raw_fd)
+    }
+    /// Descriptor number of the memfd with the proxy variables (network runs only).
+    pub(super) fn args_fd(&self) -> Option<RawFd> {
+        self.args.as_ref().map(AsRawFd::as_raw_fd)
+    }
+    /// Cargo stays offline unless the run was explicitly offered Cargo access.
+    pub(super) fn cargo_offline(&self) -> bool {
+        self.network.as_ref().is_none_or(|n| !n.cargo)
+    }
+    /// What the receipt says about a run that has approved hosts but no network (no CA bundle).
+    pub(super) fn offline_observation(&self) -> Option<NetworkObservation> {
+        self.net_unavailable
+            .as_ref()
+            .map(|reason| NetworkObservation {
+                hosts_approved: self.allowlist.len() as u64,
+                unavailable: Some(reason.clone()),
+                ..Default::default()
+            })
     }
     /// Descriptor number of the gate's read end, inherited by bubblewrap.
     pub(super) fn gate_fd(&self) -> Option<RawFd> {
         self.gate_read.as_ref().map(AsRawFd::as_raw_fd)
     }
-    /// The host keeps only the write end once the child has been spawned.
-    pub(super) fn close_read_end(&mut self) {
+    /// The host keeps only the write end of the gate and the read end of the sandbox report
+    /// once the child has been spawned.
+    pub(super) fn close_child_ends(&mut self) {
         self.gate_read = None;
+        self.info_write = None;
+        self.args = None;
     }
 
     /// Wait for systemd to put the child into its job scope, verify the scope and open the
@@ -495,33 +688,177 @@ impl TreePlan {
         let dir = match found {
             Ok(dir) => dir,
             Err(error) => {
-                reap(child, None).await;
+                // The scope may already exist (a cancellation can arrive after systemd has
+                // created it): end it and confirm it empty, not only the launcher.
+                let known = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .ok()
+                    .and_then(|text| parse_scope_path(&text, self.uid, &self.unit).ok().flatten());
+                reap(child, known.as_deref()).await;
+                if let Some(dir) = known {
+                    let scope = TreeScope {
+                        dir,
+                        samples: std::sync::Mutex::new(Samples::default()),
+                        net: None,
+                        gate: None,
+                    };
+                    scope.teardown().await?;
+                }
                 return Err(error);
             }
         };
-        if let Err(error) = verify_scope(&dir, limits, self.uid) {
-            reap(child, Some(&dir)).await;
-            return Err(error);
-        }
         let mut scope = TreeScope {
             dir,
             samples: std::sync::Mutex::new(Samples::default()),
-            gate: self.gate_write.take(),
+            net: None,
+            gate: None,
+        };
+        if let Err(error) = verify_scope(&scope.dir, limits, self.uid) {
+            // Like every other failure here: end the scope and confirm it empty (a scope
+            // that cannot be confirmed empty is the more serious failure).
+            reap(child, Some(&scope.dir)).await;
+            scope.teardown().await?;
+            return Err(error);
+        }
+        scope.gate = self.gate_write.take();
+        // From here on the scope exists and the gate is shut. Every failure kills the scope,
+        // confirms it empty and drops it with the gate still unwritten: the payload never ran.
+        if let Err(error) = self.open_network(&mut scope, child, cancel, deadline).await {
+            reap(child, Some(&scope.dir)).await;
+            // A scope that cannot be confirmed empty is the more serious failure.
+            scope.teardown().await?;
+            return Err(error);
+        }
+        if scope.release().is_err() {
+            reap(child, Some(&scope.dir)).await;
+            scope.teardown().await?;
+            return Err(unavailable("Cannot open the start gate"));
+        }
+        scope.sample();
+        Ok(scope)
+    }
+
+    /// Everything between the verified scope and the open gate: the sandbox's pid (checked to
+    /// live in the admitted scope) and, for a network run, the listener in its network
+    /// namespace and the proxy that serves it. The gate is not written here.
+    async fn open_network(
+        &mut self,
+        scope: &mut TreeScope,
+        child: &mut tokio::process::Child,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let network = self.network.is_some();
+        let fail = |error: WorkerError| {
+            if network && error.code == "sandbox_unavailable" {
+                network_unavailable(error.message)
+            } else {
+                error
+            }
         };
         if cancel.is_cancelled() {
-            scope.kill();
-            reap(child, None).await;
             return Err(WorkerError::new(
                 "cancelled",
                 "Process was cancelled before start",
             ));
         }
-        if scope.release().is_err() {
-            reap(child, Some(&scope.dir)).await;
-            return Err(unavailable("Cannot open the start gate"));
+        let pid = self
+            .child_pid(child, cancel, deadline)
+            .await
+            .map_err(fail)?;
+        let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .map_err(|_| fail(unavailable("The sandbox process left its job scope")))?;
+        if parse_scope_path(&text, self.uid, &self.unit)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(scope.dir.as_path())
+        {
+            return Err(fail(unavailable(
+                "The sandbox process is not in the admitted job scope",
+            )));
         }
-        scope.sample();
-        Ok(scope)
+        let Some(net) = &self.network else {
+            return Ok(());
+        };
+        let listener = tokio::task::spawn_blocking(move || {
+            linux_netns::listen_in(pid, PROXY_PORT, Duration::from_secs(3))
+        })
+        .await
+        .map_err(|_| network_unavailable("the listener worker failed"))??;
+        let config = ProxyConfig {
+            token: Some(net.token.clone()),
+            ..Default::default()
+        };
+        let handle = net_proxy::start_on(
+            listener,
+            config,
+            self.allowlist.clone(),
+            Arc::new(SystemResolver),
+        )
+        .await
+        .map_err(|error| network_unavailable(error.message))?;
+        scope.net = Some(ProxyRun {
+            handle,
+            hosts: net.hosts,
+        });
+        if cancel.is_cancelled() {
+            return Err(WorkerError::new(
+                "cancelled",
+                "Process was cancelled before start",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read bubblewrap's report for the sandbox's host pid (bounded, until `deadline`).
+    async fn child_pid(
+        &mut self,
+        child: &mut tokio::process::Child,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<u32> {
+        use std::io::Read;
+        let Some(read) = self.info_read.take() else {
+            return Err(unavailable("The sandbox report pipe is missing"));
+        };
+        let mut file = File::from(read);
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => {
+                    // The writer closed: whatever arrived must be the whole report.
+                    return parse_info_pid(&bytes)?.ok_or_else(|| {
+                        unavailable("bubblewrap did not report the sandbox process")
+                    });
+                }
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if let Some(pid) = parse_info_pid(&bytes)? {
+                        return Ok(pid);
+                    }
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(unavailable("Cannot read the sandbox report")),
+            }
+            if !matches!(child.try_wait(), Ok(None)) {
+                return Err(unavailable(
+                    "The launcher exited before it reported the sandbox",
+                ));
+            }
+            if cancel.is_cancelled() {
+                return Err(WorkerError::new(
+                    "cancelled",
+                    "Process was cancelled before start",
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(unavailable("bubblewrap did not report the sandbox in time"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -685,23 +1022,33 @@ impl Samples {
     }
 }
 
+/// The per-run proxy of a network run and the number of hosts it was started with.
+struct ProxyRun {
+    handle: ProxyHandle,
+    hosts: usize,
+}
+
 /// Host-side owner of one job scope. Dropping it ends everything in the scope.
 pub(super) struct TreeScope {
     dir: PathBuf,
     samples: std::sync::Mutex<Samples>,
+    /// Serves the listener inside the job's network namespace; ends with the scope.
+    net: Option<ProxyRun>,
     /// Write end of the start gate until the scope has been admitted. Declared last so the
     /// `Drop` body kills the scope before the gate closes (a closed gate also releases bwrap).
     gate: Option<OwnedFd>,
 }
 
 impl TreeScope {
+    /// Write the gate script completely, then close the write end (EOF ends bubblewrap's
+    /// read of the script).
     fn release(&mut self) -> std::io::Result<()> {
         use std::io::Write;
         let Some(gate) = self.gate.take() else {
             return Ok(());
         };
         let mut file = File::from(gate);
-        file.write_all(&[1])
+        file.write_all(GATE_SCRIPT)
     }
 
     /// Kill every process of the scope. Returns whether the request was delivered.
@@ -738,10 +1085,26 @@ impl TreeScope {
         self.samples.lock().unwrap().observations()
     }
 
-    /// Kill the whole scope and wait until it holds no process. The scope directory vanishing
-    /// counts as empty.
+    /// Proxy facts of a network run (content-free counts plus the local-only denied hosts).
+    pub(super) fn network_observation(&self) -> Option<NetworkObservation> {
+        self.net
+            .as_ref()
+            .map(|net| super::network_observation(&net.handle, net.hosts))
+    }
+
+    /// End the proxy: no more accepts, open tunnels and the listener close with its tasks.
+    fn stop_proxy(&self) {
+        if let Some(net) = &self.net {
+            net.handle.shutdown();
+        }
+    }
+
+    /// Kill the whole scope, wait until it holds no process and stop the proxy. The scope
+    /// directory vanishing counts as empty.
     pub(super) async fn teardown(&self) -> Result<()> {
-        self.teardown_within(TEARDOWN_TIMEOUT).await
+        let result = self.teardown_within(TEARDOWN_TIMEOUT).await;
+        self.stop_proxy();
+        result
     }
 
     async fn teardown_within(&self, timeout: Duration) -> Result<()> {
@@ -772,6 +1135,7 @@ impl Drop for TreeScope {
         // Last resort for dropped futures and error paths; `teardown` already did the
         // waiting on the normal paths. The gate field closes after this body.
         self.kill();
+        self.stop_proxy();
     }
 }
 
@@ -994,6 +1358,7 @@ mod tests {
                 "--quiet",
                 "--collect",
                 "--unit=ww-job-x",
+                "--description=werkWorker job",
                 "-p",
                 "TasksMax=128",
                 "-p",
@@ -1005,9 +1370,320 @@ mod tests {
         );
     }
 
+    fn tree_required() -> bool {
+        std::env::var_os("REQUIRE_LINUX_TREE").is_some_and(|value| value == "1")
+    }
+
+    /// Run `payload` (a shell script) through the gate with bubblewrap directly and a minimal
+    /// argument list; `deliver` decides what the host writes before closing the write end.
+    /// Returns the exit status and whether the payload left its mark.
+    fn run_gated(deliver: Option<&[u8]>, marker: &str) -> (std::process::ExitStatus, bool) {
+        use std::os::unix::process::CommandExt;
+        let out = tempfile::tempdir().unwrap();
+        let (read, write) = gate_pipe().unwrap();
+        let read_raw = read.as_raw_fd();
+        let launcher = std::env::var_os("WERK_WORKER_BWRAP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Sandbox::default().bubblewrap);
+        let mut command = std::process::Command::new(launcher);
+        command
+            .args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--new-session",
+                "--cap-drop",
+                "ALL",
+                "--clearenv",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+            ])
+            .arg("--bind")
+            .arg(out.path())
+            .arg("/out")
+            .arg("--ro-bind-data")
+            .arg(read_raw.to_string())
+            .arg(GATE_PATH)
+            .arg("--")
+            .args([
+                "/bin/sh",
+                GATE_PATH,
+                "/bin/sh",
+                "-c",
+                "touch /out/ran",
+                marker,
+            ])
+            .stdin(std::process::Stdio::null());
+        // SAFETY: only fcntl before exec; the write end stays close-on-exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(read_raw, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn bubblewrap");
+        drop(read);
+        if let Some(bytes) = deliver {
+            use std::io::Write;
+            File::from(write).write_all(bytes).unwrap();
+        } else {
+            drop(write);
+        }
+        let status = child.wait().unwrap();
+        (status, out.path().join("ran").exists())
+    }
+
+    fn processes_with(marker: &str) -> usize {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                std::fs::read(entry.path().join("cmdline"))
+                    .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(marker))
+            })
+            .count()
+    }
+
+    #[test]
+    fn empty_gate_never_starts_the_payload() {
+        if !tree_required() {
+            eprintln!("SKIP empty_gate_never_starts_the_payload: REQUIRE_LINUX_TREE is not 1");
+            return;
+        }
+        let marker = format!("ww-gate-empty-{}", std::process::id());
+        let (status, ran) = run_gated(None, &marker);
+        assert!(status.success(), "{status:?}");
+        assert!(!ran, "the payload ran although the gate carried no script");
+        assert_eq!(processes_with(&marker), 0);
+    }
+
+    #[test]
+    fn written_gate_starts_the_payload() {
+        if !tree_required() {
+            eprintln!("SKIP written_gate_starts_the_payload: REQUIRE_LINUX_TREE is not 1");
+            return;
+        }
+        let marker = format!("ww-gate-open-{}", std::process::id());
+        let (status, ran) = run_gated(Some(GATE_SCRIPT), &marker);
+        assert!(status.success(), "{status:?}");
+        assert!(ran, "the payload did not run after the gate was written");
+        assert_eq!(processes_with(&marker), 0);
+    }
+
+    /// Directory shared by the parent test and its doomed host (`gate_host_loss_helper`).
+    const GATE_LOSS_DIR: &str = "WW_TREE_GATE_LOSS_DIR";
+
+    fn gate_loss_sandbox(base: &Path) -> Sandbox {
+        Sandbox {
+            bubblewrap: std::env::var_os("WERK_WORKER_BWRAP")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Sandbox::default().bubblewrap),
+            limits: ProcessLimits {
+                timeout_ms: 300_000,
+                memory_bytes: 1 << 30,
+                processes: 128,
+                cpu_seconds: 300,
+                ..Default::default()
+            },
+            native: NativeSandboxConfig {
+                linux_process_tree: Some(LinuxProcessTreeConfig {
+                    toolchain: base.join("toolchain"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The doomed host of `host_loss_while_parked_at_the_gate_never_runs_the_payload`. It
+    /// drives the same internal steps as a real run (prepare, build, spawn) but stops before
+    /// `admit` could open the gate, so the gate stays shut by construction. Without the guard
+    /// variable (every normal run) it returns at once. Test-only code; nothing here is
+    /// reachable from a normal host.
+    #[tokio::test]
+    async fn gate_host_loss_helper() {
+        let Some(base) = std::env::var_os(GATE_LOSS_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let sandbox = gate_loss_sandbox(&base);
+        let workspace = Workspace::open(&base.join("ws")).await.unwrap();
+        let mut plan = prepare(&sandbox, &workspace).unwrap();
+        let argv = [
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "touch /workspace/ran; sleep 41250".to_owned(),
+        ];
+        let mut command = sandbox
+            .build_command(
+                Some(&workspace),
+                true,
+                &argv,
+                ".",
+                false,
+                false,
+                Some(&plan),
+            )
+            .await
+            .unwrap();
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        plan.close_child_ends();
+        let pid = child.id().unwrap();
+        // Wait until the launcher sits in its job scope, exactly the state in which `admit`
+        // would verify the scope and open the gate.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let dir = loop {
+            assert!(child.try_wait().unwrap().is_none(), "launcher exited early");
+            assert!(std::time::Instant::now() < deadline, "no job scope");
+            if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                && let Some(dir) = parse_scope_path(&text, plan.uid, &plan.unit).unwrap()
+            {
+                break dir;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let limits = sandbox.limits.clone();
+        verify_scope(&dir, &limits, plan.uid).unwrap();
+        // The gate write end is still held by `plan`. Announce, then wait to be killed.
+        let note = base.join("parked.tmp");
+        std::fs::write(&note, dir.to_string_lossy().as_bytes()).unwrap();
+        std::fs::rename(&note, base.join("parked")).unwrap();
+        std::thread::sleep(Duration::from_secs(300));
+        drop((plan, child));
+    }
+
+    /// Kills and reaps the doomed host however the test ends.
+    struct HostGuard(std::process::Child);
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn host_loss_while_parked_at_the_gate_never_runs_the_payload() {
+        let available = Session::check(&LinuxProcessTreeConfig::default()).is_ok()
+            && gate_loss_sandbox(Path::new("/")).bubblewrap.is_file();
+        if !available {
+            assert!(
+                !tree_required(),
+                "systemd user session or bubblewrap missing"
+            );
+            eprintln!("SKIP host_loss_while_parked_at_the_gate: no session or bubblewrap");
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("ws")).unwrap();
+        toolchain_in(base.path());
+        let mut host = HostGuard(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::linux_tree::tests::gate_host_loss_helper",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(GATE_LOSS_DIR, base.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // Deterministic: the helper announces only after the launcher is in its verified scope
+        // with the gate still shut.
+        let parked = base.path().join("parked");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !parked.exists() {
+            assert!(
+                host.0.try_wait().unwrap().is_none(),
+                "the helper host exited before it parked at the gate"
+            );
+            assert!(std::time::Instant::now() < deadline, "helper never parked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let scope = PathBuf::from(std::fs::read_to_string(&parked).unwrap());
+        assert!(scope.is_dir(), "the parked job has no scope");
+        assert!(
+            !std::fs::read_to_string(scope.join("cgroup.procs"))
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "no launcher in the scope"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !base.path().join("ws/ran").exists(),
+            "payload ran behind a shut gate"
+        );
+        // Abrupt loss of the host while the sandbox waits at the gate.
+        host.0.kill().unwrap();
+        host.0.wait().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while scope.exists() || processes_with("sleep 41250") > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scope or processes survived the host (scope exists: {})",
+                scope.exists()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !base.path().join("ws/ran").exists(),
+            "the payload ran after the host was lost at the gate"
+        );
+    }
+
+    #[test]
+    fn the_gate_script_and_payload_prefix_are_fixed() {
+        assert_eq!(GATE_SCRIPT, b"exec \"$@\"\n");
+        assert_eq!(GATE_PATH, "/opt/ww-gate");
+    }
+
+    #[test]
+    fn gate_args_use_ro_bind_data() {
+        let args = extra_bwrap_args(
+            Path::new("/home/u/.rustup/toolchains/stable"),
+            11,
+            12,
+            false,
+        );
+        let text: Vec<_> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &text[text.len() - 3..],
+            ["--ro-bind-data", "11", "/opt/ww-gate"]
+        );
+        assert!(!text.iter().any(|a| a == "--block-fd"));
+    }
+
     #[test]
     fn bubblewrap_gets_the_toolchain_read_only_and_the_gate() {
-        let args = extra_bwrap_args(Path::new("/home/u/.rustup/toolchains/stable"), 11);
+        let args = extra_bwrap_args(
+            Path::new("/home/u/.rustup/toolchains/stable"),
+            11,
+            12,
+            false,
+        );
         let text: Vec<_> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1028,8 +1704,108 @@ mod tests {
             text.windows(3)
                 .any(|w| w == ["--setenv", "CARGO_HOME", "/tmp/cargo-home"])
         );
-        assert_eq!(&text[text.len() - 2..], ["--block-fd", "11"]);
+        assert_eq!(&text[text.len() - 3..], ["--ro-bind-data", "11", GATE_PATH]);
         assert!(!text.iter().any(|a| a == "--"));
+        // Offline: the report fd, no certificate mount.
+        assert!(text.windows(2).any(|w| w == ["--info-fd", "12"]));
+        assert!(!text.iter().any(|a| a == CA_DIR));
+    }
+
+    #[test]
+    fn a_network_run_mounts_the_certificates_read_only_without_skipping() {
+        let args = extra_bwrap_args(Path::new("/t"), 11, 12, true);
+        let text: Vec<_> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            text.windows(3)
+                .any(|w| w == ["--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs"])
+        );
+        assert_eq!(&text[text.len() - 3..], ["--ro-bind-data", "11", GATE_PATH]);
+    }
+
+    #[test]
+    fn info_fd_json_is_parsed_and_bounded() {
+        assert_eq!(
+            parse_info_pid(
+                b"{
+    \"child-pid\": 12345
+}
+"
+            )
+            .unwrap(),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_info_pid(br#"{"child-pid":7,"other":1}"#).unwrap(),
+            Some(7)
+        );
+        // Incomplete: wait for more.
+        assert_eq!(parse_info_pid(b"").unwrap(), None);
+        assert_eq!(
+            parse_info_pid(
+                b"{
+  \"child-pid\": 12"
+            )
+            .unwrap(),
+            None
+        );
+        // Complete but wrong.
+        for bad in [
+            &b"{}"[..],
+            br#"{"child-pid":0}"#,
+            br#"{"child-pid":-3}"#,
+            br#"{"child-pid":"7"}"#,
+            br#"{"child-pid":4294967296}"#,
+            br#"[1]"#,
+            b"garbage",
+            br#"{"child-pid":7} trailing"#,
+        ] {
+            assert!(
+                parse_info_pid(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // Bounded: more than 4 KiB is refused even while it still looks incomplete.
+        let mut long = b"{\"child-pid\":7,\"x\":\"".to_vec();
+        long.extend(std::iter::repeat_n(b'a', INFO_LIMIT));
+        assert!(parse_info_pid(&long).is_err());
+    }
+
+    #[test]
+    fn the_network_is_offered_only_with_hosts_and_a_trusted_ca() {
+        let ok: Result<()> = Ok(());
+        let missing: Result<()> = Err(WorkerError::new("sandbox_network_ca_missing", "x"));
+        assert!(offers_network(1, &ok));
+        assert!(!offers_network(0, &ok));
+        assert!(!offers_network(3, &missing));
+        assert!(!offers_network(0, &missing));
+    }
+
+    #[test]
+    fn the_info_pipe_reads_without_blocking_and_is_close_on_exec() {
+        let (read, write) = info_pipe().unwrap();
+        for fd in [&read, &write] {
+            assert!(fd.as_raw_fd() >= 10);
+            // SAFETY: querying flags of a descriptor this test owns.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        }
+        // SAFETY: querying flags of descriptors this test owns.
+        let (read_flags, write_flags) = unsafe {
+            (
+                libc::fcntl(read.as_raw_fd(), libc::F_GETFL),
+                libc::fcntl(write.as_raw_fd(), libc::F_GETFL),
+            )
+        };
+        assert!(read_flags & libc::O_NONBLOCK != 0);
+        assert!(write_flags & libc::O_NONBLOCK == 0);
+        use std::io::Read;
+        let mut file = File::from(read);
+        let error = file.read(&mut [0u8; 4]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]
@@ -1159,6 +1935,7 @@ mod tests {
         let scope = TreeScope {
             dir: PathBuf::from("/nonexistent/ww-job-gone.scope"),
             samples: std::sync::Mutex::new(Samples::default()),
+            net: None,
             gate: None,
         };
         scope.teardown().await.unwrap();
@@ -1172,6 +1949,7 @@ mod tests {
         let scope = TreeScope {
             dir: dir.path().to_owned(),
             samples: std::sync::Mutex::new(Samples::default()),
+            net: None,
             gate: None,
         };
         scope.teardown().await.unwrap();
@@ -1186,5 +1964,304 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "cleanup_failed");
+    }
+
+    /// A job started like a real run (prepare, build, spawn) that stops before `admit`, so the
+    /// gate stays shut. Test-only; nothing here is reachable from a normal host.
+    struct Parked {
+        _base: tempfile::TempDir,
+        sandbox: Sandbox,
+        plan: TreePlan,
+        child: tokio::process::Child,
+        dir: PathBuf,
+        ran: PathBuf,
+    }
+
+    impl Drop for Parked {
+        fn drop(&mut self) {
+            if !self.dir.as_os_str().is_empty() {
+                let _ = std::fs::write(self.dir.join("cgroup.kill"), "1");
+            }
+            let _ = self.child.start_kill();
+        }
+    }
+
+    /// `None` (after a SKIP note) when the host cannot run the profile.
+    async fn park(network: bool) -> Option<Parked> {
+        park_with(network.then_some(&["example.com"][..])).await
+    }
+
+    /// Like `park`; `hosts` (when given) is the approved allowlist of a network run.
+    async fn park_with(hosts: Option<&[&str]>) -> Option<Parked> {
+        let network = hosts.is_some();
+        let available = Session::check(&LinuxProcessTreeConfig::default()).is_ok()
+            && gate_loss_sandbox(Path::new("/")).bubblewrap.is_file();
+        if !available {
+            assert!(
+                !tree_required(),
+                "systemd user session or bubblewrap missing"
+            );
+            eprintln!("SKIP parked job: no session or bubblewrap");
+            return None;
+        }
+        if network && linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE)).is_err() {
+            assert!(!tree_required(), "no trusted CA bundle on this host");
+            eprintln!("SKIP parked network job: no trusted CA bundle");
+            return None;
+        }
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("ws")).unwrap();
+        toolchain_in(base.path());
+        let mut sandbox = gate_loss_sandbox(base.path());
+        if let Some(hosts) = hosts {
+            sandbox.native.net_allowlist = Allowlist::from_entries(hosts.iter().copied());
+        }
+        let workspace = Workspace::open(&base.path().join("ws")).await.unwrap();
+        let mut plan = prepare(&sandbox, &workspace).unwrap();
+        let argv = [
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "touch /workspace/ran; sleep 600".to_owned(),
+        ];
+        let mut command = sandbox
+            .build_command(
+                Some(&workspace),
+                true,
+                &argv,
+                ".",
+                false,
+                false,
+                Some(&plan),
+            )
+            .await
+            .unwrap();
+        let child = command.spawn().unwrap();
+        drop(command);
+        plan.close_child_ends();
+        let mut parked = Parked {
+            dir: PathBuf::new(),
+            ran: base.path().join("ws/ran"),
+            _base: base,
+            sandbox,
+            plan,
+            child,
+        };
+        let pid = parked.child.id().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(
+                parked.child.try_wait().unwrap().is_none(),
+                "launcher exited early"
+            );
+            assert!(std::time::Instant::now() < deadline, "no job scope");
+            if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                && let Some(dir) =
+                    parse_scope_path(&text, parked.plan.uid, &parked.plan.unit).unwrap()
+            {
+                parked.dir = dir;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let limits = parked.sandbox.limits.clone();
+        verify_scope(&parked.dir, &limits, parked.plan.uid).unwrap();
+        Some(parked)
+    }
+
+    fn net_inode_of(pid: &str) -> Option<u64> {
+        std::fs::metadata(format!("/proc/{pid}/ns/net"))
+            .ok()
+            .map(|meta| meta.ino())
+    }
+
+    /// The sandbox's own process: a member of the scope in a network namespace of its own.
+    async fn sandbox_pid(scope: &Path) -> (u32, u64) {
+        let own = net_inode_of("self").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let procs = std::fs::read_to_string(scope.join("cgroup.procs")).unwrap_or_default();
+            for pid in procs.split_whitespace() {
+                if let Some(inode) = net_inode_of(pid)
+                    && inode != own
+                {
+                    return (pid.parse().unwrap(), inode);
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no sandbox process in its own namespace"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Sockets of this process that live in the network namespace `ns`.
+    fn sockets_in_namespace(ns: u64) -> usize {
+        let mut found = 0;
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            let is_socket = std::fs::read_link(entry.path())
+                .is_ok_and(|target| target.to_string_lossy().starts_with("socket:"));
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<RawFd>() else {
+                continue;
+            };
+            if !is_socket {
+                continue;
+            }
+            // SAFETY: SIOCGSKNS takes no argument and returns a new descriptor (or an error
+            // when the descriptor was closed meanwhile).
+            let raw = unsafe { libc::ioctl(fd, 0x894c as _) };
+            if raw < 0 {
+                continue;
+            }
+            // SAFETY: a fresh descriptor that nothing else owns.
+            let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+            if File::from(owned)
+                .metadata()
+                .is_ok_and(|meta| meta.ino() == ns)
+            {
+                found += 1;
+            }
+        }
+        found
+    }
+
+    /// After a refused or cancelled admission: no payload, no scope, no process, no socket of
+    /// the job's namespace left in the host.
+    async fn assert_nothing_left(parked: &Parked, launcher: u32, sandbox: Option<(u32, u64)>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while parked.dir.exists()
+            || Path::new(&format!("/proc/{launcher}")).exists()
+            || sandbox.is_some_and(|(pid, _)| Path::new(&format!("/proc/{pid}")).exists())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scope or process survived (scope exists: {})",
+                parked.dir.exists()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!parked.ran.exists(), "the payload ran behind a shut gate");
+        if let Some((_, ns)) = sandbox {
+            assert_eq!(sockets_in_namespace(ns), 0, "a socket of the job is left");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_listener_fails_closed_and_leaves_nothing() {
+        let Some(mut parked) = park(true).await else {
+            return;
+        };
+        let launcher = parked.child.id().unwrap();
+        let (pid, ns) = sandbox_pid(&parked.dir).await;
+        // Occupy the port inside the job's namespace first: the host's own listener must fail.
+        let blocker = tokio::task::spawn_blocking(move || {
+            linux_netns::listen_in(pid, PROXY_PORT, Duration::from_secs(3))
+        })
+        .await
+        .unwrap()
+        .expect("the test's own listener");
+        let mut stderr = parked.child.stderr.take().unwrap();
+        let limits = parked.sandbox.limits.clone();
+        let error = parked
+            .plan
+            .admit(
+                &mut parked.child,
+                &limits,
+                &CancellationToken::new(),
+                &mut stderr,
+            )
+            .await
+            .err()
+            .expect("admission must fail when the listener cannot be opened");
+        assert_eq!(error.code, "network_unavailable", "{}", error.message);
+        drop(blocker);
+        assert_nothing_left(&parked, launcher, Some((pid, ns))).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_admission_leaves_nothing_and_never_opens_the_gate() {
+        let Some(mut parked) = park(true).await else {
+            return;
+        };
+        let launcher = parked.child.id().unwrap();
+        let sandbox = sandbox_pid(&parked.dir).await;
+        let mut stderr = parked.child.stderr.take().unwrap();
+        let limits = parked.sandbox.limits.clone();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = parked
+            .plan
+            .admit(&mut parked.child, &limits, &cancel, &mut stderr)
+            .await
+            .err()
+            .expect("a cancelled admission must fail");
+        assert_eq!(error.code, "cancelled");
+        assert_nothing_left(&parked, launcher, Some(sandbox)).await;
+    }
+
+    #[tokio::test]
+    async fn the_token_is_in_no_command_line_and_the_scope_description_is_fixed() {
+        // Both crates hosts approved: the run also carries CARGO_HTTP_PROXY (with the token).
+        let Some(mut parked) = park_with(Some(&["index.crates.io", "static.crates.io"])).await
+        else {
+            return;
+        };
+        assert!(
+            !parked.plan.cargo_offline(),
+            "the run is meant to carry the cargo proxy"
+        );
+        let token = parked.plan.network.as_ref().unwrap().token.clone();
+        sandbox_pid(&parked.dir).await;
+        let procs = std::fs::read_to_string(parked.dir.join("cgroup.procs")).unwrap();
+        let mut seen = 0;
+        for pid in procs.split_whitespace() {
+            let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            // Never print the command line itself: it could contain the token.
+            assert!(
+                !text.contains(&token),
+                "the token is in the command line of {pid}"
+            );
+            for name in ["HTTPS_PROXY", "CARGO_HTTP_PROXY"] {
+                assert!(
+                    !text.contains(name),
+                    "{name} is in the command line of {pid}"
+                );
+            }
+            seen += 1;
+        }
+        assert!(seen > 0, "no process of the scope could be inspected");
+        let shown = std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                &format!("{}.scope", parked.plan.unit),
+                "-p",
+                "Description",
+                "--value",
+            ])
+            .env("XDG_RUNTIME_DIR", &parked.plan.runtime_dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&shown.stdout).trim(),
+            "werkWorker job",
+            "{}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        // End like a real run: reap the launcher and confirm the scope empty, not only Drop.
+        reap(&mut parked.child, Some(&parked.dir)).await;
+        let scope = TreeScope {
+            dir: parked.dir.clone(),
+            samples: std::sync::Mutex::new(Samples::default()),
+            net: None,
+            gate: None,
+        };
+        scope
+            .teardown()
+            .await
+            .expect("the scope is confirmed empty");
     }
 }

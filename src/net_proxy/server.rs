@@ -438,13 +438,9 @@ fn bind_unix_private(path: &std::path::Path) -> Result<tokio::net::UnixListener,
     Ok(listener)
 }
 
-pub async fn start(
-    cfg: ProxyConfig,
-    allow: Allowlist,
-    resolver: Arc<dyn Resolver>,
-) -> Result<ProxyHandle, WorkerError> {
+fn new_shared(cfg: ProxyConfig, allow: Allowlist, resolver: Arc<dyn Resolver>) -> Arc<Shared> {
     let token = cfg.token.clone().unwrap_or_else(generate_token);
-    let shared = Arc::new(Shared {
+    Arc::new(Shared {
         permits: Arc::new(Semaphore::new(cfg.limits.max_connections)),
         pre_auth: Arc::new(Semaphore::new(cfg.limits.max_pre_auth.max(1))),
         token,
@@ -455,7 +451,63 @@ pub async fn start(
         total_bytes: AtomicU64::new(0),
         cancel: CancellationToken::new(),
         cfg,
+    })
+}
+
+/// Accept loop of one TCP listener. It ends, and drops (closes) the listener, on cancel.
+fn spawn_tcp_accept(sh: Arc<Shared>, listener: TcpListener) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sh.cancel.cancelled() => break,
+                r = listener.accept() => match r {
+                    Ok((s, _)) => spawn_conn(sh.clone(), s),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                },
+            }
+        }
     });
+}
+
+fn handle_for(shared: Arc<Shared>, addrs: Vec<SocketAddr>) -> ProxyHandle {
+    ProxyHandle {
+        life: Arc::new(ProxyLife(shared.cancel.clone())),
+        shared,
+        addrs,
+        #[cfg(unix)]
+        unix_path: None,
+    }
+}
+
+/// Serves an already bound and listening socket (for example one opened inside a job's network
+/// namespace). `cfg.bind` and `cfg.reserve_range` are ignored. Shutdown stops the accept loop
+/// and closes the listener.
+pub async fn start_on(
+    listener: std::net::TcpListener,
+    cfg: ProxyConfig,
+    allow: Allowlist,
+    resolver: Arc<dyn Resolver>,
+) -> Result<ProxyHandle, WorkerError> {
+    let serve_err = |e: std::io::Error| {
+        WorkerError::new(
+            "proxy_bind_failed",
+            format!("Cannot serve proxy listener: {e}"),
+        )
+    };
+    listener.set_nonblocking(true).map_err(serve_err)?;
+    let addr = listener.local_addr().map_err(serve_err)?;
+    let listener = TcpListener::from_std(listener).map_err(serve_err)?;
+    let shared = new_shared(cfg, allow, resolver);
+    spawn_tcp_accept(shared.clone(), listener);
+    Ok(handle_for(shared, vec![addr]))
+}
+
+pub async fn start(
+    cfg: ProxyConfig,
+    allow: Allowlist,
+    resolver: Arc<dyn Resolver>,
+) -> Result<ProxyHandle, WorkerError> {
+    let shared = new_shared(cfg, allow, resolver);
     #[cfg(unix)]
     if let Bind::Unix(path) = shared.cfg.bind.clone() {
         let _ = std::fs::remove_file(&path);
@@ -472,12 +524,9 @@ pub async fn start(
                 }
             }
         });
-        return Ok(ProxyHandle {
-            life: Arc::new(ProxyLife(shared.cancel.clone())),
-            shared,
-            addrs: Vec::new(),
-            unix_path: Some(path),
-        });
+        let mut handle = handle_for(shared, Vec::new());
+        handle.unix_path = Some(path);
+        return Ok(handle);
     }
     let mut addrs = Vec::new();
     let listeners = bind_tcp(&shared.cfg.bind, shared.cfg.reserve_range).await?;
@@ -497,26 +546,9 @@ pub async fn start(
     }
     for listener in listeners {
         addrs.push(listener.local_addr().map_err(bind_err)?);
-        let sh = shared.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = sh.cancel.cancelled() => break,
-                    r = listener.accept() => match r {
-                        Ok((s, _)) => spawn_conn(sh.clone(), s),
-                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                    },
-                }
-            }
-        });
+        spawn_tcp_accept(shared.clone(), listener);
     }
-    Ok(ProxyHandle {
-        life: Arc::new(ProxyLife(shared.cancel.clone())),
-        shared,
-        addrs,
-        #[cfg(unix)]
-        unix_path: None,
-    })
+    Ok(handle_for(shared, addrs))
 }
 
 fn spawn_conn<S>(sh: Arc<Shared>, stream: S)

@@ -39,7 +39,10 @@ On Linux, an opt-in process-tree profile (`bubblewrap-tree`) replaces the UID-wi
 RLIMIT_NPROC and RLIMIT_AS with a per-job cgroup v2 scope (`pids.max`,
 `memory.max`, no swap), mounts the Rust toolchain read-only and ends the whole
 scope with `cgroup.kill`. It needs a systemd user session and is selected with
-`ww sandbox setup`; see [Linux process-tree profile](linux-process-tree.md).
+`ww sandbox setup`; see [Linux process-tree profile](linux-process-tree.md). With hosts approved
+by `ww sandbox net allow` it offers the network only through a per-run host proxy. Both Linux
+process profiles load a seccomp filter (nested namespaces, mount API, `AF_VSOCK` and other unused
+socket families denied); the browser launch does not yet.
 
 Implementation is not evidence of native conformance. The macOS mode has a
 narrower path, IPC and lifecycle contract than the Linux backend and does not

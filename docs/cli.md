@@ -188,7 +188,8 @@ ww sandbox status [--json]
 ww sandbox attach <FOLDER> [--deny-file FILE] [--yes] [--dry-run] [--json]
 ww sandbox detach <FOLDER> [--yes] [--dry-run] [--json]
 ww sandbox fetch  [--workspace DIR] [--dry-run] [--yes]
-ww sandbox net allow <HOST[:PORT]> [--project | --session]
+ww sandbox net allow (<HOST[:PORT]> | --preset <NAME> [--yes]) [--project | --session]
+ww sandbox net presets
 ww sandbox net list
 ww sandbox net revoke <HOST[:PORT]>
 ww sandbox list   [--json]
@@ -237,7 +238,7 @@ a read-only CA bundle (`--ca-bundle`, default the Git for Windows bundle; the pr
 its hash) and copies of Git for Windows and Python with pip when found (`--with-git`,
 `--with-python`, `--no-git`, `--no-python`; the preview lists them with their size). Setup warns
 when something already listens in the port range. Programs then reach only hosts you approve, by exact name, through the host's local
-proxy; everything else stays blocked and cargo stays offline. It needs a fresh setup: run
+proxy; everything else stays blocked and cargo stays offline on Windows. It needs a fresh setup: run
 `ww sandbox remove` first if a sandbox without the option exists. See
 [Network for approved hosts](windows-process-tree-provisioning.md#network-for-approved-hosts-optional).
 
@@ -252,8 +253,10 @@ call, so a `revoke` in another terminal applies at once), appear in `ww data lis
 `rust` (index.crates.io, static.crates.io, crates.io), `python` (pypi.org, files.pythonhosted.org) and
 `github` (github.com, codeload.github.com, objects.githubusercontent.com). `ww sandbox net allow --preset <name>
 [--project|--session]` shows the exact hosts (port 443, no wildcards) and asks before approving them (`--yes` skips
-the question). The `rust` group is for tools with their own TLS, not for cargo: cargo stays offline in the sandbox, so use
-`ww sandbox fetch` for dependencies. When a run's receipt reports
+the question). On Windows the `rust` group is for tools with their own TLS, not for cargo: cargo stays offline in the
+sandbox, so use `ww sandbox fetch` for dependencies. In the Linux process-tree profile cargo downloads go through the
+run's proxy while `index.crates.io` and `static.crates.io` are approved (the `rust` preset approves both); without them
+cargo stays offline. When a run's receipt reports
 `network: N allowed · M denied hosts`, the refused hosts are listed on your console (at most 16, as "requested by the
 sandbox"; only the ones that are plain host names come with a ready `ww sandbox net allow <host>` command);
 run the command again afterwards. A denial the proxy cannot attribute to a host (for example a request without the run's proxy
@@ -369,8 +372,10 @@ untouched. If `~/.config/werkworker` is yours and writable by group or others (u
 removes those bits so the file is trusted, and reports it (also with `--dry-run`); a folder that is
 not yours is never changed. `remove` deletes the entry (and the file and folder when nothing else
 remains); saved process limits are removed only when they are exactly the ones setup wrote. `status` shows the profile, the toolchain and the session
-check. Job scopes are transient, so nothing else is persisted. Details:
-[Linux process-tree profile](linux-process-tree.md).
+check. Job scopes are transient, so nothing else is persisted. Hosts approved with
+`ww sandbox net allow` (also on Linux; the approval is saved per project, see above) give a
+tree-profile run network only through the run's host proxy; the default Linux profile has no
+network. Details: [Linux process-tree profile](linux-process-tree.md).
 
 ### sandbox doctor
 

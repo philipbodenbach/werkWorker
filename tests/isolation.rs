@@ -368,6 +368,57 @@ async fn real_sandbox_host_sentinel_network_limits_and_descendant_cleanup() {
     assert!(output.truncated);
     assert_eq!(output.stdout.len(), 256);
 }
+/// The seccomp filter reaches the payload of the default Linux profile (real kernel, so it is
+/// gated like the sandbox test above).
+#[tokio::test]
+async fn default_profile_applies_the_seccomp_filter() {
+    if cfg!(windows) {
+        eprintln!("SKIP bubblewrap seccomp filter on Windows");
+        return;
+    }
+    let sandbox = Sandbox {
+        bubblewrap: std::env::var_os("WERK_WORKER_BWRAP")
+            .map(Into::into)
+            .unwrap_or_else(|| "/usr/bin/bwrap".into()),
+        ..Default::default()
+    };
+    if let Err(error) = sandbox.require_process_backend().await {
+        if std::env::var_os("REQUIRE_SANDBOX").is_some() {
+            panic!("Required real sandbox unavailable: {error}");
+        }
+        eprintln!("SKIP real sandbox: {error}; set REQUIRE_SANDBOX=1 in supported Linux CI");
+        return;
+    }
+    let workspace = TempDir::new().unwrap();
+    let root = Workspace::open(workspace.path()).await.unwrap();
+    let script = "import ctypes,errno
+libc=ctypes.CDLL(None,use_errno=True)
+r=libc.socket(40,1,0)
+print('vsock',r,ctypes.get_errno()==errno.EPERM)
+r=libc.unshare(0x10000000)
+print('unshare',r,ctypes.get_errno()==errno.EPERM)
+r=libc.syscall(435,0,0)
+print('clone3',r,ctypes.get_errno()==errno.ENOSYS)
+";
+    let result = sandbox
+        .run(
+            &root,
+            true,
+            &["/usr/bin/python3".into(), "-c".into(), script.into()],
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        result.stdout,
+        "vsock -1 True
+unshare -1 True
+clone3 -1 True
+"
+    );
+}
 #[tokio::test]
 async fn artifacts_are_bounded_owned_and_hash_verified() {
     let temp = TempDir::new().unwrap();

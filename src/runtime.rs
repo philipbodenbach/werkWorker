@@ -844,6 +844,12 @@ pub struct LinuxProcessTreeConfig {
 }
 
 #[cfg(target_os = "linux")]
+mod linux_net_env;
+#[cfg(target_os = "linux")]
+mod linux_netns;
+#[cfg(target_os = "linux")]
+mod linux_seccomp;
+#[cfg(target_os = "linux")]
 mod linux_tree;
 #[cfg(target_os = "linux")]
 pub use linux_tree::{Session as LinuxSession, check_toolchain as check_linux_toolchain};
@@ -974,6 +980,20 @@ pub struct NetworkObservation {
     pub hosts_approved: u64,
     /// Plain-text reason when approved hosts existed but the network was not offered.
     pub unavailable: Option<String>,
+}
+/// The totals and local-only host list of a finished proxy as the run's observation; shared by
+/// the Windows and the Linux network runs.
+#[cfg(any(windows, target_os = "linux"))]
+fn network_observation(handle: &crate::net_proxy::ProxyHandle, hosts: usize) -> NetworkObservation {
+    let totals = handle.totals();
+    let receipt = handle.receipt();
+    NetworkObservation {
+        allowed_connections: totals.connections_allowed,
+        denied_connections: totals.connections_denied.values().sum(),
+        denied_hosts: receipt.denied_hosts.into_iter().map(|d| d.host).collect(),
+        hosts_approved: hosts as u64,
+        unavailable: None,
+    }
 }
 /// Facts a backend could measure; `None` means unknown, never zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1248,11 +1268,16 @@ impl Sandbox {
             "--setenv",
             "LANG",
             "C.UTF-8",
-            // No network namespace access: make cargo fail at once and clearly.
-            "--setenv",
-            "CARGO_NET_OFFLINE",
-            "true",
         ]);
+        // No network, or a network that is not for Cargo: make cargo fail at once and clearly.
+        if tree.is_none_or(linux_tree::TreePlan::cargo_offline) {
+            command.args(["--setenv", "CARGO_NET_OFFLINE", "true"]);
+        }
+        let args_fd = tree.and_then(linux_tree::TreePlan::args_fd);
+        if let Some(fd) = args_fd {
+            // The proxy variables (with the token) come from a memfd, not the command line.
+            command.arg("--args").arg(fd.to_string());
+        }
         if browser {
             let runtime = crate::browser::runtime_path().ok_or_else(|| {
                 WorkerError::new(
@@ -1301,10 +1326,26 @@ impl Sandbox {
             command.args(["--setenv", "DEBUG", "pw:browser"]);
         }
         let gate_fd = tree.and_then(linux_tree::TreePlan::gate_fd);
+        let info_fd = tree.and_then(linux_tree::TreePlan::info_fd);
         if let Some(tree) = tree {
             command.args(tree.bwrap_args());
         }
+        // Every non-browser run gets the seccomp filter: a sealed memfd that bubblewrap loads
+        // with `--seccomp`. The closure below owns it, so dropping the command after the
+        // spawn closes it in the host.
+        let mut seccomp_fd: Option<std::os::fd::OwnedFd> = None;
+        if !browser && let Some(program) = linux_seccomp::program() {
+            let fd = linux_seccomp::sealed_memfd(&program).map_err(|_| {
+                WorkerError::new("sandbox_unavailable", "Cannot create the seccomp filter")
+            })?;
+            command.arg("--seccomp").arg(fd.as_raw_fd().to_string());
+            seccomp_fd = Some(fd);
+        }
         command.arg("--");
+        if let Some(tree) = tree {
+            // The payload starts through the gate script bubblewrap reads from the gate pipe.
+            command.args(tree.payload_prefix());
+        }
         command.args(argv);
         let limits = self.limits.clone();
         // RLIMIT_NPROC is charged to the real host UID, including threads,
@@ -1355,13 +1396,21 @@ impl Sandbox {
         unsafe {
             command.pre_exec(move || {
                 // Do not inherit the embedding host's control sockets/pipes.
-                // Only the pinned workspace descriptor is passed to bwrap,
-                // which consumes it for mounting and closes it before exec.
+                // Only the descriptors bwrap needs are passed: the pinned
+                // workspace and the seccomp memfd (both Linux profiles), and in
+                // the tree profile also the gate read end, the --info-fd write
+                // end and the --args memfd. bwrap consumes and closes all of
+                // them before exec.
                 if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 4u32) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if workspace_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
                     || gate_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
+                    || info_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
+                    || args_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
+                    || seccomp_fd
+                        .as_ref()
+                        .is_some_and(|fd| libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0)
                 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -1521,10 +1570,17 @@ impl Sandbox {
                     "Cannot start bubblewrap; no host fallback",
                 )
             })?;
+            // The seccomp memfd lives in the command's pre-exec closure; the child has its
+            // own copy.
+            drop(command);
             // Only the child keeps the read end of the start gate.
             if let Some(plan) = tree_plan.as_mut() {
-                plan.close_read_end();
+                plan.close_child_ends();
             }
+            // Approved hosts but no trusted CA bundle: an offline run that says so.
+            let offline_note = tree_plan
+                .as_ref()
+                .and_then(linux_tree::TreePlan::offline_observation);
             let stdout = child.stdout.take().unwrap();
             let mut stderr = child.stderr.take().unwrap();
             // The payload starts only after the host has verified the job scope; any
@@ -1614,7 +1670,10 @@ impl Sandbox {
                     .as_ref()
                     .map(linux_tree::TreeScope::observations)
                     .unwrap_or_default(),
-                network: None,
+                network: tree_scope
+                    .as_ref()
+                    .and_then(linux_tree::TreeScope::network_observation)
+                    .or(offline_note),
                 attachment_notes: Vec::new(),
             })
         }

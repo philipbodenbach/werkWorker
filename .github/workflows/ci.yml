@@ -197,7 +197,13 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$uid"
           cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
           cargo nextest run --locked --test linux_process_tree --no-fail-fast
+          # The gate, listener and seccomp tests are library unit tests that skip without
+          # REQUIRE_LINUX_TREE; run them here as well.
+          cargo nextest run --locked --lib --no-fail-fast -E 'test(/linux_tree|linux_netns|linux_seccomp/)'
+          # Offline first, then online: the hosted runner has internet, and the second run
+          # reaches crates.io only through the run's host proxy.
           python3 scripts/linux-tree-e2e.py
+          python3 scripts/linux-tree-e2e.py --network
       - name: Install isolated Chromium runtime
         if: runner.os == 'Linux'
         run: sh scripts/install-browser.sh --local-deps chromium

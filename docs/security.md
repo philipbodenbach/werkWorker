@@ -37,8 +37,32 @@ read-only `/usr`, fresh `/proc` and `/dev`, private `/tmp`, empty `/home` and
 explicit workspace is bound, read-only unless the host assigned write access.
 The workspace is mounted from its pinned descriptor (`--bind-fd`), preventing
 a path-swap between validation and mount. All host descriptors are marked
-close-on-exec except this consumed mount descriptor. Host stdin is not passed.
+close-on-exec except those bubblewrap consumes: this mount descriptor and the
+seccomp memfd (both Linux profiles), and in the tree profile also the gate read
+end, the `--info-fd` write end and the `--args` memfd. Bubblewrap closes all of
+them before exec. Host stdin is not passed.
 `no_new_privs` and dropped capabilities apply before untrusted execution.
+
+A seccomp filter is loaded into every `process.run` and `process.start` sandbox of both Linux
+profiles (`--seccomp`, one classic BPF program from a sealed memfd, x86_64 and aarch64). It
+denies, with `EPERM`, nested namespaces (`unshare`, `setns`, `clone` with `CLONE_NEW*`), the mount
+API (`mount`, `pivot_root`, `chroot`, `open_tree`, `fsopen` and relatives), every socket family
+except `AF_UNIX`, `AF_INET`, `AF_INET6` and `AF_NETLINK` with `NETLINK_ROUTE` (so no `AF_VSOCK`,
+`AF_PACKET` or `AF_ALG`), `bpf`, `perf_event_open`, `userfaultfd`, `io_uring_*`, the keyring calls,
+`kexec_*`, module loading, `ptrace`, `process_vm_*`, `TIOCSTI`/`TIOCLINUX` and a changed
+`personality`; `clone3` returns `ENOSYS` so libc falls back to `clone`, and x32 system calls are
+denied. The exact list is in [Linux process-tree profile](linux-process-tree.md#seccomp-filter).
+Two WSL 2 findings are closed by it: `AF_VSOCK` was open inside the sandbox and led out of the VM
+(it now fails), and the WSL interop handler would run a Windows executable written by the
+payload; inside the sandbox the handler has no vsock and no interop socket, so it cannot reach
+Windows (the WSL configuration is not changed). The browser launch of the default profile does
+not load the filter yet; that is a documented follow-up. The filter hash and architecture are
+part of the approval descriptor (`seccomp`), so **after updating to the first version with the
+filter, the default `bubblewrap` profile's descriptor changes once and the next process action
+asks for approval again** (a deliberate exception to "descriptor unchanged": the vsock gap affected
+the default profile). The opt-in `bubblewrap-tree` descriptor also changes once (`PROFILE_VERSION`
+1 to 2, new keys `start_gate` and `seccomp`). On another architecture the default profile runs without the filter and
+its descriptor says `"seccomp": false`; the tree profile is then unavailable.
 
 Files use `openat2` with `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV`.
 Relative paths only; no traversal, symlinks, special files or foreign mounts.
@@ -66,10 +90,16 @@ The opt-in Linux process-tree profile (`bubblewrap-tree`) adds what this
 paragraph says is missing: a per-job cgroup v2 quota for tasks and memory in a
 transient systemd user scope, verified by the host before the payload starts
 (start gate), and teardown of the whole scope with `cgroup.kill`. It still
-shares the host kernel, has no network yet and keeps `/usr` and
-`/etc/alternatives` readable; see [Linux process-tree profile](linux-process-tree.md).
+shares the host kernel and keeps `/usr` and `/etc/alternatives` readable. Its start gate is
+fail-closed: bubblewrap reads a fixed gate script (`exec "$@"`, bound with `--ro-bind-data`) that
+the host writes only after admission, so a host that fails or dies before that never starts the
+payload (the former `--block-fd` gate released the payload on end-of-file). The profile also
+carries the network for approved hosts described below; see
+[Linux process-tree profile](linux-process-tree.md).
 
-No network is provided to processes. A fixed approved program/argv can execute
+By default no network is provided to processes; the exception is the tree profile on Linux and
+the Windows tree profile with the network option, where only hosts approved with
+`ww sandbox net allow` are reachable, through a per-run host proxy. A fixed approved program/argv can execute
 arbitrary code from its workspace; the approval UI therefore shows actual mount,
 write and network rights, not a claim to understand subprocess semantics.
 Shell execution is possible only as explicitly requested program/argv (for
@@ -179,8 +209,9 @@ not claimed.
 
 ## Network proxy (developer note)
 
-`net_proxy` is a host-side, CONNECT-only allowlist proxy. It is not yet wired into
-sandbox launches (Windows integration is a separate step). Guarantees:
+`net_proxy` is a host-side, CONNECT-only allowlist proxy. It serves sandbox launches of the
+Windows process-tree profile (N2, below) and of the Linux `bubblewrap-tree` profile (next
+paragraph); the default Linux profile, the browser and macOS do not use it. Guarantees:
 
 - Listens on loopback only (IPv4, plus IPv6 when available) or a mode-0600 Unix
   socket. Every request needs `Proxy-Authorization: Basic base64(run:<token>)` with a
@@ -311,6 +342,26 @@ every range port exclusively (`SO_EXCLUSIVEADDRUSE`, IPv4 and IPv6), a startup p
 runner accepts exactly the host-set proxy variables, and refused host names stay in a local,
 sanitized, in-memory note that the tool result refers to by an opaque id. See
 [provisioning](windows-process-tree-provisioning.md#network-for-approved-hosts-optional).
+
+Linux wiring (tree profile only): a run with at least one approved host and a trusted CA bundle
+gets the network only through a per-run proxy. The proxy runs in the host. Its listening socket
+is opened inside the job's own network namespace (`127.0.0.1:47820`, private to that
+namespace): a forked host child joins the user namespace that owns the sandbox's network
+namespace and then the network namespace, binds and listens, passes the socket back with
+`SCM_RIGHTS` and exits. No werkWorker code runs in the sandbox's mount or PID namespace; a short-lived host helper enters only its user and network namespace to bind the listener, and exits before the payload starts. No host port is bound and no
+host socket is mounted. The sandbox has no other route: direct TCP, UDP, IPv6 and DNS fail
+and the seccomp filter blocks vsock and packet (`AF_PACKET`) sockets; raw IP sockets need `CAP_NET_RAW`, which the sandbox does not have. Before the gate script is written
+the host checks that the sandbox process is in the admitted scope, that the namespace-owning
+user namespace belongs to the host user (a setuid bubblewrap fails this check) and that the
+received socket is the right one; any failure ends the run with `network_unavailable` before the
+payload starts, and the scope is killed and confirmed empty. The per-run token and the proxy
+variables reach bubblewrap through `--args` from a sealed memfd, never a command line, and the
+systemd scope has the fixed description `werkWorker job`. `/etc/ssl/certs` is mounted read-only
+after the bundle was checked (owned by root, not writable by others, all directories above
+likewise); without a trusted bundle the run goes ahead offline. Cargo is online only when both
+`index.crates.io:443` and `static.crates.io:443` are approved (`CARGO_HTTP_PROXY`,
+`CARGO_HTTP_CAINFO`); otherwise `CARGO_NET_OFFLINE=true`. An unapproved host gets `403` with
+`proxy_host_denied`, a request without the token `407`. The same limits as above apply.
 
 ## Delegated workers
 

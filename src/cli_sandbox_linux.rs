@@ -243,8 +243,11 @@ fn plan_json(plan: &SetupPlan, dry_run: bool) -> Value {
             FolderFix::Tighten{from,to} => json!({"path":folder,"mode_before":format!("{from:04o}"),"mode_after":format!("{to:04o}")}),
             _ => Value::Null,
         },
-        "keeps_process_limits":keeps_limits(plan),
-        "process_limits":{"written_by_setup":!keeps_limits(plan),
+        // `null` = unknown: the existing host file cannot be read before the folder is fixed.
+        "keeps_process_limits":if plan.existing_unreadable {Value::Null} else {json!(keeps_limits(plan))},
+        "process_limits":{
+            "written_by_setup":if plan.existing_unreadable {Value::Null} else {json!(!keeps_limits(plan))},
+            "applies_only_if_none_saved":plan.existing_unreadable,
             "limits":match &plan.existing.as_ref().and_then(|c| c.process_limits.clone()) {
                 Some(existing) => json!(existing),
                 None => json!(linux_coding_limits()),
@@ -270,16 +273,22 @@ fn plan_text(plan: &SetupPlan, dry_run: bool) -> String {
     if let Some(line) = fix_text(folder, &plan.fix) {
         text.push_str(&format!("  {line}\n"));
     }
-    if keeps_limits(plan) {
+    let coding = limits_line(&linux_coding_limits());
+    if plan.existing_unreadable {
+        let verb = if dry_run { "would save" } else { "saves" };
+        text.push_str(&format!(
+            "  The existing host file is read after the folder permissions are fixed: saved process limits in it are kept; if it has none, setup {verb} {coding}.\n"
+        ));
+    } else if keeps_limits(plan) {
         text.push_str("  Saved process limits are kept untouched.\n");
+    } else if dry_run {
+        text.push_str(&format!(
+            "  Process limits that setup would save (none saved yet): {coding}.\n"
+        ));
     } else {
         text.push_str(&format!(
-            "  Process limits written (none saved yet): {}.\n",
-            limits_line(&linux_coding_limits())
+            "  Process limits to save (none saved yet): {coding}.\n"
         ));
-    }
-    if plan.existing_unreadable {
-        text.push_str("  An existing host file is read after the folder permissions are fixed.\n");
     }
     text.push_str(&format!(
         "  The toolchain is mounted read-only at /opt/toolchain; nothing is installed. Only {} is written.\n",
@@ -692,5 +701,85 @@ mod tests {
             none.contains("delegated controllers: memory pids"),
             "{none}"
         );
+    }
+
+    fn dummy_plan(existing: Option<HostConfig>, existing_unreadable: bool) -> SetupPlan {
+        SetupPlan {
+            config_path: PathBuf::from("/h/.config/werkworker/native-sandbox.json"),
+            toolchain: PathBuf::from("/t"),
+            from_argument: true,
+            session: LinuxSession {
+                uid: 1000,
+                runtime_dir: PathBuf::from("/run/user/1000"),
+                systemd_run: PathBuf::from("/usr/bin/systemd-run"),
+                controllers: "memory pids".to_owned(),
+            },
+            fix: FolderFix::Fine,
+            existing,
+            existing_unreadable,
+        }
+    }
+
+    #[test]
+    fn the_preview_speaks_in_the_future_tense() {
+        let plan = dummy_plan(None, false);
+        let text = plan_text(&plan, false);
+        assert!(
+            text.contains("Process limits to save (none saved yet): "),
+            "{text}"
+        );
+        assert!(!text.contains("limits written"), "{text}");
+        let dry = plan_text(&plan, true);
+        assert!(
+            dry.contains("Process limits that setup would save (none saved yet): "),
+            "{dry}"
+        );
+        assert!(dry.contains("Dry run: nothing was changed."), "{dry}");
+        let json = plan_json(&plan, false);
+        assert_eq!(json["keeps_process_limits"], false);
+        assert_eq!(json["process_limits"]["written_by_setup"], true);
+        assert_eq!(json["process_limits"]["applies_only_if_none_saved"], false);
+    }
+
+    #[test]
+    fn saved_limits_are_announced_as_kept() {
+        let config = HostConfig {
+            process_limits: Some(ProcessLimits {
+                processes: 7,
+                ..linux_coding_limits()
+            }),
+            ..Default::default()
+        };
+        let plan = dummy_plan(Some(config), false);
+        let text = plan_text(&plan, false);
+        assert!(
+            text.contains("Saved process limits are kept untouched."),
+            "{text}"
+        );
+        assert!(!text.contains("to save"), "{text}");
+        let json = plan_json(&plan, true);
+        assert_eq!(json["keeps_process_limits"], true);
+        assert_eq!(json["process_limits"]["written_by_setup"], false);
+        assert_eq!(json["process_limits"]["limits"]["processes"], 7);
+    }
+
+    #[test]
+    fn an_unreadable_host_file_leaves_the_limits_open() {
+        let plan = dummy_plan(None, true);
+        let text = plan_text(&plan, false);
+        assert!(
+            text.contains("saved process limits in it are kept; if it has none, setup saves"),
+            "{text}"
+        );
+        assert!(text.contains("512 tasks"), "{text}");
+        assert!(!text.contains("none saved yet"), "{text}");
+        let dry = plan_text(&plan, true);
+        assert!(dry.contains("if it has none, setup would save"), "{dry}");
+        let json = plan_json(&plan, true);
+        assert!(json["keeps_process_limits"].is_null());
+        assert!(json["process_limits"]["written_by_setup"].is_null());
+        assert_eq!(json["process_limits"]["applies_only_if_none_saved"], true);
+        assert_eq!(json["process_limits"]["limits"]["processes"], 512);
+        assert_eq!(json["existing_file_unreadable_until_folder_fixed"], true);
     }
 }

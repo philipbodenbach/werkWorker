@@ -77,6 +77,7 @@ impl Sandbox {
                     "host_home":false, "runtime_resources":[{"path":"/usr","access":"read-only"}],
                     "temporary_resources":"private /tmp", "descendants":"PID namespace teardown",
                     "host_exit_cleanup":true, "inode_bound_workspace":true,
+                    "seccomp":linux_seccomp::descriptor(),
                     "resource_scope":"per-process rlimits; UID process ceiling, not aggregate cgroup quotas"
                 })
             }

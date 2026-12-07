@@ -78,7 +78,7 @@ The result decides the architecture for Windows:
 
 ### N4 – Linux and macOS (later, same building blocks)
 
-- **Linux:** Unix socket of the proxy bound into the namespace, small relay in the namespace on `127.0.0.1:<port>`, the network namespace stays separate.
+- **Linux:** implemented for the `bubblewrap-tree` profile, differently from the first sketch (see Result N4). The first sketch was a Unix socket of the proxy bound into the namespace with a small relay in the namespace on `127.0.0.1:<port>`; the network namespace stays separate.
 - **macOS:** Seatbelt rule for exactly one localhost port.
 
 ## Part B – Working in the real checkout
@@ -328,3 +328,15 @@ Independent review of the Windows sandbox, network findings:
 - **Correction:** The runner no longer sets `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY` at any limit (the check in the runner and in the host is dropped). At limit 3, the single-process leaf job of the host alone (`ActiveProcessLimit` 1, checked before resuming) forbids every further process; the console host lies outside this gate.
 - **Schema:** 14 becomes 17 and 16 becomes 18 (filters unchanged; the runner is copied at setup). Manifests with schema 14 and 16 are rejected at start, doctor, status, audit and attach with `sandbox_reprovision_required` (`ww sandbox remove`, then `ww sandbox setup`, if necessary with `--network`, re-attach folders). Detach and removal continue to work (14 to 18 with exact filter comparison).
 - **Not verifiable without re-provisioning:** the native cells with limit 3 in the real sandbox.
+
+## Result N4 – Linux (7 December 2026)
+
+Implemented for the opt-in `bubblewrap-tree` profile. The design differs from the first sketch (Unix socket and relay inside the sandbox): the host opens the proxy listener itself inside the job's network namespace, so no werkWorker code runs in the sandbox's mount or PID namespace (a short-lived host helper enters only its user and network namespace and exits before the payload starts). Details and reasoning: [Linux network design](linux-network-design.md); behaviour and boundaries: [Linux process-tree profile](linux-process-tree.md).
+
+- **Listener:** a forked host child joins the user namespace that owns the sandbox's network namespace and then the network namespace, binds `127.0.0.1:47820`, hands the socket to the host with `SCM_RIGHTS` and exits. The existing `net_proxy` serves it (`start_on`), with a per-run token and the allowlist of the call. The port exists only in the job's namespace, so concurrent runs do not collide and no host port is bound.
+- **Fail closed:** the start gate is a script (`exec "$@"`, `--ro-bind-data`) written only after admission and listener; any failure ends in `network_unavailable` before the payload starts. A setuid bubblewrap (namespace not owned by the host user) is refused the same way.
+- **Environment:** `HTTPS_PROXY` and the other proxy variables, `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `GIT_TERMINAL_PROMPT=0` and more, passed with `--args` from a sealed memfd (the token is in no command line); `/etc/ssl/certs` mounted read-only after the bundle was checked.
+- **Cargo:** online (`CARGO_HTTP_PROXY`, `CARGO_HTTP_CAINFO`) only when both `index.crates.io:443` and `static.crates.io:443` are approved; otherwise `CARGO_NET_OFFLINE=true`. Each run has its own `CARGO_HOME`, so dependencies are downloaded again every time (no cache between runs). Unlike the Windows path (Schannel, `ww sandbox fetch`), the Linux Cargo uses the mounted CA bundle through the proxy.
+- **Filter:** a seccomp program in both Linux profiles denies nested namespaces, the mount API, `AF_VSOCK`, `AF_PACKET` and other unused socket families and a short list of kernel interfaces. The browser launch does not load it yet.
+- **Proof:** `tests/linux_process_tree.rs` (proxy answers 407 and 403, direct TCP/UDP/IPv6/DNS/vsock/packet fail, two runs at once, cleanup on cancel, Cargo environment) and `scripts/linux-tree-e2e.py --network` (real download of a pinned crate through the proxy, approval revoked and the grants file proven gone). `git` and `pip` through the proxy on Linux are not part of the automated proof.
+- **macOS:** unchanged, still open.

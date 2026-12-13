@@ -98,8 +98,7 @@ const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `
 #[cfg(target_os = "linux")]
 const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Linux the process-tree profile needs bubblewrap and a systemd user session (see the doc); `ww sandbox setup --toolchain <dir>` selects it. Or choose a profile that does not need process tools.";
 #[cfg(not(any(windows, target_os = "linux")))]
-const SANDBOX_NEXT: &str =
-    "Run `ww sandbox doctor` for details, or choose a profile that does not need process tools.";
+const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. `ww sandbox setup` sets up the process-tree sandbox on macOS (see the doc); or choose a profile that does not need process tools.";
 #[cfg(windows)]
 const SANDBOX_DOC: &str = WIN_DOC;
 #[cfg(target_os = "linux")]
@@ -129,7 +128,7 @@ static CATALOG: &[Group] = &[
         "The Rust toolchain, the Visual Studio C++ tools or the Windows SDK needed to set up the process sandbox were not found.",
         "Install what the message names, then run `ww sandbox setup` again.", WIN_DOC),
     g!(["sandbox_setup_unsupported"], C::SetupRequired, "Guided sandbox setup not available here",
-        "The guided process sandbox setup currently exists only for Windows.",
+        "This sandbox step is not available on this system: `ww sandbox setup`, `remove` and `status` exist on Windows, Linux and macOS; `attach`, `detach`, `review` and `fetch` exist only on Windows.",
         "Use the sandbox mode that fits this system; see `ww sandbox doctor`.", WIN_DOC),
     g!(["sandbox_already_provisioned"], C::SetupRequired, "Sandbox already set up",
         "A process sandbox is already recorded for this user.",
@@ -315,8 +314,8 @@ static CATALOG: &[Group] = &[
         "A previous sandboxed run is still being cleaned up.",
         "Wait a moment and retry; if it persists run `ww sandbox doctor`.", CLEAN),
     g!(["cleanup_required"], C::CleanupRequired, "Cleanup required first",
-        "A previous run left sandbox objects whose removal was not confirmed.",
-        "Run `ww sandbox status` first: if it says a sandbox run is active, wait for that run (nothing is wrong). Only when it reports no active run, the receipt (incomplete-run.json) is from a crash: run `ww sandbox remove` and then `ww sandbox setup` again.", CLEAN),
+        "A previous run left sandbox objects whose removal was not confirmed, or (macOS) processes of an earlier run in this workspace are still alive after their host was lost.",
+        "Run `ww sandbox status` first: if it says a sandbox run is active, wait for that run (nothing is wrong). Only when it reports no active run, the receipt (incomplete-run.json) is from a crash: run `ww sandbox remove` and then `ww sandbox setup` again. On macOS `ww sandbox status` lists the left-over job directories and their processes, and `ww sandbox remove` ends them and deletes the directories.", CLEAN),
     g!(["cleanup_failed", "cleanup_blocked"], C::CleanupRequired, "Cleanup failed",
         "Some data could not be removed, usually because it is in use or protected.",
         "Close programs using the files and run the cleanup command again.", CLEAN),
@@ -345,7 +344,7 @@ static CATALOG: &[Group] = &[
     g!(["file_limit", "listing_limit"], C::LimitOutput, "Too many files",
         "The operation touched more files or entries than the safety limit allows.",
         "Narrow the path or pattern and retry."),
-    g!(["body_limit", "output_limit", "output_limit_exceeded", "input_limit", "network_limit", "search_page_limit"], C::LimitOutput, "Size limit reached",
+    g!(["body_limit", "output_limit", "input_limit", "network_limit", "search_page_limit"], C::LimitOutput, "Size limit reached",
         "The data was larger than the safety limit for one request or result.",
         "Ask for a smaller range or use a narrower query."),
     g!(["job_limit", "agent_limit", "agent_capacity", "queue_limit", "session_limit", "skill_limit", "browser_limit", "browser_action_limit", "browser_network_limit", "browser_step_too_large", "agents_active"], C::LimitProcess, "Concurrency or count limit reached",
@@ -434,6 +433,12 @@ static CATALOG: &[Group] = &[
     g!(["capability_denied", "ancestor_denied", "agent_denied", "agent_scope", "delegation_disabled", "delegation_level", "reasoning_scope"], C::Approval, "Not permitted by policy",
         "The active profile or parent run does not allow this capability.",
         "Switch to a profile that allows it, or run without that tool.", SEC),
+    g!(["protected_path"], C::Approval, "Protected path",
+        "The target holds werkWorker, repository or user-configuration data that this tool may not change; `.werkworker` and werkWorker's own data may not be read either. `werk.fetch_output` and the on-disk check also refuse the paths that otherwise need a one-time approval (`.env*`, `.vscode`, `.husky`, `.github/workflows`). No profile unlocks it.",
+        "Choose another path. For a path that needs approval, use the file tools and answer Allow once, or change it yourself outside ww.", SEC),
+    g!(["protected_path_approval"], C::Approval, "Protected path needs approval",
+        "This path needs a fresh one-time approval every time.",
+        "Answer with Allow once or Deny.", SEC),
     g!(["approval_denied"], C::Approval, "Approval denied",
         "The request was denied, so the action did not run.",
         "Ask again and approve it if you want it to proceed."),
@@ -456,6 +461,30 @@ static CATALOG: &[Group] = &[
     g!(["images_unsupported", "image_limit", "image_request_rejected", "image_answer", "invalid_image"], C::InvalidInput, "Image problem",
         "The model or request cannot use these images.",
         "Use a model with image support, or attach fewer and smaller images."),
+    g!(["output_limit_exceeded"], C::Provider, "Output length rejected",
+        "The server refused the requested answer length because it exceeds what the model allows.",
+        "Lower the maximum output tokens in `ww setup`, or pick a model with a larger output limit."),
+    g!(["unsupported_tool_calling"], C::Provider, "Tool calling not supported",
+        "The server reports that this model cannot call tools.",
+        "Pick a model with tool calling in `ww setup`, or use a profile that needs no tools.", PROVIDER),
+    g!(["unsupported_image_input"], C::InvalidInput, "Image input not supported",
+        "The server reports that this model or backend cannot read images.",
+        "Use a model with vision support (and its projector/mmproj file), or send the task without images."),
+    g!(["unsupported_chat_options", "unsupported_api_options"], C::Provider, "Request option rejected",
+        "The server does not support one of the request options this model route was given.",
+        "Remove custom options such as temperature or stop from the provider settings in `ww setup`, then retry.", PROVIDER),
+    g!(["unknown_output"], C::InvalidInput, "Output not known to this session",
+        "The output id was not reported by a job of this session on this Werk server (with this credential). Only outputs listed by `werk.get_job` or a finished native task can be saved; ids from other sessions, subagents or servers are refused.",
+        "Run `werk.get_job` for the job again to list its outputs, then use an id from that list."),
+    g!(["output_too_large"], C::Provider, "Output too large",
+        "The output is larger than the 64 MiB download limit (or the server declared a larger size).",
+        "Fetch it another way, or ask the server for a smaller output. Nothing was written."),
+    g!(["output_incomplete"], C::Provider, "Output not completely received",
+        "The download failed, was cut short, or its length did not match what the server declared (no Content-Length, a different Content-Length, or another size than the job listed). The whole download must finish within the connection's timeout_ms (at most 600000 ms = 600 s).",
+        "Retry `werk.fetch_output`; on a slow link to a remote server raise `timeout_ms` first (at most 600 s). On a very slow link a large output cannot be fetched with this tool: 64 MiB at 100 KiB/s needs about 11 minutes. Nothing was written."),
+    g!(["output_unavailable"], C::Provider, "Output no longer available",
+        "The server no longer has this output (expired or removed), or the job does not list it.",
+        "Run the job again, or `werk.get_job` to see which outputs exist. Nothing was written."),
     g!(["reasoning_pending", "reasoning_unavailable", "invalid_reasoning_effort", "invalid_reasoning_profile", "invalid_reasoning_tier"], C::Provider, "Reasoning setting problem",
         "The requested reasoning level is not available for this model.",
         "Pick a reasoning level the model supports in `ww setup` or the TUI."),
@@ -783,6 +812,22 @@ mod tests {
     }
 
     #[test]
+    fn protected_path_codes_have_their_own_guides() {
+        let blocked = guide("protected_path");
+        assert_eq!(blocked.title, "Protected path");
+        assert!(blocked.cause.contains("No profile unlocks it"));
+        assert!(blocked.cause.contains("`.werkworker`"));
+        assert!(blocked.cause.contains("`werk.fetch_output`"));
+        assert!(blocked.next_step.contains("Choose another path"));
+        assert!(blocked.next_step.contains("Allow once"));
+        assert!(blocked.next_step.contains("outside ww"));
+        let asked = guide("protected_path_approval");
+        assert!(asked.cause.contains("fresh one-time approval"));
+        assert!(asked.next_step.contains("Allow once or Deny"));
+        assert_ne!(blocked.title, guide("capability_denied").title);
+    }
+
+    #[test]
     fn catalog_docs_exist() {
         for group in CATALOG {
             if !group.doc.is_empty() {
@@ -930,7 +975,15 @@ Caused by: offline mode",
         #[cfg(windows)]
         assert!(SANDBOX_NEXT.contains("On Windows `ww sandbox setup`") && SANDBOX_DOC == WIN_DOC);
         #[cfg(not(any(windows, target_os = "linux")))]
-        assert!(!SANDBOX_NEXT.contains("setup"));
+        assert!(SANDBOX_NEXT.contains("`ww sandbox setup`"));
+        assert_eq!(
+            render_error(&WorkerError::new("sandbox_setup_unsupported", "x")),
+            format!(
+                "Error [sandbox_setup_unsupported]: Guided sandbox setup not available here\n  Cause: This sandbox step is not available on this system: `ww sandbox setup`, `remove` and `status` exist on Windows, Linux and macOS; `attach`, `detach`, `review` and `fetch` exist only on Windows.\n  Next step: Use the sandbox mode that fits this system; see `ww sandbox doctor`.\n  Details: x\n  See: {WIN_DOC}"
+            )
+        );
+        let cleanup = render_error(&WorkerError::new("cleanup_required", "x"));
+        assert!(cleanup.contains("`ww sandbox status`") && cleanup.contains("`ww sandbox remove`"));
         let unknown = WorkerError::new("brand_new_code", "something odd");
         assert_eq!(
             render_error(&unknown),

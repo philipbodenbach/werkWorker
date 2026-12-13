@@ -480,6 +480,9 @@ fn profile_label(backend: &str, platform: &str) -> String {
         "seatbelt-single-process" | "macos-seatbelt" => {
             "macOS sandbox (one program per run)".into()
         }
+        "seatbelt-tree" => {
+            "macOS process tree (Seatbelt fingerprint; a whole program tree per run)".into()
+        }
         "" => match platform {
             "windows" => "Windows sandbox (not running)".into(),
             "linux" => "Linux bubblewrap (not running)".into(),
@@ -754,6 +757,12 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
   The toolchain is mounted read-only; its path is in the host sandbox configuration.
 ",
         );
+    } else if backend == "seatbelt-tree" {
+        out.push_str(
+            "  macOS process tree: every run is a job with a Seatbelt fingerprint (nothing stays installed).
+  The toolchain and developer directory paths are in the host sandbox configuration; `ww sandbox status` lists orphaned jobs.
+",
+        );
     } else if ctx.platform == "windows" {
         out.push_str(
             "  Single-process profile; no provisioning needed.\n  Process tree not configured (run `ww sandbox setup`, or see --native-sandbox-config).\n",
@@ -821,6 +830,7 @@ pub fn boundary_line(sandbox: &Value) -> Option<String> {
         "bubblewrap" => "Runs in an isolated sandbox",
         "bubblewrap-tree" => "Runs in an isolated sandbox with a process-tree budget",
         "seatbelt-single-process" | "macos-seatbelt" => "Runs in a macOS sandbox",
+        "seatbelt-tree" => "Runs in a macOS sandbox with a process-tree budget",
         _ => "Runs in the sandbox",
     };
     let mut parts = vec![who.to_string()];
@@ -919,6 +929,7 @@ fn receipt_line_with(
         "bubblewrap" => "bubblewrap".into(),
         "bubblewrap-tree" => "process tree".into(),
         "seatbelt-single-process" | "macos-seatbelt" => "macOS sandbox".into(),
+        "seatbelt-tree" => "process tree".into(),
         other => other.into(),
     };
     let mut parts = vec![backend];
@@ -2090,6 +2101,31 @@ Use --verbose for identifiers or --json for the full report.
                 .unwrap()
                 .contains("network unknown")
         );
+    }
+
+    #[test]
+    fn the_macos_process_tree_backend_is_named_in_every_view() {
+        let tree = json!({"backend":"seatbelt-tree","network":false,"limits":limits()});
+        assert!(
+            profile_label("seatbelt-tree", "macos").contains("macOS process tree"),
+            "{}",
+            profile_label("seatbelt-tree", "macos")
+        );
+        let line = boundary_line(&tree).unwrap();
+        assert!(line.contains("process-tree budget"), "{line}");
+        assert!(line.contains("no network"), "{line}");
+        let receipt = json!({"sandbox_receipt":{"schema":1,"backend":"seatbelt-tree",
+            "exit_class":"zero","cleanup_confirmed":true,"total_processes":4}});
+        assert!(receipt_line(&receipt).unwrap().contains("process tree"));
+        let report = json!({"capabilities":{"files":{"available":true},
+            "process":{"available":true,"contract":tree}},"resource_limits":limits()});
+        let text = render_doctor(&report, &ctx("macos"), false);
+        assert!(
+            text.contains("macOS process tree (Seatbelt fingerprint"),
+            "{text}"
+        );
+        assert!(text.contains("every run is a job"), "{text}");
+        assert!(!text.contains("No provisioning needed"), "{text}");
     }
 
     #[test]

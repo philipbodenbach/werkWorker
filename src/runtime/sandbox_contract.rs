@@ -33,6 +33,13 @@ impl Sandbox {
                 "The selected Linux process-tree profile requires Linux",
             ));
         }
+        #[cfg(not(target_os = "macos"))]
+        if self.native.macos_process_tree.is_some() {
+            return Err(WorkerError::new(
+                "sandbox_unavailable",
+                "The selected macOS process-tree profile requires macOS",
+            ));
+        }
         workspace.revalidate().await?;
         if self.limits.timeout_ms == 0
             || self.limits.memory_bytes == 0
@@ -83,7 +90,11 @@ impl Sandbox {
             }
         };
         #[cfg(target_os = "macos")]
-        let mut description = macos::description(self, workspace, writable)?;
+        let mut description = if self.native.macos_process_tree.is_some() {
+            macos_tree::description(self, workspace, writable)?
+        } else {
+            macos::description(self, workspace, writable)?
+        };
         #[cfg(windows)]
         let mut description = if self.native.windows_process_tree.is_some() {
             windows_process_tree::description(self, workspace, writable)?
@@ -241,14 +252,19 @@ impl Sandbox {
         let process = async {
             let workspace = Workspace::open(&path).await?;
             let descriptor = self.execution_description(&workspace, false).await?;
+            // The tree profile is probed with `cargo --version` through the full launch.
+            let probe: Vec<String> = match &self.native.macos_process_tree {
+                Some(tree) => vec![
+                    tree.toolchain
+                        .join("bin/cargo")
+                        .to_string_lossy()
+                        .into_owned(),
+                    "--version".into(),
+                ],
+                None => vec!["/usr/bin/true".into()],
+            };
             let result = self
-                .run(
-                    &workspace,
-                    false,
-                    &["/usr/bin/true".into()],
-                    ".",
-                    CancellationToken::new(),
-                )
+                .run(&workspace, false, &probe, ".", CancellationToken::new())
                 .await?;
             if result.exit_code != Some(0) || result.timed_out || result.cancelled {
                 return Err(WorkerError::new(

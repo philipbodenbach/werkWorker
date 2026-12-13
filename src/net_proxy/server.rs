@@ -502,6 +502,61 @@ pub async fn start_on(
     Ok(handle_for(shared, vec![addr]))
 }
 
+/// Both loopback listeners of one ephemeral port, strictly: `[::1]` that is missing or taken
+/// is an error (there is no IPv4-only fallback), so no other local process can hold `[::1]:P`
+/// and receive a direct connection that the sandbox profile allows for `localhost:P`.
+pub fn bind_loopback_dual_strict() -> Result<Vec<std::net::TcpListener>, WorkerError> {
+    bind_dual_strict_with(&listen_std)
+}
+
+/// [`bind_loopback_dual_strict`] with an injectable socket factory (tests).
+#[doc(hidden)]
+pub fn bind_dual_strict_with(
+    listen: &dyn Fn(SocketAddr) -> std::io::Result<std::net::TcpListener>,
+) -> Result<Vec<std::net::TcpListener>, WorkerError> {
+    let mut last = None;
+    for _ in 0..16 {
+        let v4 = listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).map_err(bind_err)?;
+        let port = v4.local_addr().map_err(bind_err)?.port();
+        match listen(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {
+            Ok(v6) => return Ok(vec![v4, v6]),
+            // The port is taken on ::1 only: try another one.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = Some(e),
+            Err(e) => return Err(bind_err(format!("[::1] is unavailable: {e}"))),
+        }
+    }
+    Err(bind_err(last.map_or("no port".into(), |e| e.to_string())))
+}
+
+/// [`start_on`] for several already bound listeners that share one proxy (one token, one set
+/// of counters).
+pub async fn start_on_many(
+    listeners: Vec<std::net::TcpListener>,
+    cfg: ProxyConfig,
+    allow: Allowlist,
+    resolver: Arc<dyn Resolver>,
+) -> Result<ProxyHandle, WorkerError> {
+    let serve_err = |e: std::io::Error| {
+        WorkerError::new(
+            "proxy_bind_failed",
+            format!("Cannot serve proxy listener: {e}"),
+        )
+    };
+    let mut prepared = Vec::new();
+    for listener in listeners {
+        listener.set_nonblocking(true).map_err(serve_err)?;
+        let addr = listener.local_addr().map_err(serve_err)?;
+        prepared.push((addr, TcpListener::from_std(listener).map_err(serve_err)?));
+    }
+    let shared = new_shared(cfg, allow, resolver);
+    let mut addrs = Vec::new();
+    for (addr, listener) in prepared {
+        addrs.push(addr);
+        spawn_tcp_accept(shared.clone(), listener);
+    }
+    Ok(handle_for(shared, addrs))
+}
+
 pub async fn start(
     cfg: ProxyConfig,
     allow: Allowlist,

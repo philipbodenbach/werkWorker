@@ -24,7 +24,7 @@ use std::os::unix::fs::MetadataExt;
 
 pub(super) const BACKEND: &str = "bubblewrap-tree";
 /// Bump when the launch contract of this profile changes.
-const PROFILE_VERSION: u32 = 2;
+const PROFILE_VERSION: u32 = 3;
 /// The start gate: bubblewrap reads this script from the gate pipe (`--ro-bind-data`) and the
 /// payload is started as `/bin/sh /opt/ww-gate <argv...>`. Until the host writes it the script
 /// is empty, the shell exits and the payload never runs, whatever happens to the host.
@@ -596,6 +596,13 @@ pub(super) struct TreePlan {
     allowlist: Allowlist,
     /// Plain-text reason when approved hosts exist but this run is offline anyway.
     net_unavailable: Option<String>,
+}
+
+impl TreePlan {
+    /// The proxy token of a network run, for output redaction.
+    pub(super) fn token(&self) -> Option<&str> {
+        self.network.as_ref().map(|network| network.token.as_str())
+    }
 }
 
 /// Check the session and the toolchain and prepare the launch of one job.

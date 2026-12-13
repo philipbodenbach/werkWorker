@@ -24,8 +24,38 @@ pub struct ToolContext {
     pub artifacts: Option<ArtifactStore>,
     pub artifact_refs: Vec<ArtifactRef>,
     pub skills: BTreeMap<String, Skill>,
-    pub native_jobs: Vec<String>,
+    /// Native jobs and outputs the session knows about, derived from host-written receipts.
+    pub native_receipts: Vec<crate::core::NativeRef>,
 }
+/// B0 hard tier: `.werkworker`, `.git` (writes) and werkWorker's own settings, data and
+/// state directories are never reachable through the file tools, in prepare and again in
+/// execute. Read-style tools (list, find, search, read_image) are checked on their root.
+/// `on_disk` additionally compares the name the opened object really has (macOS and Windows).
+async fn refuse_protected(
+    tool: &str,
+    args: &Value,
+    ctx: &ToolContext,
+    on_disk: bool,
+) -> Result<()> {
+    let write = matches!(tool, "files.write" | "files.edit" | "files.insert");
+    if !write
+        && !matches!(
+            tool,
+            "files.read" | "files.list" | "files.search" | "files.find" | "files.read_image"
+        )
+    {
+        return Ok(());
+    }
+    let path = crate::policy::workspace_path(field(args, "path")?)?;
+    crate::protected_paths::refuse_hard(path, &ctx.workspace.path, write)?;
+    if on_disk {
+        ctx.workspace
+            .refuse_if_protected_on_disk(path, write)
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 impl ToolContext {
     /// Engine calls retain this guard from preparation through approval and
@@ -416,6 +446,7 @@ impl Tool for Builtin {
                 | "files.read_image"
         ) {
             args["path"] = json!(crate::policy::workspace_path(field(&args, "path")?)?);
+            refuse_protected(&self.name, &args, ctx, false).await?;
         }
         match self.name.as_str() {
             "browser.check" => return crate::browser::prepare(args, ctx).await,
@@ -529,6 +560,19 @@ impl Tool for Builtin {
         #[cfg(windows)]
         let ctx = &admitted;
 
+        if matches!(
+            self.name.as_str(),
+            "files.read"
+                | "files.write"
+                | "files.edit"
+                | "files.insert"
+                | "files.list"
+                | "files.search"
+                | "files.find"
+                | "files.read_image"
+        ) {
+            refuse_protected(&self.name, &args, ctx, true).await?;
+        }
         let value=match self.name.as_str(){
             "files.read"=>{
                 let path=field(&args,"path")?;let bytes=ctx.workspace.read(path,1_048_576).await?;
@@ -833,6 +877,16 @@ impl WerkNativeTool {
                 },
             }));
         }
+        // Saving an output needs the job lookup (`get_job`) to have been allowed and the server
+        // to advertise executable output reads; otherwise the tool does not exist.
+        let outputs_readable = runtime.iter().any(|cap| {
+            cap.id == "api.outputs"
+                && cap.status.executable(experimental)
+                && cap.operations.iter().any(|op| op == "read")
+        });
+        if outputs_readable && allowlist.iter().any(|name| name == "get_job") {
+            tools.push(Arc::new(FetchOutputTool { client }));
+        }
         Ok(tools)
     }
 }
@@ -844,7 +898,11 @@ impl Tool for WerkNativeTool {
     async fn prepare(&self, args: Value, context: &ToolContext) -> Result<Value> {
         if matches!(self.native_name.as_str(), "get_job" | "cancel_job") {
             let job = args["id"].as_str().unwrap_or("");
-            if !context.native_jobs.iter().any(|id| id == job) {
+            if !context
+                .native_receipts
+                .iter()
+                .any(|r| r.job_id.as_deref() == Some(job))
+            {
                 return Err(WorkerError::new(
                     "job_denied",
                     "Native job does not belong to this session",
@@ -872,13 +930,22 @@ impl Tool for WerkNativeTool {
         });
         let result = self
             .client
-            .control_request(reqwest::Method::POST, "/werk/v1/tools/call", Some(call))
+            .control_post_classified("/werk/v1/tools/call", call)
             .await
-            .map_err(|_| {
-                WorkerError::new(
+            .map_err(|failure| match failure {
+                // Only a 4xx rejection (not 408) lands here, so nothing was started; keep its
+                // classification (retryable, retry_after_ms), e.g. of a 429. 5xx and timeouts are `Unknown`.
+                crate::providers::PostFailure::NotAccepted(mut error) => {
+                    error.message = format!(
+                        "Native task was not accepted; nothing was started: {}",
+                        error.message
+                    );
+                    error
+                }
+                crate::providers::PostFailure::Unknown(_) => WorkerError::new(
                     "outcome_unknown",
                     "Native task may have been accepted; reconcile its receipt",
-                )
+                ),
             })?;
         if result["object"] != "werk.tool_result"
             || result["tool_call_id"] != ctx.invocation_id
@@ -889,8 +956,320 @@ impl Tool for WerkNativeTool {
                 "Native receipt correlation mismatch",
             ));
         }
-        Ok(ToolResult::ok(result))
+        let mut result = result;
+        // A server cannot write host fields: drop any `ww_receipt` key it sent, anywhere.
+        strip_ww_receipt(&mut result);
+        let (job_id, output_ids) = harvest(&self.native_name, &result);
+        let mut outcome = ToolResult::ok(result);
+        outcome.ww_receipt = Some(WwReceipt {
+            origin: self.client.origin(),
+            credential_ref: self.client.credential_ref(),
+            job_id,
+            output_ids,
+        });
+        Ok(outcome)
     }
+}
+
+/// Remove every `ww_receipt` key from a server-supplied value.
+fn strip_ww_receipt(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("ww_receipt");
+            map.values_mut().for_each(strip_ww_receipt);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_ww_receipt),
+        _ => {}
+    }
+}
+
+/// The accepted job id and the output ids a native result names: only a job whose `url` is
+/// `/werk/v1/jobs/<id>` and outputs whose `url` is `/werk/v1/outputs/<id>` (and whose `id`,
+/// when present, is the same). Output ids are taken only together with a valid job id and
+/// never from `cancel_job`.
+fn harvest(native_name: &str, result: &Value) -> (Option<String>, Vec<String>) {
+    let job = &result["result"];
+    let job_id = job["id"]
+        .as_str()
+        .zip(job["url"].as_str())
+        .and_then(|(id, url)| {
+            let from_url = url
+                .strip_prefix("/werk/v1/jobs/")
+                .or_else(|| url.strip_prefix("/v1/jobs/"))?;
+            (from_url == id && validate_id(id).is_ok()).then(|| id.to_owned())
+        });
+    let mut output_ids = Vec::new();
+    if job_id.is_some() && native_name != "cancel_job" {
+        for output in job["outputs"].as_array().into_iter().flatten().take(256) {
+            let Some(id) = output["url"]
+                .as_str()
+                .and_then(|url| url.strip_prefix("/werk/v1/outputs/"))
+            else {
+                continue;
+            };
+            let named = output["id"].as_str().is_none_or(|named| named == id);
+            if named && validate_id(id).is_ok() && !output_ids.iter().any(|known| known == id) {
+                output_ids.push(id.to_owned());
+            }
+        }
+    }
+    (job_id, output_ids)
+}
+
+/// The job and output references of a session's invocations: a host receipt when the result
+/// has one, otherwise (results stored before receipts existed) the job named by the result,
+/// bound only to the origin the call was prepared for (empty when none was recorded). A legacy result never names outputs; `FetchOutputTool::job_of` skips legacy entries (`!r.legacy`).
+pub(crate) fn native_refs<'a>(
+    invocations: impl IntoIterator<Item = &'a crate::core::ToolInvocation>,
+) -> Vec<NativeRef> {
+    let mut refs = Vec::new();
+    for invocation in invocations {
+        if !invocation.call.name.starts_with("werk.") {
+            continue;
+        }
+        let Some(result) = &invocation.result else {
+            continue;
+        };
+        if let Some(receipt) = &result.ww_receipt {
+            refs.push(NativeRef::from(receipt));
+            continue;
+        }
+        // No origin recorded: an empty one never equals a client's origin. Legacy entries are
+        // excluded from `werk.fetch_output` by `!r.legacy` in `FetchOutputTool::job_of`.
+        let origin = invocation.prepared["origin"].as_str().unwrap_or("");
+        let (job_id, _) = harvest(&invocation.call.name["werk.".len()..], &result.data);
+        if job_id.is_some() {
+            refs.push(NativeRef {
+                origin: origin.to_owned(),
+                credential_ref: None,
+                legacy: true,
+                job_id,
+                output_ids: vec![],
+            });
+        }
+    }
+    refs
+}
+
+/// Largest output `werk.fetch_output` downloads. Not configurable: it bounds memory.
+pub const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// `werk.fetch_output {output_id, path}`: save an output of a job this session started or
+/// polled into a new workspace file, through the same pinned, create-only, 0600 write path
+/// as `files.write`.
+pub struct FetchOutputTool {
+    client: WerkClient,
+}
+impl FetchOutputTool {
+    const NAME: &'static str = "werk.fetch_output";
+
+    fn definition_value() -> ToolDefinition {
+        ToolDefinition {
+            name: Self::NAME.into(),
+            version: "1".into(),
+            description: "Save an output of a Werk job from this session (see werk.get_job) into a new workspace file. Create-only: an existing path is never overwritten. Writes a file; subject to the host's permission policy. The size and type shown are declared by the server."
+                .into(),
+            input_schema: object(
+                json!({"output_id":{"type":"string","maxLength":128},"path":string()}),
+                &["output_id", "path"],
+            ),
+            effect: Effect::Write,
+            timeout_ms: 600_000,
+            output_limit: 8192,
+            concurrency_safe: false,
+        }
+    }
+
+    /// Validated `(output_id, workspace-relative path)`; refuses escapes and both protected
+    /// tiers (nothing can approve a write into repository or werkWorker metadata here).
+    async fn target<'a>(
+        args: &'a Value,
+        ctx: &ToolContext,
+        on_disk: bool,
+    ) -> Result<(&'a str, &'a str)> {
+        let output_id = field(args, "output_id")?;
+        validate_id(output_id)?;
+        let path = crate::policy::workspace_path(field(args, "path")?)?;
+        if path == "." {
+            return Err(WorkerError::new("path_denied", "Expected a file path"));
+        }
+        crate::protected_paths::refuse_hard(path, &ctx.workspace.path, true)?;
+        if crate::protected_paths::needs_step_up_target(path) {
+            return Err(crate::protected_paths::protected_error());
+        }
+        if on_disk {
+            ctx.workspace
+                .refuse_if_protected_on_disk(path, true)
+                .await?;
+        }
+        Ok((output_id, path))
+    }
+
+    fn job_of(&self, output_id: &str, ctx: &ToolContext) -> Result<String> {
+        ctx.native_receipts
+            .iter()
+            .filter(|r| {
+                !r.legacy
+                    && r.origin == self.client.origin()
+                    && r.credential_ref == self.client.credential_ref()
+            })
+            .find(|r| r.output_ids.iter().any(|id| id == output_id))
+            .and_then(|r| r.job_id.clone())
+            .ok_or_else(|| {
+                WorkerError::new(
+                    "unknown_output",
+                    "This output was not reported by a job of this session on this server",
+                )
+            })
+    }
+}
+#[async_trait]
+impl Tool for FetchOutputTool {
+    fn definition(&self) -> ToolDefinition {
+        Self::definition_value()
+    }
+    async fn prepare(&self, args: Value, ctx: &ToolContext) -> Result<Value> {
+        let (output_id, path) = Self::target(&args, ctx, false).await?;
+        // Ids come only from host receipts: an unknown id makes no request at all.
+        let job_id = self.job_of(output_id, ctx)?;
+        let job = self.client.job(&job_id, false).await?;
+        // The job endpoint serves a `JobRecord` (werk1112 src/inference_service/jobs.rs:35,
+        // types.rs:75): the outputs are `result.outputs[*]` (`OutputMetadata`), matched by `id`.
+        // The record has no output `url`.
+        let declared = job["result"]["outputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|o| o["id"] == output_id)
+            .ok_or_else(|| {
+                WorkerError::new("output_unavailable", "The job no longer lists this output")
+            })?;
+        let size = declared["size_bytes"].as_u64().ok_or_else(|| {
+            WorkerError::new(
+                "output_unavailable",
+                "The server did not declare the size of this output",
+            )
+        })?;
+        if size > OUTPUT_LIMIT as u64 {
+            return Err(too_large());
+        }
+        let mime: String = declared["mime_type"]
+            .as_str()
+            .unwrap_or("unknown")
+            .chars()
+            // Shown in an approval prompt: plain ASCII only, so nothing can reorder, hide or
+            // forge text (no bidi or zero-width characters, quotes, markup or control codes).
+            .filter(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-/;= ".contains(*c))
+            .take(100)
+            .collect();
+        Ok(json!({
+            "origin": self.client.origin(),
+            "output_id": output_id,
+            "path": path,
+            "declared_by_server": {
+                "mime_type": mime,
+                "size_bytes": size,
+                "note": "Declared by the server; werkWorker has not verified type or content.",
+            },
+        }))
+    }
+    async fn execute(&self, prepared: Value, ctx: &ToolContext) -> Result<ToolResult> {
+        if !ctx.writable {
+            return Err(WorkerError::new(
+                "capability_denied",
+                "The workspace is read-only",
+            ));
+        }
+        let (output_id, path) = Self::target(&prepared, ctx, true).await?;
+        self.job_of(output_id, ctx)?;
+        if prepared["origin"] != self.client.origin().as_str() {
+            return Err(WorkerError::new("origin_denied", "Werk origin changed"));
+        }
+        let size = prepared["declared_by_server"]["size_bytes"]
+            .as_u64()
+            .ok_or_else(|| WorkerError::new("validation_error", "Missing declared size"))?;
+        if size > OUTPUT_LIMIT as u64 {
+            return Err(too_large());
+        }
+        let cancelled = || WorkerError::new("cancelled", "Cancelled before the file was written");
+        if ctx.cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        // Biased: a finished download is judged by the check below, not lost to a race.
+        let bytes = tokio::select! {
+            biased;
+            bytes = self.client.output(output_id, OUTPUT_LIMIT) => bytes?,
+            () = ctx.cancel.cancelled() => return Err(cancelled()),
+        };
+        if bytes.len() as u64 != size {
+            return Err(WorkerError::new(
+                "output_incomplete",
+                "The received size differs from the size the server declared",
+            ));
+        }
+        commit(ctx, path, output_id, bytes, &prepared["declared_by_server"]).await
+    }
+}
+/// The last step of a fetch: nothing exists before it, and cancellation is honoured until
+/// the write starts. After that the result says what is known (written, or outcome unknown).
+async fn commit(
+    ctx: &ToolContext,
+    path: &str,
+    output_id: &str,
+    bytes: Vec<u8>,
+    declared: &Value,
+) -> Result<ToolResult> {
+    if ctx.cancel.is_cancelled() {
+        return Err(WorkerError::new(
+            "cancelled",
+            "Cancelled before the file was written",
+        ));
+    }
+    let digest = hash(&bytes);
+    let written = bytes.len();
+    match ctx.workspace.write(path, bytes, None).await {
+        Ok(()) => Ok(ToolResult::ok(json!({
+            "path": path,
+            "output_id": output_id,
+            "bytes_written": written,
+            "sha256": digest,
+            "declared_by_server": declared,
+        }))),
+        Err(error) => Err(classify_write_error(error)),
+    }
+}
+
+/// Codes `Workspace::write` returns only while nothing has been published yet (path and
+/// protection checks, the create-only conflict check, a refused rename).
+const DEFINITE_WRITE_CODES: [&str; 5] = [
+    "write_conflict",
+    "path_denied",
+    "protected_path",
+    "not_found",
+    "sandbox_unavailable",
+];
+
+/// Every other write failure (an I/O error while writing, syncing or after the rename, a lost
+/// file worker) may have left the file behind: report `outcome_unknown`. Codes only, never
+/// message text.
+fn classify_write_error(error: WorkerError) -> WorkerError {
+    match error.code.as_str() {
+        "write_conflict" => WorkerError::new(
+            "write_conflict",
+            "The path already exists; werk.fetch_output never overwrites, choose a new path",
+        ),
+        code if DEFINITE_WRITE_CODES.contains(&code) => error,
+        _ => WorkerError::new(
+            "outcome_unknown",
+            "The file write did not finish cleanly; check whether the path now exists",
+        ),
+    }
+}
+fn too_large() -> WorkerError {
+    WorkerError::new(
+        "output_too_large",
+        "The output is larger than the 64 MiB download limit",
+    )
 }
 
 #[cfg(test)]
@@ -919,5 +1298,170 @@ mod cwd_tests {
         ] {
             assert_eq!(process_cwd(input).unwrap_err().code, "path_denied");
         }
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+
+    #[test]
+    fn only_prechecks_are_definite_and_every_other_write_failure_is_outcome_unknown() {
+        for code in [
+            "write_conflict",
+            "path_denied",
+            "protected_path",
+            "not_found",
+            "sandbox_unavailable",
+        ] {
+            assert_eq!(classify_write_error(WorkerError::new(code, "x")).code, code);
+        }
+        // A post-rename directory sync or a late validation failure is an `io_error`; a lost
+        // worker carries the same code. The wording of the message never decides.
+        for (code, message) in [
+            ("io_error", "I/O operation failed (Other)"),
+            ("io_error", "File worker failed"),
+            ("io_error", "something else entirely"),
+            ("validation_error", "post-write validation failed"),
+            ("anything_new", "File worker failed"),
+        ] {
+            assert_eq!(
+                classify_write_error(WorkerError::new(code, message)).code,
+                "outcome_unknown",
+                "{code}/{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_write_creates_nothing_and_a_new_path_is_written_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ToolContext {
+            workspace: Workspace::open(dir.path()).await.unwrap(),
+            workspace_lease: None,
+            session_id: "s".into(),
+            run_id: "r".into(),
+            invocation_id: "i".into(),
+            writable: true,
+            cancel: CancellationToken::new(),
+            sandbox: Sandbox::default(),
+            jobs: Arc::new(JobManager::default()),
+            artifacts: None,
+            artifact_refs: vec![],
+            skills: Default::default(),
+            native_receipts: vec![],
+        };
+        ctx.cancel.cancel();
+        let error = commit(&ctx, "a.bin", "out_a", vec![1, 2, 3], &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "cancelled");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        ctx.cancel = CancellationToken::new();
+        let result = commit(&ctx, "a.bin", "out_a", vec![1, 2, 3], &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result.data["bytes_written"], 3);
+        assert_eq!(std::fs::read(dir.path().join("a.bin")).unwrap(), [1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    fn invocation(name: &str, prepared: Value, result: Option<ToolResult>) -> ToolInvocation {
+        serde_json::from_value(json!({
+            "invocation_id":"i","step_id":"s","message_index":0,
+            "call":{"id":"c","name":name,"arguments":{}},
+            "status":"finished","prepared":prepared,"result":result,
+        }))
+        .unwrap()
+    }
+    fn job_result(outputs: Value) -> Value {
+        json!({"object":"werk.tool_result","result":{"id":"job_a","url":"/werk/v1/jobs/job_a","outputs":outputs}})
+    }
+
+    #[test]
+    fn a_server_supplied_receipt_key_is_removed_everywhere() {
+        let mut value = json!({"ww_receipt":{"output_ids":["x"]},
+            "result":{"ww_receipt":1,"outputs":[{"ww_receipt":true,"id":"o"}]}});
+        strip_ww_receipt(&mut value);
+        assert!(!value.to_string().contains("ww_receipt"), "{value}");
+        assert_eq!(value["result"]["outputs"][0]["id"], "o");
+    }
+
+    #[test]
+    fn output_ids_come_only_from_output_urls_of_an_accepted_job() {
+        let outputs = json!([
+            {"id":"out_a","url":"/werk/v1/outputs/out_a"},
+            {"id":"out_b","url":"/werk/v1/outputs/out_other"},
+            {"id":"out_c","url":"/elsewhere/out_c"},
+            {"url":"/werk/v1/outputs/out_d"},
+            {"id":"bad id","url":"/werk/v1/outputs/bad id"},
+            {"id":"out_a","url":"/werk/v1/outputs/out_a"}
+        ]);
+        let (job, ids) = harvest("get_job", &job_result(outputs.clone()));
+        assert_eq!(job.as_deref(), Some("job_a"));
+        assert_eq!(ids, ["out_a", "out_d"]);
+        // Never from a cancelled job, and never without a valid job.
+        assert!(
+            harvest("cancel_job", &job_result(outputs.clone()))
+                .1
+                .is_empty()
+        );
+        let mut foreign = job_result(outputs);
+        foreign["result"]["url"] = json!("/werk/v1/jobs/other");
+        assert_eq!(harvest("get_job", &foreign), (None, vec![]));
+    }
+
+    #[test]
+    fn host_receipts_are_used_as_they_are() {
+        let mut result = ToolResult::ok(json!({"excerpt":"cut","truncated":true}));
+        result.ww_receipt = Some(WwReceipt {
+            origin: "http://a".into(),
+            credential_ref: Some("reference:K".into()),
+            job_id: Some("job_a".into()),
+            output_ids: vec!["out_a".into()],
+        });
+        let refs = native_refs([&invocation("werk.get_job", json!({}), Some(result))]);
+        assert_eq!(refs.len(), 1);
+        assert!(!refs[0].legacy);
+        assert_eq!(refs[0].output_ids, ["out_a"]);
+        assert_eq!(refs[0].credential_ref.as_deref(), Some("reference:K"));
+    }
+
+    #[test]
+    fn a_legacy_result_names_its_job_under_the_origin_it_was_prepared_for_or_none() {
+        let legacy = ToolResult::ok(job_result(
+            json!([{"id":"out_a","url":"/werk/v1/outputs/out_a"}]),
+        ));
+        let with_origin = invocation(
+            "werk.get_job",
+            json!({"origin":"http://a"}),
+            Some(legacy.clone()),
+        );
+        let refs = native_refs([&with_origin]);
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].legacy);
+        assert_eq!(refs[0].origin, "http://a");
+        assert_eq!(refs[0].job_id.as_deref(), Some("job_a"));
+        // Output ids are never taken from a legacy result.
+        assert!(refs[0].output_ids.is_empty());
+        // No prepared origin: the job is still named (get_job / cancel_job accept it), under an
+        // empty origin that never satisfies the output binding.
+        let refs = native_refs([&invocation("werk.get_job", json!({}), Some(legacy.clone()))]);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].origin, "");
+        assert_eq!(refs[0].job_id.as_deref(), Some("job_a"));
+        // Other tools' results are not native results.
+        assert!(
+            native_refs([&invocation(
+                "files.read",
+                json!({"origin":"http://a"}),
+                Some(legacy)
+            )])
+            .is_empty()
+        );
     }
 }

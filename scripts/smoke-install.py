@@ -27,6 +27,7 @@ def package_version(path):
     return versions[0]
 
 
+MACOS_HELPER = 'ww-macos-tree-supervisor'
 WINDOWS_BINARIES = ('werk-worker.exe', 'ww.exe', 'ww-windows-provision.exe', 'ww-windows-runner.exe')
 
 
@@ -50,6 +51,27 @@ def verify_windows_install(archive, install, build_bin=None):
                 raise ValueError(f'Windows binary identity mismatch for {name}: {hashes}')
             binaries[name] = hashes
     return binaries
+
+
+def verify_macos_helper(archive, install):
+    """The helper sits next to ww, is a regular 0755 file of the archive and refuses to run alone."""
+    import stat
+    import tarfile
+    path = install / MACOS_HELPER
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o755:
+        raise ValueError(f'{MACOS_HELPER} must be a regular file with mode 0755: {oct(info.st_mode)}')
+    if info.st_uid not in (os.getuid(), 0):
+        raise ValueError(f'{MACOS_HELPER} must be owned by the installing user')
+    with tarfile.open(archive) as package, package.extractfile(MACOS_HELPER) as entry, path.open('rb') as installed:
+        hashes = {'archive': sha256_stream(entry), 'installed': sha256_stream(installed)}
+    if len(set(hashes.values())) != 1:
+        raise ValueError(f'{MACOS_HELPER} identity mismatch: {hashes}')
+    # Started without the host's descriptors the helper must not do anything.
+    result = subprocess.run([str(path)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    if result.returncode == 0:
+        raise RuntimeError(f'{MACOS_HELPER} started without a job and returned 0')
+    return {'name': MACOS_HELPER, 'mode': '0755', 'sha256': hashes['installed'], 'exit_code': result.returncode}
 
 
 def smoke(root, archive, directory, windows_build_bin=None):
@@ -87,6 +109,8 @@ def smoke(root, archive, directory, windows_build_bin=None):
         subprocess.run([str(binary), 'skills', 'inspect', 'ticket-drafting'],
                        cwd=workspace, check=True, stdout=subprocess.DEVNULL)
         report['commands'].append(name)
+    if os.name != 'nt' and archive.name.endswith('-macos-aarch64.tar.gz'):
+        report['helpers'].append(verify_macos_helper(archive, install))
     if os.name == 'nt':
         for name, expected_exit in [('ww-windows-provision.exe', 2), ('ww-windows-runner.exe', 125)]:
             # Request-free startup must refuse before provisioning or launching a payload.

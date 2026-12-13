@@ -167,9 +167,9 @@ Commands:
   create-workspace           Create a NEW dedicated Windows AppContainer workspace (never adopt an existing directory)
   remove-workspace-profiles  Remove dedicated Windows AppContainer profile storage after all workspace engines have closed; also restores the workspace ACL and integrity label that `create-workspace` set when they are unchanged
   list                       List LPAC AppContainer profiles and the process-tree provisioning (read-only)
-  setup                      Windows: guided one-time setup of the process sandbox (one administrator prompt); Linux: select the process-tree profile
-  remove                     Windows or Linux: remove the process sandbox set up by `ww sandbox setup`
-  status                     Windows or Linux: show whether the process sandbox is set up and usable (read-only)
+  setup                      Windows: guided one-time setup of the process sandbox (one administrator prompt); Linux and macOS: select the process-tree profile
+  remove                     Windows, Linux or macOS: remove the process sandbox set up by `ww sandbox setup`
+  status                     Windows, Linux or macOS: show whether the process sandbox is set up and usable (read-only)
   attach                     Windows: use an existing project folder as a sandbox workspace (adds permissions; one administrator prompt)
   detach                     Windows: restore an attached project folder's original permissions (one administrator prompt)
   fetch                      Windows: load the project's dependencies into the sandbox's offline cargo cache (runs `cargo fetch --locked` outside the sandbox; copies only manifests; no project code runs)
@@ -377,6 +377,58 @@ check. Job scopes are transient, so nothing else is persisted. Hosts approved wi
 tree-profile run network only through the run's host proxy; the default Linux profile has no
 network. Details: [Linux process-tree profile](linux-process-tree.md).
 
+### sandbox setup, remove and status (macOS)
+
+```text
+ww sandbox setup  [--toolchain DIR] [--developer-dir DIR] [--toolchain-dir DIR]... [--yes] [--dry-run [--json]]
+ww sandbox remove [--yes] [--dry-run] [--json]
+ww sandbox status [--json]
+```
+
+On macOS these commands manage the opt-in process-tree profile (backend `seatbelt-tree`: a
+per-job helper, a Seatbelt profile that every descendant inherits and a fingerprint of the job's
+processes). It needs a rustup toolchain (a Homebrew Rust does not work) and a developer directory
+with a macOS SDK (Xcode or the Command Line Tools). The only persisted state is the host file
+`$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/werkworker/native-sandbox.json`):
+the entry `macos_process_tree` (`toolchain`, `developer_dir`) and the two top-level acceptances
+`macos_path_based_workspace` and `macos_system_task_access`, which setup writes together with it.
+
+`setup` runs the same checks as every launch, so a profile that would not start is never saved.
+`--toolchain` names the toolchain directory; without it the rustup default toolchain is proposed
+(read from `$RUSTUP_HOME` or `~/.rustup`; rustup is not run). `--developer-dir` names the developer
+directory; without it the output of `xcode-select -p` is used (only read, `xcode-select -s` is never
+run). `--toolchain-dir DIR` (repeatable, at most 16, for Homebrew `--toolchain-dir /opt/homebrew/bin` and the other subdirectories, not the whole prefix: `var` and `etc` hold service data) additionally
+grants read and exec of that directory inside the tree profile, saved as `macos_toolchain_dirs`. Only directories
+below `/opt`, `/usr/local`, `/nix`, `/Applications`, `/Library/Developer` or `/Library/Java` are accepted (never
+anything in the home directory); it replaces
+the saved list, `status` shows it, `remove` clears it. It widens what a job can read and run, so it is never
+implied; the validation and its limits are in [macOS process-tree profile](macos-process-tree.md#toolchain-directories-homebrew-and-others).
+Setup always needs `--yes` to write; without it the plan is printed and the command stops with
+`invalid_arguments`. `--dry-run` prints the plan and writes nothing, `--dry-run --json` prints it as
+JSON. After saving, setup runs the doctor probe as a self-check; if that fails the profile stays saved,
+the output says `Self-check failed` and the exit status is still 0. If the file has no process limits,
+setup saves coding limits (300 s, 8 GiB for the whole tree, 600 s CPU, 128 processes); saved limits are
+kept untouched, and they apply on macOS only to runs of the tree profile. If `~/.config/werkworker`
+is yours and writable by group or others, setup removes those bits and says so; a folder that is not
+yours is never changed.
+
+`status` is read-only: profile selected or not, host file and its problems, toolchain, developer
+directory, both acceptances, validation, availability of the job membership check, and orphaned
+job directories with the processes that still match their fingerprint. `remove` deletes the entry and
+sets both acceptances back to false (removing them from the file), removes saved process limits only
+when they are exactly the ones setup wrote, deletes the file and its folder when nothing else remains,
+and, after confirmation (`--yes` skips the question; `--dry-run` shows the plan), ends the processes
+that still match an orphaned job's fingerprint and deletes those directories by literal path. An
+entry that cannot be removed does not stop the others; the command then ends with `cleanup_blocked`
+and can be run again. `ww sandbox doctor` runs `cargo --version` through the full tree launch.
+`ww sandbox list` and `ww data list` show the file as `host-config`.
+
+`ww tmp list` and `ww tmp purge` also list and remove orphaned process-tree job directories
+(`<user temp dir>/werk_tree/<id>` with its `.private` sibling) under the usual age rule
+(`--older-than-hours`); a directory whose lock a live job holds is never listed, and one that still
+has a process matching its fingerprint is blocked, not deleted. Details:
+[macOS process-tree profile](macos-process-tree.md).
+
 ### sandbox doctor
 
 `ww sandbox doctor` prints a short summary: active profile, what programs may
@@ -519,6 +571,18 @@ Options:
 
 ## data
 
+`ww data list --kind stray` and `ww data purge --kind stray` also look for
+`.werk-<uuid>.tmp` staging files that an interrupted workspace write or `werk.fetch_output`
+download left in the workspaces of stored sessions (younger than 10 minutes: protected);
+`--dry-run` shows what a purge would remove. This search is opt-in: it runs only when the kind
+`stray` is requested explicitly. Plain `ww data list`, `ww data purge --kind all --all` and `ww uninstall`
+never enter a workspace and show only the settings-save `.tmp` files of the configuration
+folder. Finding them walks the workspace folders of the
+stored sessions (depth 12, no links, no `.git`, `node_modules`, `target`; at most 50,000 entries
+per workspace and 200,000 in total; reaching either limit makes the listing say it stopped). That can be slow on large
+trees, and on macOS reading a protected folder (Documents, Desktop, Downloads, removable
+volumes) can show a system permission prompt.
+
 ```text
 List and remove everything werkWorker stores: sessions, artifacts, settings, tools
 
@@ -553,7 +617,7 @@ Options:
           - config:             The saved connection settings (config.json)
           - connections:        Remembered connection per workspace
           - access:             Saved workspace permissions
-          - stray:              Leftover *.tmp files of failed settings saves
+          - stray:              Leftover *.tmp files of failed settings saves; selected by name (`--kind stray`), also interrupted writes in the workspaces of stored sessions
           - tools:              Per-user browser runtime and bubblewrap
           - host-config:        Saved sandbox host configuration (native-sandbox.json)
           - observe-key:        Metrics exporter key
@@ -593,7 +657,7 @@ Options:
           - config:             The saved connection settings (config.json)
           - connections:        Remembered connection per workspace
           - access:             Saved workspace permissions
-          - stray:              Leftover *.tmp files of failed settings saves
+          - stray:              Leftover *.tmp files of failed settings saves; selected by name (`--kind stray`), also interrupted writes in the workspaces of stored sessions
           - tools:              Per-user browser runtime and bubblewrap
           - host-config:        Saved sandbox host configuration (native-sandbox.json)
           - observe-key:        Metrics exporter key
@@ -742,3 +806,17 @@ only by SYSTEM, Administrators and you. `serve` also accepts the key from
 ## Error messages
 
 Errors show a title, the cause and one next step, with the machine-readable code kept in brackets, for example `Error [sandbox_unavailable]: Sandbox not available`. Failed tool results in `ww run` and in the TUI use the same text, and process exit codes from the Windows sandbox (such as `0xC0000142`) are translated to plain language. Exit codes of `ww` are unchanged. `--json` output, RPC responses and stored sessions keep the raw codes, so scripts keep working. Unknown codes fall back to the original message.
+
+## Protected paths
+
+Hard tier (refused, no approval can unlock it): `.werkworker` (read and write), `.git` (write),
+and the ww config, data and state directories and the store file (with its `-wal`, `-shm` and
+`-journal` files, `.owner.lock` and the `artifacts` directory beside it) when they lie inside the
+workspace. A non-ASCII name counts as a look-alike of a protected name only when its ASCII fold
+starts with `.` or with the stem of a protected name (`git`, `werkworker`, `werk-worker`,
+`vscode`, `husky`, `github`, `workflows`, `env`); other non-ASCII names such as `kılavuz.md` are
+ordinary. A Deny stays a Deny. Edits to `.husky`, `.vscode`, `.github/workflows` and `.env*`
+(except `.env.example`, `.env.sample`, `.env.template`) always ask once, labelled "protected
+path", and are denied when no prompt is possible (for example `ww run` with closed standard
+input). On Linux a sandboxed process can still create `.werkworker` if it is missing at launch.
+See [security.md](security.md).

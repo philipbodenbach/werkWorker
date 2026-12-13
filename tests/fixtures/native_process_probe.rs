@@ -156,12 +156,121 @@ fn mach_state() {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn procinfo(pids: &[String]) {
+    unsafe extern "C" {
+        fn sysctl(
+            name: *mut i32,
+            namelen: u32,
+            oldp: *mut u8,
+            oldlenp: *mut usize,
+            newp: *mut u8,
+            newlen: usize,
+        ) -> i32;
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32;
+    }
+    fn state(ok: bool) -> &'static str {
+        if ok { "ok" } else { "denied" }
+    }
+    for pid in pids {
+        let pid: i32 = pid.parse().unwrap();
+        // PROC_PIDTBSDINFO = 3, struct proc_bsdinfo is 136 bytes.
+        let mut info = [0u8; 136];
+        let pidinfo = unsafe { proc_pidinfo(pid, 3, 0, info.as_mut_ptr(), 136) } > 0;
+        // kern.procargs2: { CTL_KERN, KERN_PROCARGS2, pid }
+        let mut mib = [1, 49, pid];
+        let mut size = 0usize;
+        let procargs2 = unsafe {
+            sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0)
+        } == 0
+            && size > 0;
+        // kern.proc.pid: { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid }
+        let mut mib = [1, 14, 1, pid];
+        let mut buffer = vec![0u8; 4096];
+        let mut size = buffer.len();
+        let procpid = unsafe {
+            sysctl(mib.as_mut_ptr(), 4, buffer.as_mut_ptr(), &mut size, std::ptr::null_mut(), 0)
+        } == 0
+            && size > 0;
+        println!(
+            "pid={pid} pidinfo={} procargs2={} proc_pid={}",
+            state(pidinfo),
+            state(procargs2),
+            state(procpid)
+        );
+    }
+}
+
+// IOKit registry reads (IOPlatformSerialNumber / IOPlatformUUID). Returns whether the property
+// could be read; `(deny iokit-get-properties)` makes it fail.
+#[cfg(target_os = "macos")]
+mod iokit {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_void};
+
+    #[link(name = "IOKit", kind = "framework")]
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: *const c_void,
+            allocator: *const c_void,
+            options: u32,
+        ) -> *const c_void;
+        fn IOObjectRelease(object: u32) -> i32;
+        fn CFStringCreateWithCString(
+            allocator: *const c_void,
+            text: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
+
+    pub fn can_read(key: &str) -> bool {
+        const UTF8: u32 = 0x0800_0100;
+        let class = CString::new("IOPlatformExpertDevice").unwrap();
+        let key = CString::new(key).unwrap();
+        unsafe {
+            let service = IOServiceGetMatchingService(0, IOServiceMatching(class.as_ptr()));
+            if service == 0 {
+                return false;
+            }
+            let name = CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), UTF8);
+            let value = IORegistryEntryCreateCFProperty(service, name, std::ptr::null(), 0);
+            let found = !value.is_null();
+            if found {
+                CFRelease(value);
+            }
+            CFRelease(name);
+            IOObjectRelease(service);
+            found
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn iokit_report(label: &str) {
+    for (name, key) in [
+        ("iokit_serial", "IOPlatformSerialNumber"),
+        ("iokit_uuid", "IOPlatformUUID"),
+    ] {
+        let state = if iokit::can_read(key) { "ok" } else { "denied" };
+        println!("{label} {name} {state}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("");
     match mode {
         #[cfg(target_os = "macos")]
         "mach-state" => mach_state(),
+        #[cfg(target_os = "macos")]
+        "procinfo" => procinfo(&args[2..]),
+        #[cfg(target_os = "macos")]
+        "iokit" => iokit_report("iokit"),
         #[cfg(target_os = "macos")]
         "mach-special-ports" => mach_special_ports(),
         #[cfg(target_os = "macos")]

@@ -177,6 +177,12 @@ struct SetupPlan {
 }
 
 fn build_plan(args: &SetupArgs) -> Result<SetupPlan> {
+    if !args.toolchain_dirs.is_empty() {
+        return Err(WorkerError::new(
+            "invalid_arguments",
+            "--toolchain-dir applies to the macOS process-tree sandbox only",
+        ));
+    }
     let config_path = config_path()?;
     let (requested, from_argument) = match &args.toolchain {
         Some(path) => (path.clone(), true),

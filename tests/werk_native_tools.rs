@@ -2,14 +2,16 @@ mod support;
 
 use serde_json::{Value, json};
 use std::sync::Arc;
-use support::{Request, Response, Server, control};
+use support::{Request, Response, Server, control, job_record};
+use tokio_util::sync::CancellationToken;
 use werk_worker::{
     policy::{HostPolicy, ToolPermission},
     profiles::AgentProfile,
     providers::{
         CapabilityStatus, RuntimeCapability, ScriptedProvider, ScriptedTurn, WerkClient, WerkConfig,
     },
-    tools::{ToolRegistry, WerkNativeTool},
+    runtime::{JobManager, Sandbox, Workspace},
+    tools::{ToolContext, ToolRegistry, WerkNativeTool},
     *,
 };
 
@@ -64,10 +66,22 @@ fn media(request: &Request) -> Response {
                 }
                 name => panic!("Unexpected media task {name}"),
             };
-            control(json!({
+            // Real servers answer a submitted task with 202 and a job receipt; a
+            // finished job carries its outputs.
+            let outputs = if status == "completed" {
+                json!([{"id":"out_a","url":"/werk/v1/outputs/out_a","mime_type":"image/png","size_bytes":3,"width":64,"height":64,"duration":null}])
+            } else {
+                json!([])
+            };
+            let mut response = control(json!({
                 "object":"werk.tool_result","name":function["name"],"tool_call_id":request.body["id"],
-                "result":{"id":"job_a","url":"/werk/v1/jobs/job_a","status":status}
-            }))
+                "message":{"role":"tool","tool_call_id":request.body["id"],"content":"{}"},
+                "result":{"id":"job_a","url":"/werk/v1/jobs/job_a","status":status,"outputs":outputs}
+            }));
+            if status == "queued" {
+                response.status = 202;
+            }
+            response
         }
         other => panic!("Unexpected request {other:?}"),
     }
@@ -198,7 +212,7 @@ async fn media_jobs_and_bounded_binary_outputs_use_the_versioned_contract() {
         assert!(headers.lines().any(|v| v=="x-werk-protocol-version: 1.0"));
         if r.path == "/werk/v1/jobs/job_a" {
             let state=match r.method.as_str() {"GET"=>"queued","DELETE"=>"cancelled",other=>panic!("Unexpected job method {other}")};
-            return control(json!({"id":"job_a","status":state}));
+            return control(job_record("job_a", state, &[]));
         }
         let artifact = r.path.strip_prefix("/werk/v1/outputs/").unwrap();
         assert_eq!(r.method,"GET");
@@ -225,7 +239,7 @@ async fn media_jobs_and_bounded_binary_outputs_use_the_versioned_contract() {
         response
     }).await;
     let mut cfg = config(&server.origin);
-    cfg.max_body_bytes = 512;
+    cfg.max_body_bytes = 16 * 1024; // a real job record is a few KiB
     let client = WerkClient::new(&cfg, None).unwrap();
     assert_eq!(
         client.job("job_a", false).await.unwrap()["status"],
@@ -235,23 +249,282 @@ async fn media_jobs_and_bounded_binary_outputs_use_the_versioned_contract() {
         client.job("job_a", true).await.unwrap()["status"],
         "cancelled"
     );
-    assert_eq!(client.output("bytes").await.unwrap(), [0, 255, 17]);
+    assert_eq!(client.output("bytes", 512).await.unwrap(), [0, 255, 17]);
     for (id, code) in [
         ("missing_id", "invalid_envelope"),
         ("wrong_version", "invalid_envelope"),
         ("wrong_type", "invalid_envelope"),
-        ("large", "body_limit"),
-        ("unknown", "werk_protocol_not_found"),
+        ("large", "output_too_large"),
+        ("unknown", "output_unavailable"),
     ] {
-        assert_eq!(client.output(id).await.unwrap_err().code, code, "{id}");
+        assert_eq!(client.output(id, 512).await.unwrap_err().code, code, "{id}");
     }
     assert_eq!(
         client.job("bad/id", true).await.unwrap_err().code,
         "invalid_id"
     );
     assert_eq!(
-        client.output("bad/id").await.unwrap_err().code,
+        client.output("bad/id", 512).await.unwrap_err().code,
         "invalid_id"
     );
     assert_eq!(server.requests.lock().unwrap().len(), 8);
+}
+
+fn envelope_error(status: u16, code: &str) -> Response {
+    let mut r = control(json!({}));
+    r.status = status;
+    r.body = serde_json::to_vec(
+        &json!({"protocol":{"major":1,"minor":0},"request_id":"req_test",
+        "error":{"code":code,"message":"fixture rejection","retryable":false}}),
+    )
+    .unwrap();
+    r
+}
+
+async fn context(dir: &std::path::Path) -> ToolContext {
+    ToolContext {
+        workspace: Workspace::open(dir).await.unwrap(),
+        workspace_lease: None,
+        session_id: "session_test".into(),
+        run_id: "run_test".into(),
+        invocation_id: "call_1".into(),
+        writable: true,
+        cancel: CancellationToken::new(),
+        sandbox: Sandbox::default(),
+        jobs: Arc::new(JobManager::default()),
+        artifacts: None,
+        artifact_refs: vec![],
+        skills: Default::default(),
+        native_receipts: vec![],
+    }
+}
+
+/// Run one `image_generation` call against a server whose `/tools/call` answers `reply`.
+async fn call_once(
+    reply: impl Fn(&Request) -> Response + Send + Sync + 'static,
+    timeout_ms: Option<u64>,
+) -> Result<ToolResult> {
+    call_with_secret(reply, timeout_ms, None).await
+}
+
+async fn call_with_secret(
+    reply: impl Fn(&Request) -> Response + Send + Sync + 'static,
+    timeout_ms: Option<u64>,
+    secret: Option<&str>,
+) -> Result<ToolResult> {
+    let server = Server::start(move |r| {
+        if r.path == "/werk/v1/tools/call" {
+            reply(r)
+        } else {
+            media(r)
+        }
+    })
+    .await;
+    let mut cfg = config(&server.origin);
+    if let Some(ms) = timeout_ms {
+        cfg.timeout_ms = ms;
+    }
+    let client = WerkClient::new(&cfg, secret.map(str::to_owned)).unwrap();
+    let tools = WerkNativeTool::discover(
+        client,
+        &["image_generation".to_owned()],
+        &capabilities(),
+        false,
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path()).await;
+    let args = json!({"model":"installed-model"});
+    let prepared = tools[0].prepare(args, &ctx).await.unwrap();
+    tools[0].execute(prepared, &ctx).await
+}
+
+fn receipt(request: &Request, status: u16) -> Response {
+    let mut r = control(json!({
+        "object":"werk.tool_result","name":"image_generation","tool_call_id":request.body["id"],
+        "result":{"id":"job_a","url":"/werk/v1/jobs/job_a","status":"queued","outputs":[]}
+    }));
+    r.status = status;
+    r
+}
+
+#[tokio::test]
+async fn accepted_202_receipt_is_success() {
+    let result = call_once(|r| receipt(r, 202), None).await.unwrap();
+    assert_eq!(result.data["result"]["id"], "job_a");
+}
+
+#[tokio::test]
+async fn definite_client_rejections_are_not_outcome_unknown() {
+    for (status, code) in [
+        (400, "invalid_request"),
+        (404, "not_found"),
+        (409, "conflict"),
+        (422, "unprocessable"),
+    ] {
+        let error = call_once(move |_| envelope_error(status, code), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, format!("werk_protocol_{code}"), "{status}");
+        assert!(error.message.contains("not accepted"), "{status}");
+    }
+    let error = call_once(
+        |_| {
+            let mut r = control(json!({}));
+            r.status = 401;
+            r
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "auth_error");
+    assert!(error.message.contains("not accepted"));
+}
+
+#[tokio::test]
+async fn uncertain_failures_stay_outcome_unknown() {
+    for status in [408, 500, 503] {
+        let error = call_once(move |_| envelope_error(status, "invalid_request"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "outcome_unknown", "{status}");
+    }
+    // A 4xx without a valid envelope cannot prove the task was refused.
+    let error = call_once(
+        |_| {
+            let mut r = Response::json(json!({"oops":true}));
+            r.status = 400;
+            r
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "outcome_unknown");
+    // Success status with an invalid envelope, and a correlation mismatch.
+    let error = call_once(|_| Response::json(json!({"data":{}})), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "outcome_unknown");
+    let error = call_once(
+        |_| {
+            control(
+                json!({"object":"werk.tool_result","name":"image_generation",
+                "tool_call_id":"someone_else","result":{}}),
+            )
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "outcome_unknown");
+    // The server answers too late.
+    let error = call_once(
+        |r| {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            receipt(r, 202)
+        },
+        Some(400),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "outcome_unknown");
+}
+
+fn raw_error(status: u16, message_json: &str, retryable: bool) -> Response {
+    let mut r = control(json!({}));
+    r.status = status;
+    r.body = format!(
+        r#"{{"protocol":{{"major":1,"minor":0}},"request_id":"req_test","error":{{"code":"invalid_request","message":"{message_json}","retryable":{retryable}}}}}"#
+    )
+    .into_bytes();
+    r
+}
+
+#[tokio::test]
+async fn rejection_messages_are_decoded_redacted_sanitized_and_bounded() {
+    // The token is spelled with JSON escapes, so only the decoded message contains it.
+    let error = call_with_secret(
+        |_| raw_error(400, r"echo \u0073k-live-123 \u0007bell\nline", false),
+        None,
+        Some("sk-live-123"),
+    )
+    .await
+    .unwrap_err();
+    assert!(!error.message.contains("sk-live-123"), "{}", error.message);
+    assert!(error.message.contains("[redacted]"), "{}", error.message);
+    assert!(
+        !error.message.chars().any(char::is_control),
+        "{:?}",
+        error.message
+    );
+    let long = "x".repeat(5000);
+    let error = call_with_secret(move |_| raw_error(400, &long, false), None, None)
+        .await
+        .unwrap_err();
+    assert!(error.message.len() < 700, "{}", error.message.len());
+    assert!(error.message.contains("not accepted"));
+}
+
+#[tokio::test]
+async fn a_secret_split_by_a_control_character_is_redacted_after_sanitizing() {
+    // Dropping the BEL (JSON escape \u0007) would otherwise join the halves into the secret.
+    let error = call_with_secret(
+        |_| raw_error(400, r"key sk-live\u0007-123", false),
+        None,
+        Some("sk-live-123"),
+    )
+    .await
+    .unwrap_err();
+    assert!(!error.message.contains("sk-live-123"), "{}", error.message);
+    assert!(error.message.contains("[redacted]"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn rate_limit_rejection_keeps_retry_hints() {
+    let error = call_once(
+        |_| {
+            let mut r = raw_error(429, "slow down", true);
+            r.headers.push(("retry-after".into(), "7".into()));
+            r
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("not accepted"));
+    assert!(error.retryable);
+    assert_eq!(error.retry_after_ms, Some(7_000));
+}
+
+#[tokio::test]
+async fn redaction_covers_object_keys_and_json_escaped_values() {
+    // Raw and JSON-escaped (decoded only after parsing) keys and values of the secret.
+    let server = Server::start(|_| {
+        let mut r = control(json!({}));
+        r.body = br#"{"protocol":{"major":1,"minor":0},"request_id":"req_test","data":{"sk-live-123":1,"\u0073k-live-123":2,"msg":"echo sk-live-123","esc":"echo \u0073k-live-123","nested":[{"\u0073k-live-123":"\u0073k-live-123"}]}}"#.to_vec();
+        r
+    })
+    .await;
+    let client = WerkClient::new(&config(&server.origin), Some("sk-live-123".into())).unwrap();
+    let value = client.control("/werk/v1/probe").await.unwrap();
+    let text = value.to_string();
+    assert!(!text.contains("sk-live-123"), "{text}");
+    assert!(!text.contains("k-live-123"), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+
+    // The same spellings in an error envelope: none reaches the message.
+    let server = Server::start(|_| {
+        let mut r = control(json!({}));
+        r.status = 400;
+        r.body = br#"{"protocol":{"major":1,"minor":0},"request_id":"req_test","error":{"code":"invalid_request","message":"key sk-live-123 and \u0073k-live-123","retryable":false,"\u0073k-live-123":"x"}}"#.to_vec();
+        r
+    })
+    .await;
+    let client = WerkClient::new(&config(&server.origin), Some("sk-live-123".into())).unwrap();
+    let error = client.control("/werk/v1/probe").await.unwrap_err();
+    assert!(!error.message.contains("k-live-123"), "{}", error.message);
+    assert!(error.message.contains("[redacted]"), "{}", error.message);
 }

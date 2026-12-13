@@ -2,7 +2,7 @@
 //! Host CLI maintenance, never exposed as an agent tool. Follows the `ww tmp` / `ww cache`
 //! pattern: an exact listed ID or an explicit selector, `--dry-run`, `--json`, symbolic
 //! links and junctions are never followed, and active data is protected.
-use crate::cli_cleanup::{self, item_id, measure_tree, remove_tree};
+use crate::cli_cleanup::{self, item_id, measure_tree, remove_file_only, remove_tree};
 use clap::{Args, Subcommand, ValueEnum};
 use fs2::FileExt;
 use serde::Serialize;
@@ -84,7 +84,7 @@ pub enum DataKind {
     Access,
     /// Hosts approved for the sandbox's local proxy (`ww sandbox net allow`).
     NetworkGrants,
-    /// Leftover *.tmp files of failed settings saves.
+    /// Leftover *.tmp files of failed settings saves; selected by name (`--kind stray`), also interrupted writes in the workspaces of stored sessions.
     Stray,
     /// Per-user browser runtime and bubblewrap.
     Tools,
@@ -465,6 +465,71 @@ fn children(dir: &Path) -> (Vec<PathBuf>, Option<String>) {
     }
 }
 
+/// A leftover younger than the grace period may belong to a save or write still running.
+fn mark_recent(item: &mut Item) {
+    if item.protected.is_none()
+        && item
+            .last_change_ms
+            .is_some_and(|t| now_ms().saturating_sub(t) < STRAY_GRACE_MS)
+    {
+        item.state = "recent".into();
+        item.protected = Some("Modified within the last 10 minutes; a save may be running".into());
+    }
+}
+
+/// `.werk-<uuid>.tmp`, the name of the staging file of a workspace write.
+fn is_werk_tmp_name(name: &str) -> bool {
+    name.strip_prefix(".werk-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// Directory entries the leftover walk looks at in one workspace, and over all workspaces.
+const WALK_ENTRIES_PER_WORKSPACE: usize = 50_000;
+const WALK_ENTRIES_TOTAL: usize = 200_000;
+
+/// Staging files of interrupted workspace writes below `workspace`, and whether the walk was
+/// cut short. The walk is bounded (depth, `per_workspace` entries, and the shared `budget` of
+/// entries left over all workspaces), never follows links and skips build and VCS
+/// directories. It stops early when either limit is reached; the flag is then true.
+fn werk_tmp_leftovers(
+    workspace: &Path,
+    budget: &mut usize,
+    per_workspace: usize,
+) -> (Vec<PathBuf>, bool) {
+    const MAX_DEPTH: usize = 12;
+    let mut found = Vec::new();
+    let mut seen = 0;
+    let mut stack = vec![(workspace.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > per_workspace || *budget == 0 {
+                found.sort();
+                return (found, true);
+            }
+            *budget -= 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                if depth < MAX_DEPTH && !matches!(name.as_str(), ".git" | "node_modules" | "target")
+                {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if kind.is_file() && is_werk_tmp_name(&name) {
+                found.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    (found, false)
+}
+
 fn file_name_lower(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
@@ -512,6 +577,9 @@ fn load_session_facts(store: Option<&Path>) -> SessionFacts {
 struct Collector<'a> {
     loc: &'a Locations,
     facts: Option<SessionFacts>,
+    /// Walk the session workspaces for `.werk-<uuid>.tmp` leftovers: only when the stray
+    /// kind was requested explicitly (the walk can touch protected project folders).
+    walk_workspaces: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -865,6 +933,31 @@ impl Collector<'_> {
                             tree.toolchain.display()
                         ));
                     }
+                    if let Some(tree) = &config.macos_process_tree {
+                        parts.push(format!(
+                            "macOS process-tree toolchain {}, developer directory {}",
+                            tree.toolchain.display(),
+                            tree.developer_dir.display()
+                        ));
+                    }
+                    if config.macos_path_based_workspace || config.macos_system_task_access {
+                        let mut accepted = Vec::new();
+                        if config.macos_path_based_workspace {
+                            accepted.push("macos_path_based_workspace");
+                        }
+                        if config.macos_system_task_access {
+                            accepted.push("macos_system_task_access");
+                        }
+                        parts.push(format!("macOS acceptances {}", accepted.join(", ")));
+                    }
+                    if !config.macos_toolchain_dirs.is_empty() {
+                        let dirs: Vec<String> = config
+                            .macos_toolchain_dirs
+                            .iter()
+                            .map(|dir| dir.display().to_string())
+                            .collect();
+                        parts.push(format!("macOS toolchain directories {}", dirs.join(", ")));
+                    }
                     if config.process_limits.is_some() {
                         parts.push("process limits".into());
                     }
@@ -975,7 +1068,7 @@ impl Collector<'_> {
         report
     }
 
-    fn stray(&self) -> KindReport {
+    fn stray(&mut self) -> KindReport {
         let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(anchored) else {
             return self.report(DataKind::Stray, None, vec![]);
         };
@@ -998,19 +1091,68 @@ impl Collector<'_> {
                     "stale",
                     Some("left behind by a settings save that did not finish".into()),
                 );
-                if item.protected.is_none()
-                    && item
-                        .last_change_ms
-                        .is_some_and(|t| now_ms().saturating_sub(t) < STRAY_GRACE_MS)
-                {
-                    item.state = "recent".into();
-                    item.protected =
-                        Some("Modified within the last 10 minutes; a save may be running".into());
-                }
+                mark_recent(&mut item);
                 entries.push(item);
             }
         }
-        self.report(DataKind::Stray, Some(dir), entries)
+        // `.werk-<uuid>.tmp` files of file writes (`files.write`, `werk.fetch_output`) that a
+        // kill left behind, in the workspaces of the stored sessions.
+        let mut workspaces: Vec<PathBuf> = if self.walk_workspaces {
+            self.facts()
+                .workspaces
+                .values()
+                .filter_map(|ws| fs::canonicalize(ws).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        workspaces.sort();
+        workspaces.dedup();
+        let mut budget = WALK_ENTRIES_TOTAL;
+        let mut cut_short = false;
+        for workspace in workspaces {
+            let (leftovers, cut) =
+                werk_tmp_leftovers(&workspace, &mut budget, WALK_ENTRIES_PER_WORKSPACE);
+            cut_short |= cut;
+            for path in leftovers {
+                let mut item = self.item(
+                    DataKind::Stray,
+                    &workspace,
+                    path,
+                    "stale",
+                    Some(
+                        "left behind by a workspace file write or download that did not finish"
+                            .into(),
+                    ),
+                );
+                mark_recent(&mut item);
+                entries.push(item);
+            }
+        }
+        let walked = self.walk_workspaces;
+        let found_any = !entries.is_empty();
+        let mut report = self.report(DataKind::Stray, Some(dir), entries);
+        let mut notes: Vec<String> = Vec::new();
+        if walked {
+            // The same unreadable-store note `artifacts()` carries.
+            notes.extend(self.facts().note.clone());
+        } else if found_any {
+            // The remove hint below this report also walks the workspaces.
+            notes.push(
+                "Only the settings folder was checked; `ww data list --kind stray` also searches the workspaces of stored sessions, and the remove command below removes what it finds there too"
+                    .into(),
+            );
+        }
+        if cut_short {
+            notes.push(
+                "The search of the session workspaces stopped at its size limit; some leftovers may not be listed"
+                    .into(),
+            );
+        }
+        if !notes.is_empty() {
+            report.note = Some(notes.join("; "));
+        }
+        report
     }
 
     fn tools(&self) -> KindReport {
@@ -1523,7 +1665,11 @@ pub fn provisioning_exists(loc: &Locations) -> bool {
 }
 
 pub async fn collect_all(loc: &Locations, only: Option<DataKind>) -> Vec<KindReport> {
-    let mut collector = Collector { loc, facts: None };
+    let mut collector = Collector {
+        loc,
+        facts: None,
+        walk_workspaces: only == Some(DataKind::Stray),
+    };
     let mut reports = Vec::new();
     for kind in DataKind::LISTED {
         if only.is_none_or(|only| only == DataKind::All || only == kind) {
@@ -1620,7 +1766,11 @@ pub async fn list(loc: &Locations, json: bool, kind: Option<DataKind>) -> Result
 
 /// `ww sandbox list`: LPAC profiles and the Windows tree provisioning (read-only).
 pub async fn sandbox_list(loc: &Locations, json: bool) -> Result<()> {
-    let mut collector = Collector { loc, facts: None };
+    let mut collector = Collector {
+        loc,
+        facts: None,
+        walk_workspaces: false,
+    };
     let reports = vec![
         collector.collect(DataKind::LpacProfiles).await,
         collector.collect(DataKind::WindowsTree).await,
@@ -1634,6 +1784,10 @@ pub async fn sandbox_list(loc: &Locations, json: bool) -> Result<()> {
         if cfg!(target_os = "linux") {
             println!(
                 "The Windows sandbox kinds apply only on Windows. On Linux the process-tree profile is the host-config entry above; `ww sandbox status` shows it."
+            );
+        } else if cfg!(target_os = "macos") {
+            println!(
+                "The Windows sandbox kinds apply only on Windows. On macOS the process-tree profile and its two acceptances are the host-config entry above; `ww sandbox status` shows it."
             );
         } else if !cfg!(windows) {
             println!("The Windows sandbox kinds apply only on Windows.");
@@ -1776,7 +1930,11 @@ pub async fn run_purge(
     } else {
         None
     };
-    let mut collector = Collector { loc, facts: None };
+    let mut collector = Collector {
+        loc,
+        facts: None,
+        walk_workspaces: kind == DataKind::Stray,
+    };
     let mut found = false;
     for &kind_item in &selected_kinds {
         let listing = collector.collect(kind_item).await;
@@ -1829,6 +1987,9 @@ fn purge_item(item: &mut Item, dry_run: bool, report: &mut PurgeReport) -> Strin
     for member in item.members.clone() {
         let removed = if item.kind == DataKind::SandboxWorkspace {
             remove_empty_workspace(&member)
+        } else if item.kind == DataKind::Stray {
+            // Only ever a file: a listed leftover that is a folder now is not ours to delete.
+            remove_file_only(&item.root, &member)
         } else {
             remove_tree(&item.root, &member)
         };
@@ -2255,6 +2416,33 @@ mod tests {
             ..Default::default()
         };
         (loc, cargo, runtime)
+    }
+
+    #[tokio::test]
+    async fn the_host_config_listing_names_the_macos_toolchain_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            cfg.join("native-sandbox.json"),
+            serde_json::json!({"macos_toolchain_dirs": ["/opt/tools/a", "/opt/tools/b"]})
+                .to_string(),
+        )
+        .unwrap();
+        let loc = Locations {
+            config_dir: Some(cfg),
+            ..Default::default()
+        };
+        let reports = collect_all(&loc, Some(DataKind::HostConfig)).await;
+        let report = reports
+            .iter()
+            .find(|r| r.kind == DataKind::HostConfig)
+            .unwrap();
+        let detail = report.entries[0].detail.clone().unwrap();
+        assert!(
+            detail.contains("macOS toolchain directories /opt/tools/a, /opt/tools/b"),
+            "{detail}"
+        );
     }
 
     #[tokio::test]
@@ -2686,5 +2874,110 @@ mod tests {
         // A repository rooted at the home directory (dotfiles) does not block everything.
         assert!(guard_repository(&repo.join("bin/ww"), Some(&repo)).is_ok());
         assert!(guard_repository(&dir.path().join("elsewhere/ww"), None).is_ok());
+    }
+
+    const TMP_A: &str = ".werk-11111111-1111-4111-8111-111111111111.tmp";
+    const TMP_B: &str = ".werk-22222222-2222-4222-8222-222222222222.tmp";
+
+    #[test]
+    fn a_stray_entry_that_became_a_directory_is_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(dir.path()).unwrap();
+        let path = ws.join(TMP_A);
+        fs::write(&path, "x").unwrap();
+        let loc = Locations::default();
+        let collector = Collector {
+            loc: &loc,
+            facts: None,
+            walk_workspaces: false,
+        };
+        let mut item = collector.item(DataKind::Stray, &ws, path.clone(), "stale", None);
+        // Between listing and removal the file is swapped for a directory with content.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("precious"), "keep").unwrap();
+        let mut report = PurgeReport::default();
+        let action = purge_item(&mut item, false, &mut report);
+        assert!(action.starts_with("failed"), "{action}");
+        assert!(path.join("precious").exists());
+        assert!(report.removed.is_empty());
+        // The plain file case still works.
+        fs::remove_dir_all(&path).unwrap();
+        fs::write(&path, "x").unwrap();
+        let mut item = collector.item(DataKind::Stray, &ws, path.clone(), "stale", None);
+        assert_eq!(purge_item(&mut item, false, &mut report), "removed");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_tmp_walk_skips_symlinked_folders_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(dir.path().join("ws")).unwrap_or_else(|_| {
+            fs::create_dir(dir.path().join("ws")).unwrap();
+            fs::canonicalize(dir.path().join("ws")).unwrap()
+        });
+        let outside = fs::canonicalize(dir.path()).unwrap().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join(TMP_A), "x").unwrap();
+        fs::write(ws.join(TMP_B), "x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("linked-dir")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join(TMP_A),
+                ws.join(".werk-33333333-3333-4333-8333-333333333333.tmp"),
+            )
+            .unwrap();
+        }
+        let mut budget = 1_000;
+        assert_eq!(
+            werk_tmp_leftovers(&ws, &mut budget, 1_000).0,
+            vec![ws.join(TMP_B)]
+        );
+    }
+
+    #[test]
+    fn the_tmp_walk_has_one_entry_budget_across_all_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let mut all = Vec::new();
+        for name in ["one", "two"] {
+            let ws = base.join(name);
+            fs::create_dir(&ws).unwrap();
+            for tmp in [TMP_A, TMP_B] {
+                fs::write(ws.join(tmp), "x").unwrap();
+            }
+            all.push(ws);
+        }
+        let mut budget = 1_000;
+        let first = werk_tmp_leftovers(&all[0], &mut budget, 1_000).0;
+        let second = werk_tmp_leftovers(&all[1], &mut budget, 1_000).0;
+        assert_eq!((first.len(), second.len()), (2, 2));
+        // Three entries in total: the second workspace is cut off, and it is said so.
+        let mut budget = 3;
+        let first = werk_tmp_leftovers(&all[0], &mut budget, 1_000);
+        let second = werk_tmp_leftovers(&all[1], &mut budget, 1_000);
+        assert_eq!((first.0.len(), second.0.len()), (2, 1));
+        assert_eq!(budget, 0);
+        assert_eq!((first.1, second.1), (false, true));
+    }
+
+    #[test]
+    fn the_tmp_walk_reports_a_per_workspace_cutoff_and_a_complete_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(dir.path()).unwrap();
+        for index in 0..5 {
+            fs::write(ws.join(format!("file-{index}")), "x").unwrap();
+        }
+        // The workspace has 5 entries: a limit of 3 cuts it off and says so, and the shared
+        // budget is still far from used up.
+        let mut budget = 1_000;
+        let (_, cut) = werk_tmp_leftovers(&ws, &mut budget, 3);
+        assert!(cut);
+        assert!(budget > 900);
+        // A limit that covers everything is a complete walk.
+        let mut budget = 1_000;
+        let (_, cut) = werk_tmp_leftovers(&ws, &mut budget, 5);
+        assert!(!cut);
     }
 }

@@ -2537,3 +2537,54 @@ async fn rejected_browser_image_reports_the_actual_projector_diagnostic() {
     assert!(error.message.contains("Missing vision projector"));
     assert!(!error.retryable);
 }
+
+async fn rejected_with(code: &str) -> WorkerError {
+    let code = code.to_owned();
+    let server = Server::start(move |request| {
+        if request.path != "/werk/v1/chat/completions" {
+            return werk(request);
+        }
+        let mut response =
+            Response::json(json!({"error":{"code":code,"message":"fixture says no"}}));
+        response.status = 400;
+        response
+    })
+    .await;
+    let provider = WerkProvider::connect(config(&server.origin, false), None)
+        .await
+        .unwrap();
+    provider
+        .stream(ModelRequest {
+            reasoning_tier: None,
+            messages: vec![Message::text(Role::User, "Task")],
+            tools: vec![],
+            max_output_tokens: 1024,
+            output_schema: None,
+        })
+        .await
+        .err()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn published_inference_codes_surface_as_worker_codes() {
+    for (server, worker) in [
+        ("unsupported_tool_calling", "unsupported_tool_calling"),
+        ("output_limit_exceeded", "output_limit_exceeded"),
+        ("unsupported_chat_options", "unsupported_chat_options"),
+        ("unsupported_api_options", "unsupported_api_options"),
+        ("missing_mmproj", "unsupported_image_input"),
+    ] {
+        let error = rejected_with(server).await;
+        assert_eq!(error.code, worker, "{server}");
+        assert!(!error.retryable, "{server}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_or_oversized_inference_codes_are_not_adopted() {
+    for code in ["brand_new_code", "auth_error", &"x".repeat(4000)] {
+        let error = rejected_with(code).await;
+        assert_eq!(error.code, "werk_protocol_invalid_request");
+    }
+}

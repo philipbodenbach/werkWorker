@@ -16,6 +16,9 @@ mod cli_sandbox;
 mod cli_sandbox_fetch;
 #[cfg(target_os = "linux")]
 mod cli_sandbox_linux;
+#[cfg(target_os = "macos")]
+#[path = "cli_sandbox_macos.rs"]
+mod cli_sandbox_macos;
 #[path = "cli_sandbox_net.rs"]
 mod cli_sandbox_net;
 #[path = "cli_sandbox_setup.rs"]
@@ -248,11 +251,11 @@ enum DoctorCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Windows: guided one-time setup of the process sandbox (one administrator prompt); Linux: select the process-tree profile.
+    /// Windows: guided one-time setup of the process sandbox (one administrator prompt); Linux and macOS: select the process-tree profile.
     Setup(cli_sandbox_setup::SetupArgs),
-    /// Windows or Linux: remove the process sandbox set up by `ww sandbox setup`.
+    /// Windows, Linux or macOS: remove the process sandbox set up by `ww sandbox setup`.
     Remove(cli_sandbox_setup::RemoveArgs),
-    /// Windows or Linux: show whether the process sandbox is set up and usable (read-only).
+    /// Windows, Linux or macOS: show whether the process sandbox is set up and usable (read-only).
     Status(cli_sandbox_setup::StatusArgs),
     /// Windows: use an existing project folder as a sandbox workspace (adds permissions; one administrator prompt).
     Attach(cli_sandbox_setup::AttachArgs),
@@ -484,44 +487,42 @@ async fn execute_once(cli: Cli) -> Result<bool> {
         outside_tree_workspace.filter(|_| cli.native_sandbox_config.is_none()),
         outside_manifest.as_deref(),
     );
+    let native_override = if let Some(path) = &cli.native_sandbox_config {
+        let metadata = tokio::fs::metadata(path).await?;
+        if !metadata.is_file() || metadata.len() > 16_384 {
+            return Err(WorkerError::new(
+                "invalid_sandbox_config",
+                "Native sandbox configuration must be a bounded JSON file",
+            ));
+        }
+        Some(serde_json::from_slice(&tokio::fs::read(path).await?)?)
+    } else {
+        None
+    };
+    let limits_override = if let Some(path) = &cli.process_limits {
+        let metadata = tokio::fs::metadata(path).await?;
+        if !metadata.is_file() || metadata.len() > 16_384 {
+            return Err(WorkerError::new(
+                "invalid_limits",
+                "Process limits must be a bounded JSON file",
+            ));
+        }
+        Some(serde_json::from_slice(&tokio::fs::read(path).await?)?)
+    } else {
+        None
+    };
+    // On macOS the saved limits belong to the process-tree profile only (design D12).
+    let (native, limits) = werk_worker::native_host_config::sandbox_parts(
+        host_config.as_ref(),
+        native_override,
+        limits_override,
+    );
     let mut sandbox = Sandbox {
         bubblewrap: cli
             .bubblewrap
             .unwrap_or_else(|| Sandbox::default().bubblewrap),
-        native: if let Some(path) = &cli.native_sandbox_config {
-            let metadata = tokio::fs::metadata(path).await?;
-            if !metadata.is_file() || metadata.len() > 16_384 {
-                return Err(WorkerError::new(
-                    "invalid_sandbox_config",
-                    "Native sandbox configuration must be a bounded JSON file",
-                ));
-            }
-            serde_json::from_slice(&tokio::fs::read(path).await?)?
-        } else {
-            werk_worker::runtime::NativeSandboxConfig {
-                windows_process_tree: host_config
-                    .as_ref()
-                    .and_then(|c| c.windows_process_tree.clone()),
-                linux_process_tree: host_config
-                    .as_ref()
-                    .and_then(|c| c.linux_process_tree.clone()),
-                ..Default::default()
-            }
-        },
-        limits: if let Some(path) = &cli.process_limits {
-            let metadata = tokio::fs::metadata(path).await?;
-            if !metadata.is_file() || metadata.len() > 16_384 {
-                return Err(WorkerError::new(
-                    "invalid_limits",
-                    "Process limits must be a bounded JSON file",
-                ));
-            }
-            serde_json::from_slice(&tokio::fs::read(path).await?)?
-        } else {
-            host_config
-                .and_then(|c| c.process_limits)
-                .unwrap_or_default()
-        },
+        limits,
+        native,
     };
     // Hosts approved for this workspace with `ww sandbox net allow`; sessions add their own.
     if let Ok(workspace) = werk_worker::runtime::Workspace::open(&cli.workspace).await
@@ -759,6 +760,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
         Some(path) => path,
         None => default_store_path()?,
     };
+    werk_worker::protected_paths::add_store_hard_dirs(&store_path);
     if let Some(path) = &cli.limits {
         setup_limits = serde_json::from_slice(&tokio::fs::read(path).await?)?;
     } else if cli.continuous || matches!(&command, Command::Tui { .. }) {

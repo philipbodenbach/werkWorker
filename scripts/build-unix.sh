@@ -37,7 +37,12 @@ for binary in werk-worker ww; do
   [[ -x "$build/$binary" ]] || die "Expected executable not found: $build/$binary"
   "$build/$binary" --version
 done
+if [[ "$platform" == macos ]]; then
+  # The process-tree helper is only started by ww with a fixed contract, never run here.
+  [[ -x "$build/ww-macos-tree-supervisor" ]] || die "Expected executable not found: $build/ww-macos-tree-supervisor"
+fi
 reference=$(mktemp -d)
 trap 'rm -rf -- "$reference"' EXIT
 python3 scripts/generate-cli-reference.py "$build/werk-worker" --output-dir "$reference"
 printf 'Built and validated %s/werk-worker and %s/ww\n' "$build" "$build"
+[[ "$platform" != macos ]] || printf 'Built %s/ww-macos-tree-supervisor\n' "$build"

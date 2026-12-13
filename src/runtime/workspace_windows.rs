@@ -440,6 +440,36 @@ pub(super) async fn create_native_root(path: &Path) -> Result<Workspace> {
     .map_err(|_| WorkerError::new("io_error", "Workspace provisioning worker failed"))?
 }
 
+/// The workspace-relative path of the object `path` really opens (or, for an unopenable
+/// leaf, of its parent plus the leaf name), as the kernel reports it. 8.3 short names and
+/// other aliases resolve to the stored final name, which is the name the protected-path
+/// matcher must judge. `None` when nothing on disk is reachable.
+pub(super) fn real_relative(root: &File, base: &Path, path: &str) -> Result<Option<String>> {
+    relative_path(path)?;
+    let real = match Opened::open(root, path, None) {
+        Ok(opened) => descriptor_path(&opened.file)?,
+        Err(first) => {
+            let path = Path::new(path);
+            let Some(leaf) = path.file_name() else {
+                return Ok(None);
+            };
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            match Opened::open(root, parent.to_str().ok_or_else(denied)?, Some(true)) {
+                Ok(opened) => descriptor_path(&opened.file)?.join(leaf),
+                Err(second) if first.code == "not_found" && second.code == "not_found" => {
+                    return Ok(None);
+                }
+                Err(_) => return Err(denied()),
+            }
+        }
+    };
+    let relative = real.strip_prefix(base).map_err(|_| denied())?;
+    Ok(Some(relative.to_string_lossy().into_owned()))
+}
+
 struct Opened {
     file: File,
     _ancestors: Vec<File>,
@@ -650,6 +680,7 @@ pub(super) fn list(root: &File, path: &str, max: usize) -> Result<Vec<String>> {
 
 pub(super) fn discover(
     root: &File,
+    base: &Path,
     path: &str,
     recursive: bool,
     hidden: bool,
@@ -658,6 +689,7 @@ pub(super) fn discover(
     if first.file.metadata()?.is_file() {
         return Ok((vec![path.to_owned()], false));
     }
+    let filter = crate::protected_paths::DiscoveryFilter::new(base);
     let mut pending = vec![(path.to_owned(), 0)];
     let mut files = Vec::new();
     let mut scanned = 0;
@@ -686,6 +718,9 @@ pub(super) fn discover(
             } else {
                 format!("{directory}/{name}")
             };
+            if filter.hides(&child) {
+                continue;
+            }
             if is_file {
                 files.push(child);
             } else if recursive && is_dir {

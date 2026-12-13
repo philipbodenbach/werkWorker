@@ -92,6 +92,9 @@ struct Candidate {
     root: PathBuf,
     path: PathBuf,
     kind: Kind,
+    /// An orphaned macOS process-tree job directory: removed with its private sibling under
+    /// its owner lock, and never while a process still matches its fingerprint.
+    tree_orphan: bool,
 }
 
 #[derive(Serialize)]
@@ -112,6 +115,9 @@ struct Report {
     eligible_bytes: u64,
     removed: Vec<PathBuf>,
     errors: Vec<String>,
+    /// Things that could not be listed (for example the process-tree job area); not an entry,
+    /// but never silent.
+    problems: Vec<String>,
 }
 
 pub fn temporary(command: &TmpCommand) -> Result<()> {
@@ -120,12 +126,15 @@ pub fn temporary(command: &TmpCommand) -> Result<()> {
         println!("{}", root.display());
         return Ok(());
     }
-    let candidates = temp_candidates(&root)?;
+    let mut candidates = temp_candidates(&root)?;
+    let (orphans, problem) = tree_orphan_candidates();
+    candidates.extend(orphans);
+    let problems: Vec<String> = problem.into_iter().collect();
     match command {
         TmpCommand::List {
             json,
             older_than_hours,
-        } => run(candidates, *older_than_hours, None, *json),
+        } => run(candidates, *older_than_hours, None, *json, &problems),
         TmpCommand::Purge {
             selection,
             older_than_hours,
@@ -134,6 +143,7 @@ pub fn temporary(command: &TmpCommand) -> Result<()> {
             *older_than_hours,
             Some(selection),
             selection.json,
+            &problems,
         ),
         TmpCommand::Path => unreachable!(),
     }
@@ -167,8 +177,96 @@ fn temp_candidates(root: &Path) -> io::Result<Vec<Candidate>> {
             root: root.to_path_buf(),
             path,
             kind: Kind::Temporary,
+            tree_orphan: false,
         })
         .collect())
+}
+
+/// Orphaned macOS process-tree job directories (`<user temp dir>/werk_tree/<id>`): job
+/// directories whose owner lock no live job holds. A directory whose lock is held is never
+/// listed. Empty on other systems. A listing failure comes back as a problem text.
+#[cfg(target_os = "macos")]
+fn tree_orphan_candidates() -> (Vec<Candidate>, Option<String>) {
+    match werk_worker::runtime::macos_tree_area() {
+        Ok(area) => tree_orphan_candidates_in(area.parent().unwrap_or(&area)),
+        Err(error) => (
+            Vec::new(),
+            Some(format!(
+                "Process-tree job directories could not be located: {}",
+                error.message
+            )),
+        ),
+    }
+}
+
+/// [`tree_orphan_candidates`] under an explicit user temporary directory `base`.
+#[cfg(target_os = "macos")]
+fn tree_orphan_candidates_in(base: &Path) -> (Vec<Candidate>, Option<String>) {
+    let area = base.join("werk_tree");
+    match werk_worker::runtime::list_macos_tree_orphans_in(base) {
+        Ok(orphans) => (
+            orphans
+                .into_iter()
+                // A stray `<id>.private` is listed too; it has no processes.
+                .map(|orphan| Candidate {
+                    root: area.clone(),
+                    path: orphan.path,
+                    kind: Kind::Temporary,
+                    tree_orphan: true,
+                })
+                .collect(),
+            None,
+        ),
+        Err(error) => (
+            Vec::new(),
+            Some(format!(
+                "Process-tree job directories in {} could not be listed: {}",
+                area.display(),
+                error.message
+            )),
+        ),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn tree_orphan_candidates() -> (Vec<Candidate>, Option<String>) {
+    (Vec::new(), None)
+}
+
+/// Why an orphan must stay: processes still match its fingerprint (end them with
+/// `ww sandbox remove`).
+#[cfg(target_os = "macos")]
+fn tree_orphan_blocker(path: &Path) -> Option<String> {
+    werk_worker::runtime::macos_tree_orphan_blocker(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn tree_orphan_blocker(_: &Path) -> Option<String> {
+    None
+}
+
+/// Remove one orphan by literal path (lock re-checked, both directories).
+#[cfg(target_os = "macos")]
+fn remove_tree_orphan(path: &Path) -> io::Result<()> {
+    // `<base>/werk_tree/<entry>`: the base is two levels up.
+    let base = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("Not a process-tree job directory"))?;
+    let outcome = werk_worker::runtime::remove_macos_tree_orphan_in(base, path)
+        .map_err(|error| io::Error::other(error.message))?;
+    if outcome.removed {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            outcome.note.unwrap_or_else(|| "not removed".into()),
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn remove_tree_orphan(_: &Path) -> io::Result<()> {
+    Err(io::Error::other("Not a process-tree job directory"))
 }
 
 /// Totals over a set of cleanup entries, for the `ww data list` overview.
@@ -231,6 +329,7 @@ pub fn measure_tree(root: &Path, path: &Path) -> Measured {
             root: root.to_path_buf(),
             path: path.to_path_buf(),
             kind: Kind::Temporary,
+            tree_orphan: false,
         },
         0,
         &[],
@@ -251,6 +350,7 @@ pub fn remove_tree(root: &Path, path: &Path) -> io::Result<()> {
         root: root.to_path_buf(),
         path: path.to_path_buf(),
         kind: Kind::Temporary,
+        tree_orphan: false,
     };
     safe_path(&candidate)?;
     if fs::symlink_metadata(path)?.is_dir() {
@@ -258,6 +358,24 @@ pub fn remove_tree(root: &Path, path: &Path) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+/// Remove one plain file below `root` (the same path checks as [`remove_tree`]) and never a
+/// directory: an entry that was swapped for a folder after it was listed stays untouched.
+pub fn remove_file_only(root: &Path, path: &Path) -> io::Result<()> {
+    let candidate = Candidate {
+        root: root.to_path_buf(),
+        path: path.to_path_buf(),
+        kind: Kind::Temporary,
+        tree_orphan: false,
+    };
+    safe_path(&candidate)?;
+    if fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::other(
+            "it is a folder now, not the file that was listed; nothing was removed",
+        ));
+    }
+    fs::remove_file(path)
 }
 
 pub fn cache(command: &CacheCommand, workspace: &Path) -> Result<()> {
@@ -300,7 +418,7 @@ pub fn cache(command: &CacheCommand, workspace: &Path) -> Result<()> {
     if let Some(kind) = scope.kind {
         candidates.retain(|candidate| candidate.kind == kind);
     }
-    run(candidates, 0, selection, json)
+    run(candidates, 0, selection, json, &[])
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -339,7 +457,12 @@ fn add(root: &Path, suffix: &str, kind: Kind, out: &mut Vec<Candidate>) -> Resul
     let root = fs::canonicalize(root)?;
     let path = root.join(suffix);
     match fs::symlink_metadata(&path) {
-        Ok(_) => out.push(Candidate { root, path, kind }),
+        Ok(_) => out.push(Candidate {
+            root,
+            path,
+            kind,
+            tree_orphan: false,
+        }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -527,6 +650,12 @@ fn active_paths() -> Vec<(PathBuf, u32)> {
     Vec::new()
 }
 
+/// `<id>.private` next to the job directory `<id>`; none for a stray `.private` entry itself.
+fn private_sibling(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    (!name.ends_with(".private")).then(|| path.with_file_name(format!("{name}.private")))
+}
+
 fn inspect(candidate: &Candidate, hours: u64, active: &[(PathBuf, u32)]) -> (Entry, Usage) {
     let id = format!(
         "{:x}",
@@ -534,7 +663,22 @@ fn inspect(candidate: &Candidate, hours: u64, active: &[(PathBuf, u32)]) -> (Ent
     )[..16]
         .to_owned();
     let mut usage = Usage::default();
-    let measured = safe_path(candidate).and_then(|()| measure(&candidate.path, &mut usage));
+    let mut measured = safe_path(candidate).and_then(|()| measure(&candidate.path, &mut usage));
+    if measured.is_ok()
+        && candidate.tree_orphan
+        && let Some(sibling) = private_sibling(&candidate.path)
+    {
+        // The `.private` directory goes with the job directory: its size counts, and the age
+        // is the newer of both.
+        let sibling = Candidate {
+            path: sibling,
+            ..candidate.clone()
+        };
+        measured = match fs::symlink_metadata(&sibling.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => safe_path(&sibling).and_then(|()| measure(&sibling.path, &mut usage)),
+        };
+    }
     let size_complete = measured.is_ok();
     let mut blocked = measured
         .err()
@@ -548,6 +692,9 @@ fn inspect(candidate: &Candidate, hours: u64, active: &[(PathBuf, u32)]) -> (Ent
         })
     {
         blocked = Some(format!("Modified within the last {hours} hours"));
+    }
+    if blocked.is_none() && candidate.tree_orphan {
+        blocked = tree_orphan_blocker(&candidate.path);
     }
     if blocked.is_none()
         && let Some((_, pid)) = active
@@ -575,12 +722,14 @@ fn run(
     hours: u64,
     selection: Option<&Selection>,
     json: bool,
+    problems: &[String],
 ) -> Result<()> {
     candidates.sort_by(|a, b| a.path.cmp(&b.path));
     candidates.dedup_by(|a, b| a.path == b.path);
     let active = active_paths();
     let mut report = Report {
         dry_run: selection.is_some_and(|s| s.dry_run),
+        problems: problems.to_vec(),
         ..Default::default()
     };
     let mut selected = false;
@@ -594,7 +743,9 @@ fn run(
             if entry.blocked.is_none() && !selection.dry_run {
                 // Recheck roots immediately before removal. remove_dir_all does not follow child links.
                 let removed = safe_path(&candidate).and_then(|()| {
-                    if fs::symlink_metadata(&candidate.path)?.is_dir() {
+                    if candidate.tree_orphan {
+                        remove_tree_orphan(&candidate.path)
+                    } else if fs::symlink_metadata(&candidate.path)?.is_dir() {
                         fs::remove_dir_all(&candidate.path)
                     } else {
                         fs::remove_file(&candidate.path)
@@ -650,6 +801,9 @@ fn run(
                 println!("  Size is incomplete: this entry could not be fully inspected.");
             }
         }
+        for problem in &report.problems {
+            println!("PROBLEM: {problem}");
+        }
         println!(
             "{} entries; {:.1} MiB eligible; {} removed{}",
             report.entries.len(),
@@ -673,4 +827,108 @@ fn run(
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tree_tests {
+    use super::*;
+    use std::os::unix::{
+        fs::{DirBuilderExt, PermissionsExt},
+        io::AsRawFd,
+    };
+
+    fn base() -> tempfile::TempDir {
+        let dir = tempfile::tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn orphan(base: &Path) -> PathBuf {
+        let area = base.join("werk_tree");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&area)
+            .unwrap();
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let root = area.join(&id);
+        for dir in [root.clone(), area.join(format!("{id}.private"))] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        for file in ["owner.lock", "canary", ".ww-fence"] {
+            fs::write(root.join(file), b"").unwrap();
+        }
+        root
+    }
+
+    fn select_all(dry_run: bool) -> Selection {
+        Selection {
+            id: None,
+            all: true,
+            dry_run,
+            json: true,
+        }
+    }
+
+    #[test]
+    fn tmp_lists_and_purges_tree_orphans_but_never_a_live_job() {
+        if !werk_worker::runtime::macos_membership_available() {
+            return;
+        }
+        let base = base();
+        let orphan_dir = orphan(base.path());
+        let orphan_private = PathBuf::from(format!("{}.private", orphan_dir.display()));
+        let live = orphan(base.path());
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(live.join("owner.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let (candidates, problem) = tree_orphan_candidates_in(base.path());
+        assert!(problem.is_none());
+        assert_eq!(
+            candidates.iter().map(|c| &c.path).collect::<Vec<_>>(),
+            vec![&orphan_dir]
+        );
+        // Listing and a dry run delete nothing.
+        run(candidates.clone(), 0, None, true, &[]).unwrap();
+        run(candidates.clone(), 0, Some(&select_all(true)), true, &[]).unwrap();
+        assert!(orphan_dir.exists() && orphan_private.exists());
+        run(candidates, 0, Some(&select_all(false)), true, &[]).unwrap();
+        assert!(!orphan_dir.exists() && !orphan_private.exists());
+        assert!(live.exists(), "a held lock is never touched");
+    }
+
+    #[test]
+    fn a_listing_error_is_a_visible_problem_not_silence() {
+        let base = base();
+        let area = base.path().join("werk_tree");
+        fs::DirBuilder::new().mode(0o755).create(&area).unwrap();
+        fs::set_permissions(&area, fs::Permissions::from_mode(0o755)).unwrap();
+        let (candidates, problem) = tree_orphan_candidates_in(base.path());
+        assert!(candidates.is_empty());
+        let problem = problem.expect("a werk_tree that is not 0700 must be reported");
+        assert!(problem.contains("could not be listed"), "{problem}");
+    }
+
+    #[test]
+    fn the_private_sibling_counts_for_size_and_age() {
+        let base = base();
+        let orphan_dir = orphan(base.path());
+        let private = PathBuf::from(format!("{}.private", orphan_dir.display()));
+        fs::write(private.join("scratch"), vec![7u8; 100_000]).unwrap();
+        let (candidates, _) = tree_orphan_candidates_in(base.path());
+        let (entry, _usage) = inspect(&candidates[0], 0, &[]);
+        assert!(entry.size_complete);
+        assert!(
+            entry.allocated_bytes >= 100_000,
+            "the .private size must be counted: {}",
+            entry.allocated_bytes
+        );
+        assert!(entry.files >= 4, "{}", entry.files);
+    }
 }

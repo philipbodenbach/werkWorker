@@ -2,7 +2,7 @@
 
 The Linux process-tree profile runs `process.run` and `process.start` commands so that Cargo can start rustc, the linker and the test binary, and those may start further programs, all inside one boundary that bounds the whole tree: a bubblewrap sandbox in a transient systemd user scope with cgroup v2 limits. Its backend id is `bubblewrap-tree`.
 
-The profile is an explicit host choice. Without `linux_process_tree` in the trusted host configuration the default `bubblewrap` profile stays active and keeps its behaviour: no network, no start gate. Its approval descriptor changed once when the seccomp filter was added (new key `seccomp`, see [Seccomp filter](#seccomp-filter)), so the first action after that update asks for approval again; the `bubblewrap-tree` descriptor also changes once (`PROFILE_VERSION` 1 to 2, new keys `start_gate` and `seccomp`). Windows has its own profile: [Windows process-tree provisioning](windows-process-tree-provisioning.md).
+The profile is an explicit host choice. Without `linux_process_tree` in the trusted host configuration the default `bubblewrap` profile stays active and keeps its behaviour: no network, no start gate. Its approval descriptor changed once when the seccomp filter was added (new key `seccomp`, see [Seccomp filter](#seccomp-filter)), so the first action after that update asks for approval again; the `bubblewrap-tree` descriptor also changes once (`PROFILE_VERSION` 1 to 2, new keys `start_gate` and `seccomp`, and to 3 when the read-only `.werkworker` bind was added). Windows has its own profile: [Windows process-tree provisioning](windows-process-tree-provisioning.md).
 
 ## Requirements
 

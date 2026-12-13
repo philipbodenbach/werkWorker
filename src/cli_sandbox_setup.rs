@@ -64,11 +64,22 @@ pub struct SetupArgs {
     /// With --network: do not copy Python.
     #[arg(long, requires = "network")]
     pub no_python: bool,
-    /// Linux: Rust toolchain directory (with bin/cargo and bin/rustc) to mount read-only in
-    /// the process-tree sandbox. Without it the rustup default toolchain is proposed and
-    /// saved only with --yes. Not used on Windows.
+    /// Linux and macOS: Rust toolchain directory (with bin/cargo and bin/rustc) the
+    /// process-tree sandbox may read (mounted read-only on Linux). Without it the rustup
+    /// default toolchain is proposed and saved only with --yes. Not used on Windows.
     #[arg(long, value_name = "DIR")]
     pub toolchain: Option<PathBuf>,
+    /// macOS: developer directory (the one `xcode-select -p` prints) whose SDK and linker the
+    /// process-tree sandbox may read. Without it the active one is proposed and saved only
+    /// with --yes. `xcode-select -s` is never run. Not used on Windows or Linux.
+    #[arg(long, value_name = "DIR")]
+    pub developer_dir: Option<PathBuf>,
+    /// macOS: an extra directory the process-tree sandbox may read and execute from, for
+    /// example `--toolchain-dir /opt/homebrew`. Repeatable, at most 16; it replaces the saved
+    /// list (without the flag the saved list is kept). It widens what a sandboxed run can
+    /// read and exec, so it is never implied. Not used on Windows or Linux.
+    #[arg(long = "toolchain-dir", value_name = "DIR")]
+    pub toolchain_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -446,7 +457,7 @@ pub fn human_size(bytes: u64) -> String {
 fn not_supported() -> WorkerError {
     WorkerError::new(
         "sandbox_setup_unsupported",
-        "The guided process sandbox setup is not supported yet on this system. It currently exists for Windows (account sandbox) and Linux (`ww sandbox setup`, process-tree profile).",
+        "The guided process sandbox setup is not supported yet on this system. It currently exists for Windows (account sandbox), Linux and macOS (`ww sandbox setup`, process-tree profile).",
     )
 }
 
@@ -549,15 +560,15 @@ fn confirm_with(
 // Non-Windows stubs
 // ---------------------------------------------------------------------------------------
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn setup(_: &SetupArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn remove(_: &RemoveArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn status(_: &StatusArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
@@ -565,6 +576,9 @@ pub async fn status(_: &StatusArgs, _plain: bool) -> Result<()> {
 /// `cli_sandbox_linux`.
 #[cfg(target_os = "linux")]
 pub use crate::cli_sandbox_linux::{remove, setup, status};
+/// macOS has the process-tree profile (`seatbelt-tree`), see `cli_sandbox_macos`.
+#[cfg(target_os = "macos")]
+pub use crate::cli_sandbox_macos::{remove, setup, status};
 #[cfg(not(windows))]
 pub async fn review(_: &ReviewArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
@@ -1870,6 +1884,12 @@ pub(crate) mod windows {
             return Err(WorkerError::new(
                 "invalid_arguments",
                 "--toolchain applies to the Linux process-tree sandbox only",
+            ));
+        }
+        if !args.toolchain_dirs.is_empty() {
+            return Err(WorkerError::new(
+                "invalid_arguments",
+                "--toolchain-dir applies to the macOS process-tree sandbox only",
             ));
         }
         ensure_not_provisioned()?;
@@ -4326,6 +4346,8 @@ pub(crate) mod windows {
                 network_ports: Some("41000-41003".into()),
                 ca_bundle: None,
                 toolchain: None,
+                developer_dir: None,
+                toolchain_dirs: Vec::new(),
             };
             let choice = NetworkChoice::from_args(&args).unwrap().unwrap();
             assert_eq!(
@@ -5398,7 +5420,7 @@ mod tests {
         assert!(parse(&["sandbox", "setup", "extra"]).is_err());
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     #[tokio::test]
     async fn other_systems_get_a_clear_message() {
         let error = setup(
@@ -5417,6 +5439,8 @@ mod tests {
                 no_git: false,
                 no_python: false,
                 toolchain: None,
+                developer_dir: None,
+                toolchain_dirs: Vec::new(),
             },
             false,
         )

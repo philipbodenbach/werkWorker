@@ -101,6 +101,11 @@ pub(crate) async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> Resu
         let candidates = if finding {
             vec![json!(file)]
         } else {
+            // Discovery already skips hard-read entries; this is the second line of defence.
+            if crate::protected_paths::refuse_hard(&file, &ctx.workspace.path, false).is_err() {
+                skipped += 1;
+                continue;
+            }
             let Ok(bytes) = ctx.workspace.read(&file, 1_048_576).await else {
                 skipped += 1;
                 continue;

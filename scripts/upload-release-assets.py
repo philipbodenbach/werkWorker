@@ -43,6 +43,8 @@ def validate_archive(path):
     windows = path.name.endswith(".zip")
     binaries = {"werk-worker.exe", "ww.exe", "ww-windows-provision.exe",
                 "ww-windows-runner.exe"} if windows else {"werk-worker", "ww"}
+    if "-macos-" in path.name:
+        binaries = binaries | {"ww-macos-tree-supervisor"}
     expected = binaries | {"README.md", "LICENSE", "NOTICE"}
     readme = b""
     if windows:

@@ -43,7 +43,7 @@ impl Fixture {
                 artifacts: None,
                 artifact_refs: vec![],
                 skills: Default::default(),
-                native_jobs: vec![],
+                native_receipts: vec![],
             },
             _directory: directory,
         }

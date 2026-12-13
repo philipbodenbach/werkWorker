@@ -68,6 +68,7 @@ const BACKENDS: &[&str] = &[
     "bubblewrap",
     "bubblewrap-tree",
     "seatbelt-single-process",
+    "seatbelt-tree",
 ];
 const EXIT_CLASSES: &[&str] = &["zero", "nonzero", "timeout", "cancelled", "start_failed"];
 const LIMIT_KINDS: &[&str] = &["process", "memory", "cpu", "output"];
@@ -734,6 +735,7 @@ pub(crate) mod tests {
             artifacts: Vec::<ArtifactRef>::new(),
             truncated: false,
             images: vec![],
+            ww_receipt: None,
         }
     }
 

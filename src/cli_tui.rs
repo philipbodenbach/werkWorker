@@ -977,6 +977,8 @@ impl View {
             let mut options = vec!["Allow once".into(), "Deny".into()];
             if request.session_id == self.session_id
                 && request.description["tool"] != "browser.evaluate"
+                // A protected-path approval is one-time only; the engine rejects wider ones.
+                && request.description.get("protected_path").is_none()
             {
                 let scope = approval_scope(request);
                 options.push(format!("Allow {scope} · session"));
@@ -3144,6 +3146,37 @@ async fn run_sandbox_wizard(_setup: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn approval_request(description: serde_json::Value) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: "r".into(),
+            session_id: "s".into(),
+            run_id: "run".into(),
+            invocation_id: "i".into(),
+            arguments_hash: "h".into(),
+            description,
+            expires_at_ms: 0,
+            decision: None,
+        }
+    }
+
+    #[test]
+    fn protected_path_approvals_offer_only_one_time_options() {
+        let view = View {
+            session_id: "s".into(),
+            approval: Some(approval_request(
+                serde_json::json!({"tool": "files.write", "protected_path": "protected path"}),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(view.response_options(), ["Allow once", "Deny"]);
+        let view = View {
+            session_id: "s".into(),
+            approval: Some(approval_request(serde_json::json!({"tool": "files.write"}))),
+            ..Default::default()
+        };
+        assert_eq!(view.response_options().len(), 4);
+    }
 
     #[test]
     fn browser_question_without_suggestions_exposes_answer_and_website_permissions() {

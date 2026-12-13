@@ -62,6 +62,28 @@ sessions waiting for input/approval. Active descendants still block changes;
 workspace writability cannot change during an already prepared approval.
 SDK/headless defaults remain unchanged.
 
+### Werk native tools: `werk.fetch_output`
+
+`WerkNativeTool::discover` also returns `werk.fetch_output {output_id, path}` when `get_job` is
+allowlisted and the server advertises `api.outputs` with `read`. API changes for hosts that build
+a `ToolContext` or call the client directly: `ToolContext.native_jobs` is now
+`native_receipts: Vec<NativeRef>` (derived from `ToolResult.ww_receipt`, a host-written field
+beside `data`). `ToolResult` has the new public field `ww_receipt: Option<..>`, so a struct literal
+of `ToolResult` needs `ww_receipt: None` (a source break for SDK hosts; use `ToolResult::ok` or
+`..` where possible); `WerkClient::output(id, limit)` takes the byte limit and requires a matching
+`Content-Length`; `WerkClient::credential_ref()` names the credential. A client built with an
+opaque key has a connection-local credential name: after a restart, or under another origin or
+credential, the agent runs `werk.get_job` once more before `werk.fetch_output` (`werk.get_job`
+and `werk.cancel_job` accept any job id a result of the session named). The whole download must
+finish within the connection's `timeout_ms` (default 120 s, at most 600000 ms = 600 s): for a slow
+link to a remote server raise `timeout_ms` (up to 600 s), retrying alone does not help. On a very
+slow link a large output cannot be fetched with this tool: 64 MiB at 100 KiB/s needs about 11
+minutes. A reverse proxy in front of werk1112 must pass
+`/werk/v1/outputs/<id>` through unchanged (keep `Content-Length`, no re-chunking, no
+compression), otherwise `output_incomplete` and nothing is written. `HostPolicy::can_request` hides
+`werk.fetch_output` when `werk.get_job` is denied. See
+[security](security.md#saving-werk-job-outputs-werkfetch_output).
+
 ### Native sandbox configuration and migration
 
 `EngineBuilder::sandbox(Sandbox)` and `WorkerEngine::sandbox_doctor()` remain the
@@ -74,6 +96,8 @@ instead of reopening its path. `Project::save_in_workspace` similarly preserves
 the selected object while writing preferences.
 `Workspace`, `ProcessLimits`, `ProcessOutput` and job-control APIs retain their
 import paths. Library-only consumers still use `default-features = false`.
+
+The Cargo feature `test-support` is internal and unsupported: it exposes test hooks (for the macOS tree helper and the toolchain directory validation) that weaken protections inside the process, and it may change or disappear at any time. Never enable it in an application or a release build.
 
 Doctor returns schema version 2 with separate `capabilities.files`, `process`,
 `browser_check` and `browser_control` entries, even if a process backend is
@@ -102,7 +126,8 @@ that selected only path-based workspaces must explicitly accept the new
 authenticated system task-access exception before processes can launch. The
 exception retains a readable, usable `com.apple.taskgated` send right; the
 launcher verifies it against a privileged launchd lookup and rejects unknown
-or unverifiable endpoints. macOS backend configuration version 7 invalidates
+or unverifiable endpoints. macOS backend configuration version 9 (7 added the task-access exception, 8 denies process info of other
+processes, 9 denies writes to `.werkworker`) invalidates
 earlier process approval descriptions. This mode does not support ordinary
 multiprocess builds, hostile external workspace renames or complete host IPC
 isolation. See

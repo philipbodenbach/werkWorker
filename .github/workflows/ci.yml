@@ -107,6 +107,41 @@ jobs:
       - name: Report macOS native denial evidence
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native_integration.outcome == 'failure' }}
         run: python scripts/macos-native-diagnostics.py
+      - name: Test the macOS process-tree profile
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: python
+        env:
+          REQUIRE_MACOS_TREE: "1"
+          REQUIRE_SANDBOX: "1"
+        run: |
+          import subprocess
+          import sys
+
+          # Build ww and the helper first: the end-to-end script runs them from target/debug and
+          # reads the developer directory with `xcode-select -p` (a versioned Xcode_*.app here).
+          # Every command runs even after a failure; the offline run comes before the online one.
+          commands = [
+              ["cargo", "build", "--locked", "--bin", "ww", "--bin", "ww-macos-tree-supervisor"],
+              ["cargo", "test", "--locked", "--no-fail-fast", "--test", "macos_process_tree", "--test", "macos_tree_run", "--test", "macos_tree_supervisor"],
+              ["cargo", "test", "--locked", "--lib", "runtime::macos_tree"],
+              ["cargo", "test", "--locked", "--test", "macos_host_config"],
+              ["cargo", "test", "--locked", "--lib", "native_host_config"],
+              ["cargo", "test", "--locked", "--bin", "ww", "--", "cli_sandbox_macos", "macos_tree_tests"],
+              ["python3", "scripts/macos-tree-e2e.py"],
+              ["python3", "scripts/macos-tree-e2e.py", "--network"],
+          ]
+          failed = False
+          for command in commands:
+              print("+ " + " ".join(command), flush=True)
+              try:
+                  result = subprocess.run(command, check=False)
+              except OSError as error:
+                  print(f"Cannot start {command[0]}: {error}", file=sys.stderr, flush=True)
+                  failed = True
+              else:
+                  if result.returncode != 0:
+                      failed = True
+          sys.exit(1 if failed else 0)
       - name: Check native SDK and lint
         if: ${{ !cancelled() && runner.os != 'Linux' }}
         shell: python

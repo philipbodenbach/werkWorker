@@ -1479,7 +1479,7 @@ mod host_panel_tests {
             artifacts: None,
             artifact_refs: vec![],
             skills: Default::default(),
-            native_jobs: vec![],
+            native_receipts: vec![],
         };
         let sessions = Arc::new(BrowserSessions::default());
         // An executing action owns the process outside the session map. The

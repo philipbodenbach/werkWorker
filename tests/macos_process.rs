@@ -251,7 +251,7 @@ async fn read_write_stdin_argv_and_exit_status_are_native() {
         .execution_description(&fixture.workspace, false)
         .await
         .unwrap();
-    assert_eq!(contract["configuration_version"], 7);
+    assert_eq!(contract["configuration_version"], 9);
     assert_eq!(
         contract["host_requirements"],
         "unprivileged-uid;host-port-IKOT_HOST-only;task-access-system-taskgated-only"
@@ -269,7 +269,7 @@ async fn read_write_stdin_argv_and_exit_status_are_native() {
             "scope": "system-service-only",
         })
     );
-    for version in [1, 2, 3, 4, 5, 6] {
+    for version in [1, 2, 3, 4, 5, 6, 7, 8] {
         let mut legacy = contract.clone();
         legacy["configuration_version"] = version.into();
         assert_eq!(
@@ -639,8 +639,12 @@ async fn host_exit_fixture() {
 #[tokio::test]
 async fn supervisor_survives_embedding_host_sigkill_and_prevents_late_write() {
     let fixture = Fixture::new().await;
+    let host_tmp = std::env::temp_dir().join(format!("werk_f1_host_tmp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&host_tmp);
+    std::fs::create_dir(&host_tmp).unwrap();
     let mut host = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "host_exit_fixture", "--nocapture"])
+        .env("TMPDIR", &host_tmp)
         .env("WERK_MACOS_HOST_EXIT_FIXTURE", &fixture.workspace.path)
         .env("WERK_NATIVE_TEST_SECRET", "synthetic environment marker")
         .spawn()
@@ -661,6 +665,107 @@ async fn supervisor_survives_embedding_host_sigkill_and_prevents_late_write() {
     host.wait().unwrap();
     tokio::time::sleep(Duration::from_millis(1800)).await;
     assert!(!fixture.workspace.path.join("crash-late").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&host_tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().starts_with("werk_process_"))
+        .collect();
+    let _ = std::fs::remove_dir_all(&host_tmp);
+    assert!(leftovers.is_empty(), "private temp leaked: {leftovers:?}");
+}
+
+// Early supervisor exits must not leak the private temp directory when the
+// host dies right after fork. The fixture host registers atfork handlers: the
+// child handler delays only the first fork (the supervisor, before its getppid
+// check) and the parent handler exits the host immediately.
+mod early_exit {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    pub static FIRST_FORK: AtomicBool = AtomicBool::new(true);
+    pub static DELAY_CHILD: AtomicBool = AtomicBool::new(false);
+    pub extern "C" fn prepare() {
+        DELAY_CHILD.store(FIRST_FORK.swap(false, Ordering::SeqCst), Ordering::SeqCst);
+    }
+    pub extern "C" fn parent() {
+        if DELAY_CHILD.load(Ordering::SeqCst) {
+            unsafe { libc::_exit(0) }
+        }
+    }
+    pub extern "C" fn child() {
+        if DELAY_CHILD.load(Ordering::SeqCst) {
+            unsafe { libc::usleep(300_000) };
+            DELAY_CHILD.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn early_exit_fixture() {
+    let Some(root) = std::env::var_os("WERK_MACOS_EARLY_EXIT_FIXTURE") else {
+        return;
+    };
+    let workspace = Workspace::open(&PathBuf::from(root)).await.unwrap();
+    let sandbox = Sandbox {
+        native: NativeSandboxConfig {
+            macos_path_based_workspace: true,
+            macos_system_task_access: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            libc::pthread_atfork(
+                Some(early_exit::prepare),
+                Some(early_exit::parent),
+                Some(early_exit::child),
+            )
+        },
+        0
+    );
+    // The parent atfork handler terminates this process right after the fork.
+    let _ = sandbox
+        .run(
+            &workspace,
+            false,
+            &["/usr/bin/true".into()],
+            ".",
+            CancellationToken::new(),
+        )
+        .await;
+    unreachable!("the fixture host must exit in its parent atfork handler");
+}
+
+#[tokio::test]
+async fn early_supervisor_exit_after_host_death_removes_private_temp() {
+    let fixture = Fixture::new().await;
+    let host_tmp = std::env::temp_dir().join(format!("werk_f2_host_tmp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&host_tmp);
+    std::fs::create_dir(&host_tmp).unwrap();
+    let mut host = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "early_exit_fixture", "--nocapture"])
+        .env("TMPDIR", &host_tmp)
+        .env("WERK_MACOS_EARLY_EXIT_FIXTURE", &fixture.workspace.path)
+        .spawn()
+        .unwrap();
+    let status = host.wait().unwrap();
+    let leftovers = || -> Vec<_> {
+        std::fs::read_dir(&host_tmp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with("werk_process_"))
+            .collect()
+    };
+    let mut remaining = leftovers();
+    for _ in 0..200 {
+        if remaining.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        remaining = leftovers();
+    }
+    let _ = std::fs::remove_dir_all(&host_tmp);
+    assert!(status.success(), "fixture host: {status:?}");
+    assert!(remaining.is_empty(), "private temp leaked: {remaining:?}");
 }
 
 // All host-port mutations live in a separate test process. Never change the
@@ -1013,4 +1118,106 @@ fn task_access_authentication_rejects_bootstrap_replacement_in_final_fork() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn process_info_of_other_processes_is_denied_but_self_is_readable() {
+    struct Reaper(std::process::Child);
+    impl Drop for Reaper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let fixture = Fixture::new().await;
+    let unrelated = Reaper(Command::new("/bin/sleep").arg("60").spawn().unwrap());
+    let host = std::process::id().to_string();
+    let other = unrelated.0.id().to_string();
+    // Positive control outside the sandbox: the probe sees both processes.
+    let control = fixture.outside(&["procinfo", &host, &other]);
+    let control = String::from_utf8_lossy(&control.stdout);
+    for pid in [&host, &other] {
+        assert!(
+            control.contains(&format!("pid={pid} pidinfo=ok procargs2=ok proc_pid=ok")),
+            "control run: {control}"
+        );
+    }
+    let output = fixture.run(false, &["procinfo", &host, &other]).await;
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    for pid in [&host, &other] {
+        assert!(
+            output.stdout.contains(&format!(
+                "pid={pid} pidinfo=denied procargs2=denied proc_pid=denied"
+            )),
+            "other process {pid} must be opaque: {output:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn process_info_of_self_stays_readable() {
+    let fixture = Fixture::new().await;
+    // The shell's `$$` is the pid of the probe-launching shell, which is the sandboxed process.
+    let sh = fixture
+        .sandbox
+        .run(
+            &fixture.workspace,
+            false,
+            &[
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                format!("exec '{}' procinfo $$", fixture.probe.display()),
+            ],
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sh.exit_code, Some(0), "{sh:?}");
+    assert!(sh.stdout.contains("pidinfo=ok"), "{sh:?}");
+}
+
+#[tokio::test]
+async fn dev_null_redirections_work_for_reads_and_writes() {
+    let fixture = Fixture::new().await;
+    std::fs::write(fixture.workspace.path.join("source.txt"), "data").unwrap();
+    // Regression: `cat` fstat()s its stdout, which needs file-read-metadata on /dev/null.
+    // `exec` keeps the single-process fork ban out of the picture: the redirection is
+    // applied by the shell itself before it replaces itself with the command.
+    for script in [
+        "exec /bin/cat source.txt > /dev/null",
+        "exec /bin/echo x > /dev/null",
+        "exec /bin/cat < /dev/null",
+        "exec /bin/cat source.txt 2> /dev/null",
+    ] {
+        let output = fixture
+            .sandbox
+            .run(
+                &fixture.workspace,
+                false,
+                &["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+                ".",
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.exit_code, Some(0), "{script}: {output:?}");
+    }
+}
+
+#[tokio::test]
+async fn iokit_registry_properties_are_unreadable_but_readable_outside() {
+    let fixture = Fixture::new().await;
+    // Positive control: the host can read the platform serial number and UUID.
+    let control = fixture.outside(&["iokit"]);
+    let control = String::from_utf8_lossy(&control.stdout);
+    assert!(
+        control.contains("iokit_serial ok"),
+        "control run: {control}"
+    );
+    assert!(control.contains("iokit_uuid ok"), "control run: {control}");
+    let output = fixture.run(false, &["iokit"]).await;
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    assert!(output.stdout.contains("iokit_serial denied"), "{output:?}");
+    assert!(output.stdout.contains("iokit_uuid denied"), "{output:?}");
 }

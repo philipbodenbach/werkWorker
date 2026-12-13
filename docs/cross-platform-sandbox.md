@@ -26,11 +26,11 @@ backend. Browser isolation remains a separate capability.
 |---|---|---|---|
 | Workspace files | `openat2`, no symlinks/foreign mounts | Descriptor-relative local APFS/HFS+ | Handle-relative fixed-drive local NTFS |
 | Durable saved authority / session reopen | Validated ext4 semantics plus immutable `statx` birth time and device/inode | Unavailable; fresh live sessions only | NTFS allocation-sequence file identity |
-| Process isolation | Bubblewrap namespaces | Explicitly selected Seatbelt single-process mode, macOS 15+; authenticated system task-access exception | LPAC single-process mode plus Job Object; explicitly provisioned workspace |
+| Process isolation | Bubblewrap namespaces | Explicitly selected Seatbelt single-process mode, macOS 15+; authenticated system task-access exception; opt-in process-tree profile (`seatbelt-tree`) | LPAC single-process mode plus Job Object; explicitly provisioned workspace |
 | Workspace exposed to process | Inode-bound `/workspace` mount | Native path filter and pinned CWD; external rename assumption | Native path, pinned ancestor handles and dedicated ACLs |
 | Read-only mode | Read-only mount | Seatbelt write denial | Separate read-only AppContainer SID |
 | Direct network | Isolated network namespace | Denied by profile | No network capabilities |
-| Child processes | Same namespace; teardown kills descendants | Fork/spawn denied; exec retains restrictions | Explicit child-creation denial; Job process cap 1 |
+| Child processes | Same namespace; teardown kills descendants | Single-process: fork/spawn denied; exec retains restrictions. Tree profile: children inherit the profile; fingerprint scan ends them | Explicit child-creation denial; Job process cap 1 |
 | Host process exit | Bubblewrap parent-death/PID namespace teardown | Independent supervisor; not kernel kill-on-close | Noninherited kill-on-close Job Object |
 | One-shot browser check | Existing separate Linux backend | Unavailable | Unavailable |
 | Persistent browser | Existing private network/proxy backend | Unavailable | Unavailable |
@@ -43,6 +43,12 @@ scope with `cgroup.kill`. It needs a systemd user session and is selected with
 by `ww sandbox net allow` it offers the network only through a per-run host proxy. Both Linux
 process profiles load a seccomp filter (nested namespaces, mount API, `AF_VSOCK` and other unused
 socket families denied); the browser launch does not yet.
+
+On macOS, the opt-in tree profile (`seatbelt-tree`) lets a program start further programs in one inherited
+Seatbelt boundary, owned by a per-job helper that ends the whole tree by a fingerprint scan. Its process
+budget is `RLIMIT_NPROC` per real user (not per job) and its memory limit is sampled; with hosts approved by
+`ww sandbox net allow` it reaches the network only through a per-run host proxy. It is selected with
+`ww sandbox setup`; see [macOS process-tree profile](macos-process-tree.md).
 
 Implementation is not evidence of native conformance. The macOS mode has a
 narrower path, IPC and lifecycle contract than the Linux backend and does not
@@ -107,18 +113,32 @@ moves. External writers are not participants in the cooperative lease protocol.
 
 ## macOS: explicit constrained mode
 
-The host must supply a native configuration file explicitly:
+The mode needs two host-owned acceptances, `macos_path_based_workspace` and
+`macos_system_task_access`. The host supplies them in one of these ways:
 
-```json
-{
-  "macos_path_based_workspace": true,
-  "macos_system_task_access": true
-}
-```
+1. **The trusted host file** (new on macOS): `$XDG_CONFIG_HOME/werkworker/native-sandbox.json`, else
+   `~/.config/werkworker/native-sandbox.json`, with the two keys at the top level:
 
-```sh
-ww --native-sandbox-config /trusted/native-sandbox.json sandbox doctor
-```
+   ```json
+   {
+     "macos_path_based_workspace": true,
+     "macos_system_task_access": true
+   }
+   ```
+
+   `ww sandbox setup --yes` writes both keys together with the process-tree profile (see below);
+   you can also write the file yourself. It is read when `--native-sandbox-config` or
+   `--process-limits` is missing and is skipped only when both are given. It is never read from a
+   workspace.
+2. **An explicit file** for one invocation:
+
+   ```sh
+   ww --native-sandbox-config /trusted/native-sandbox.json sandbox doctor
+   ```
+
+   with the same JSON. An explicit `--native-sandbox-config` replaces the native part of the
+   host file for that invocation; the host file's saved process limits still apply unless
+   `--process-limits` is given (on macOS only to the tree profile, see below).
 
 The SDK equivalent is `Sandbox { native: NativeSandboxConfig {
 macos_path_based_workspace: true, macos_system_task_access: true },
@@ -128,6 +148,37 @@ rename assumption. The second accepts the authenticated system task-access port
 exception described below. A legacy configuration containing only the first
 option is rejected before payload execution. Secure native file operations
 remain independently usable.
+
+**The host file on macOS is trusted input and fails closed.** It must be a plain file (no link),
+owned by you or root, with no group or other write bit, in a folder owned by you or root without
+group or other write bit. Consequences:
+
+- A host file that fails any of these checks aborts `run`, `tui`, `rpc` and `doctor` with an error
+  instead of being ignored. Passing both `--native-sandbox-config` and `--process-limits` avoids
+  reading it.
+- A `windows_process_tree` or `linux_process_tree` section in a host file that a macOS host reads
+  (for example synced dotfiles) makes macOS process runs fail with `sandbox_unavailable`; remove
+  the section or pass explicit flags.
+- The two acceptances are one copy, the top-level keys. Setting them for the tree profile also
+  enables them for single-process runs that read the same file (same meaning, explicit opt-in).
+- Saved `process_limits` apply on macOS only when the process-tree profile is selected. Single-process
+  runs keep `--process-limits` or the built-in defaults, so setting up the tree profile does not
+  change their descriptor or limits.
+
+**Profile selection.** The default is the single-process mode below. The opt-in process-tree
+profile `seatbelt-tree` is selected when the host file (or `--native-sandbox-config`) has a
+`macos_process_tree` entry with `toolchain` and `developer_dir` (optional `supervisor`), and it
+requires both acceptances. `ww sandbox setup` writes the entry and the acceptances. The profile runs
+programs that start further programs (Cargo, rustc, the linker) in one inherited Seatbelt boundary
+with a fingerprint-based owner; see [macOS process-tree profile](macos-process-tree.md). The paragraphs
+below describe the single-process mode unless they say otherwise.
+
+**Backend configuration version 9.** `PROFILE_VERSION` of the single-process profile is now 9:
+version 8 added `(deny process-info*)`, `(deny iokit-get-properties)` and `file-read-metadata` on
+the literal `/dev/null`, and version 9 adds `(deny file-write* (subpath WORKSPACE/.werkworker))`,
+so approvals created with versions 1 to 8 are asked for again once. The tree profile has its own
+descriptor, now version 2. See the version 8 paragraph in the validation record and
+[security](security.md#macos-backends).
 
 The mode uses the system `/usr/bin/sandbox-exec` with a fixed deny-default
 profile and separately supplied path parameters. It grants only the selected
@@ -240,7 +291,9 @@ guard-page initialization can abort before `main`. The profile hash and version
 invalidate earlier approvals; the added rule grants no sysctl writes or wider
 sysctl reads.
 On abrupt host
-exit, private temporary files may remain even after the supervisor reaps the child.
+exit, the supervisor removes the empty private temporary directory on every exit path
+(including early setup failures) after reaping the child; the host creates the directory
+only immediately before the fork. Files the payload left in it may remain and are removed by `ww cleanup`.
 See [Apple DTS on sandbox-exec](https://developer.apple.com/forums/thread/661939)
 and [XNU process event definitions](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/event.h).
 
@@ -519,6 +572,18 @@ two CLI configuration tests and eight CI-workflow tests also passed.
 The local host has SIP enabled; custom-host-port tests exercised the expected
 SIP-denial branch. GitHub's macOS 15 runner, including its mandatory custom-port
 injection branch, has not been rerun for version 7.
+
+Version 8 (2026-12-12) tightens the macOS single-process profile: `(deny process-info*)` precedes
+the existing `(allow process-info-pidinfo (target self))`, so `proc_pidinfo`, `kern.procargs2`
+and `kern.proc.pid` of other processes (host, unrelated user processes) are denied while pidinfo
+on the payload itself works. `PROFILE_VERSION` 7 to 8 changes the approval descriptor: existing
+approvals for single-process runs must be re-approved once. The same version also adds
+`(deny iokit-get-properties)` (the IOKit registry, including `IOPlatformSerialNumber` and
+`IOPlatformUUID`, was readable under `(deny default)`; the `seatbelt-tree` profile gets the same
+rule at its version 1) and `file-read-metadata` on the literal `/dev/null`, which both profiles
+(single-process at this version, `seatbelt-tree` at its version 1) now allow. Residual risks without an SBPL operation:
+`getpriority`/`getpgid`/`getsid` on foreign pids (existence, PGID, SID) and `csops` status/cdhash
+of foreign pids; see `docs/security.md`.
 
 Local version 4 checks passed on 2026-11-13: 31 real Linux integration tests,
 eight workflow/diagnostic tests, formatting, all-targets Clippy with warnings

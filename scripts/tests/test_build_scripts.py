@@ -47,7 +47,10 @@ if os.environ.get('CARGO_FAIL'):
     sys.exit(17)
 build = Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / os.environ['FAKE_RUST_HOST'] / 'release'
 build.mkdir(parents=True, exist_ok=True)
-for name in ('werk-worker', 'ww'):
+names = ['werk-worker', 'ww']
+if 'apple' in os.environ['FAKE_RUST_HOST'] and not os.environ.get('FAKE_NO_HELPER'):
+    names.append('ww-macos-tree-supervisor')
+for name in names:
     binary = build / name
     binary.write_text('#!/bin/sh\\necho "' + name + ' 1.2.3"\\n')
     binary.chmod(0o755)
@@ -98,6 +101,34 @@ if os.environ.get('REFERENCE_FAIL'):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.events()[0], ['cargo', 'build-macos-apple-silicon'])
         self.assertFalse(Path(self.events()[1][1]).exists())
+
+    def test_macos_build_needs_the_process_tree_helper(self):
+        self.env.update(FAKE_OS='Darwin', FAKE_ARCH='arm64', FAKE_RUST_HOST='aarch64-apple-darwin')
+        build = Path(self.env['CARGO_TARGET_DIR']) / 'aarch64-apple-darwin' / 'release'
+        self.assertEqual(self.run_script('build-macos.sh').returncode, 0)
+        self.assertTrue((build / 'ww-macos-tree-supervisor').is_file())
+        (build / 'ww-macos-tree-supervisor').unlink()
+        self.env['FAKE_NO_HELPER'] = '1'
+        result = self.run_script('build-macos.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ww-macos-tree-supervisor', result.stderr)
+        # Linux builds neither need nor look for it.
+        self.env.update(FAKE_OS='Linux', FAKE_ARCH='x86_64', FAKE_RUST_HOST='x86_64-unknown-linux-gnu')
+        self.assertEqual(self.run_script('build-linux.sh').returncode, 0)
+
+    def test_macos_archive_carries_the_helper_with_mode_0755_and_linux_does_not(self):
+        self.env.update(FAKE_OS='Darwin', FAKE_ARCH='arm64', FAKE_RUST_HOST='aarch64-apple-darwin')
+        result = self.run_script('package-release.sh', 'macos')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = self.repo / 'releases/werkWorker-v1.2.3-macos-aarch64.tar.gz'
+        with tarfile.open(archive) as package:
+            self.assertEqual(set(package.getnames()), {'werk-worker', 'ww', 'ww-macos-tree-supervisor',
+                                                       'README.md', 'LICENSE', 'NOTICE'})
+            for name in ('werk-worker', 'ww', 'ww-macos-tree-supervisor'):
+                member = package.getmember(name)
+                self.assertTrue(member.isfile())
+                self.assertEqual(member.mode, 0o755, name)
+        self.assertEqual(self.run_script('package-release.sh', 'linux').returncode, 1)  # wrong host
 
     def test_wrong_host_stops_before_build(self):
         result = self.run_script('build-macos.sh')

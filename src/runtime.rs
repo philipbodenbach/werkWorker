@@ -235,6 +235,7 @@ impl Workspace {
         #[cfg(target_os = "linux")]
         {
             let root = self.root.clone();
+            let base = self.path.clone();
             let path = path.to_owned();
             tokio::task::spawn_blocking(move || {
                 use std::os::fd::AsRawFd;
@@ -248,6 +249,7 @@ impl Workspace {
                         "Expected a regular file or directory",
                     ));
                 }
+                let filter = crate::protected_paths::DiscoveryFilter::new(&base);
                 let mut pending = vec![(path, 0)];
                 let mut files = Vec::new();
                 let mut scanned = 0;
@@ -276,15 +278,18 @@ impl Workspace {
                         {
                             continue;
                         }
-                        entries.push((name, kind));
-                    }
-                    entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (name, kind) in entries {
                         let child = if dir == "." {
-                            name
+                            name.clone()
                         } else {
                             format!("{dir}/{name}")
                         };
+                        if filter.hides(&child) {
+                            continue;
+                        }
+                        entries.push((name, child, kind));
+                    }
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, child, kind) in entries {
                         if kind.is_file() {
                             files.push(child);
                         } else if recursive && kind.is_dir() {
@@ -308,11 +313,12 @@ impl Workspace {
         #[cfg(any(target_os = "macos", windows))]
         {
             let root = self.root.clone();
+            let base = self.path.clone();
             let ancestors = self._ancestors.clone();
             let path = path.to_owned();
             tokio::task::spawn_blocking(move || {
                 let _ancestors = ancestors;
-                native_workspace::discover(&root, &path, recursive, hidden)
+                native_workspace::discover(&root, &base, &path, recursive, hidden)
             })
             .await
             .map_err(|_| WorkerError::new("io_error", "Discovery worker failed"))?
@@ -325,6 +331,28 @@ impl Workspace {
                 "Secure discovery requires Linux openat2",
             ))
         }
+    }
+    /// macOS and Windows: refuse when the object the path really opens lies under a
+    /// protected name (case-, normalization- and 8.3-alias-insensitive volumes resolve other
+    /// spellings to the stored name, which is the name the matcher must judge).
+    pub async fn refuse_if_protected_on_disk(&self, path: &str, write: bool) -> Result<()> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let root = self.root.clone();
+            let base = self.path.clone();
+            let target = path.to_owned();
+            let real = tokio::task::spawn_blocking(move || {
+                native_workspace::real_relative(&root, &base, &target)
+            })
+            .await
+            .map_err(|_| WorkerError::new("io_error", "Workspace worker failed"))??;
+            if let Some(real) = real {
+                on_disk_verdict(path, &real, &self.path, write)?;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = (path, write);
+        Ok(())
     }
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_owned();
@@ -809,6 +837,17 @@ pub struct NativeSandboxConfig {
     /// files. Skipped when absent so default descriptors and approval hashes stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_process_tree: Option<LinuxProcessTreeConfig>,
+    /// Opt in to the macOS process-tree profile (`seatbelt-tree`). Never inferred from
+    /// workspace files. Skipped when absent so default descriptors and approval hashes stay
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_process_tree: Option<MacosProcessTreeConfig>,
+    /// Opt-in directories the macOS process-tree profile may read and execute from (for
+    /// example `/opt/homebrew`), see [`toolchain_dirs`]. Never inferred from workspace files.
+    /// Skipped when empty so default descriptors and approval hashes stay unchanged; the
+    /// approval descriptor lists the validated canonical list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macos_toolchain_dirs: Vec<PathBuf>,
     /// Hosts approved for the allowlist proxy (`net.proxy` grants of the current policy),
     /// computed by the host per tool call; never configuration, so it is neither read from
     /// nor written to JSON. Empty means no network. Only a provisioning with the proxy option
@@ -827,6 +866,19 @@ pub struct NativeSandboxConfig {
 pub struct WindowsProcessTreeConfig {
     /// Admin-provisioned manifest; its ACLs and active OS policy are revalidated.
     pub provisioning: PathBuf,
+}
+
+/// Trusted host configuration of the macOS process-tree profile (`seatbelt-tree`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacosProcessTreeConfig {
+    /// Rust toolchain directory (`bin/cargo`, `bin/rustc`). Validated again at every launch.
+    pub toolchain: PathBuf,
+    /// The developer directory as `xcode-select -p` prints it.
+    pub developer_dir: PathBuf,
+    /// The helper executable; default: `ww-macos-tree-supervisor` next to the running binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<PathBuf>,
 }
 
 /// Trusted host configuration of the Linux process-tree profile.
@@ -855,8 +907,40 @@ mod linux_tree;
 pub use linux_tree::{Session as LinuxSession, check_toolchain as check_linux_toolchain};
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_tree;
+#[cfg(target_os = "macos")]
+mod macos_tree_cli;
+#[cfg(target_os = "macos")]
+pub use macos_tree_cli::{
+    OrphanOutcome as MacosTreeOrphanOutcome, TreeOrphan as MacosTreeOrphan,
+    TreeProcess as MacosTreeProcess, TreeProfileCheck as MacosTreeProfileCheck,
+    check_tree_profile as check_macos_tree_profile,
+    check_tree_profile_scratch as check_macos_tree_profile_scratch,
+    list_tree_orphans as list_macos_tree_orphans,
+    list_tree_orphans_in as list_macos_tree_orphans_in,
+    membership_available as macos_membership_available,
+    orphan_blocker as macos_tree_orphan_blocker, remove_tree_orphan as remove_macos_tree_orphan,
+    remove_tree_orphan_in as remove_macos_tree_orphan_in, tree_area as macos_tree_area,
+};
+#[cfg(target_os = "macos")]
+mod macos_tree_membership;
+#[cfg(target_os = "macos")]
+mod macos_tree_profile;
+#[cfg(target_os = "macos")]
+mod macos_tree_spawn;
+#[cfg(target_os = "macos")]
+mod macos_tree_supervisor;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use macos_tree_supervisor::macos_tree_supervisor_main;
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[doc(hidden)]
+pub mod macos_tree_test_support;
+mod redact;
 mod sandbox_contract;
 pub use sandbox_contract::AclRestore;
+pub mod toolchain_dirs;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -983,7 +1067,7 @@ pub struct NetworkObservation {
 }
 /// The totals and local-only host list of a finished proxy as the run's observation; shared by
 /// the Windows and the Linux network runs.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn network_observation(handle: &crate::net_proxy::ProxyHandle, hosts: usize) -> NetworkObservation {
     let totals = handle.totals();
     let receipt = handle.receipt();
@@ -1252,6 +1336,17 @@ impl Sandbox {
         } else {
             command.args(["--dir", "/workspace"]);
         }
+        // `.werkworker` is pinned by descriptor (opened beneath the root, never following a
+        // link) and mounted read-only; the closure below owns the descriptor like the
+        // seccomp memfd, so it stays open until the spawn.
+        let protect_fd: Option<File> = if writable {
+            workspace.and_then(|w| open_werkworker_fd(&w.root))
+        } else {
+            None
+        };
+        command.args(werkworker_protect_args(
+            protect_fd.as_ref().map(|f| f.as_raw_fd()),
+        ));
         command.args([
             "--chdir",
             &format!("/workspace/{cwd}"),
@@ -1408,6 +1503,9 @@ impl Sandbox {
                     || gate_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
                     || info_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
                     || args_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
+                    || protect_fd
+                        .as_ref()
+                        .is_some_and(|fd| libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0)
                     || seccomp_fd
                         .as_ref()
                         .is_some_and(|fd| libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0)
@@ -1488,6 +1586,13 @@ impl Sandbox {
                 "The selected Linux process-tree profile requires Linux",
             ));
         }
+        #[cfg(not(target_os = "macos"))]
+        if self.native.macos_process_tree.is_some() {
+            return Err(WorkerError::new(
+                "sandbox_unavailable",
+                "The selected macOS process-tree profile requires macOS",
+            ));
+        }
         if self.limits.timeout_ms == 0
             || self.limits.memory_bytes == 0
             || self.limits.cpu_seconds == 0
@@ -1507,7 +1612,15 @@ impl Sandbox {
                 ));
             }
             #[cfg(target_os = "macos")]
-            return macos::run(self, workspace, writable, argv, cwd, cancel, live, stdin).await;
+            {
+                if self.native.macos_process_tree.is_some() {
+                    return macos_tree::run(
+                        self, workspace, writable, argv, cwd, cancel, live, stdin, _lease,
+                    )
+                    .await;
+                }
+                return macos::run(self, workspace, writable, argv, cwd, cancel, live, stdin).await;
+            }
             #[cfg(windows)]
             {
                 if self.native.windows_process_tree.is_some() {
@@ -1612,13 +1725,23 @@ impl Sandbox {
                 Ok::<(), WorkerError>(())
             };
             tokio::pin!(input_task);
-            let out_task = tokio::spawn(drain_live(
+            // The proxy token must never reach a tool result, the session store or the
+            // provider, so output is redacted before it is buffered or capped.
+            let token = tree_plan.as_ref().and_then(linux_tree::TreePlan::token);
+            let out_task = tokio::spawn(drain_redacted(
                 stdout,
                 self.limits.output_bytes,
                 live.clone(),
                 false,
+                run_redactor(token),
             ));
-            let err_task = tokio::spawn(drain_live(stderr, self.limits.output_bytes, live, true));
+            let err_task = tokio::spawn(drain_redacted(
+                stderr,
+                self.limits.output_bytes,
+                live,
+                true,
+                run_redactor(token),
+            ));
             let mut cancelled = false;
             let mut timed_out = false;
             let child_pid = child.id().unwrap_or(0);
@@ -1748,36 +1871,65 @@ struct LiveOutput {
     stderr: Mutex<LogBuffer>,
 }
 
+#[cfg(any(target_os = "macos", windows))]
 async fn drain_live<R: AsyncRead + Unpin>(
+    reader: R,
+    limit: usize,
+    live: Option<Arc<LiveOutput>>,
+    stderr: bool,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    drain_redacted(reader, limit, live, stderr, None).await
+}
+
+/// Replacement of the run's secrets before anything else sees the output: the live ring
+/// buffer drops from the front and the size cap cuts the end, either of which could leave a
+/// recognisable piece of a secret behind if it ran first.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn run_redactor(token: Option<&str>) -> Option<redact::Redactor> {
+    use base64::Engine as _;
+    let token = token?;
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("run:{token}"));
+    Some(redact::Redactor::new(&[token.as_bytes(), basic.as_bytes()]))
+}
+
+async fn drain_redacted<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
     live: Option<Arc<LiveOutput>>,
     stderr: bool,
+    mut redactor: Option<redact::Redactor>,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut result = Vec::new();
     let mut truncated = false;
     let mut chunk = [0; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
+        let data: Vec<u8> = match (&mut redactor, n) {
+            (Some(redactor), 0) => redactor.finish(),
+            (Some(redactor), n) => redactor.push(&chunk[..n]),
+            (None, n) => chunk[..n].to_vec(),
+        };
+        if !data.is_empty() {
+            if let Some(live) = &live {
+                let mut log = if stderr {
+                    live.stderr.lock().await
+                } else {
+                    live.stdout.lock().await
+                };
+                log.total += data.len();
+                log.bytes.extend_from_slice(&data);
+                let excess = log.bytes.len().saturating_sub(65536);
+                if excess > 0 {
+                    log.bytes.drain(..excess);
+                }
+            }
+            let keep = data.len().min(limit.saturating_sub(result.len()));
+            result.extend_from_slice(&data[..keep]);
+            truncated |= keep < data.len();
+        }
         if n == 0 {
             break;
         }
-        if let Some(live) = &live {
-            let mut log = if stderr {
-                live.stderr.lock().await
-            } else {
-                live.stdout.lock().await
-            };
-            log.total += n;
-            log.bytes.extend_from_slice(&chunk[..n]);
-            let excess = log.bytes.len().saturating_sub(65536);
-            if excess > 0 {
-                log.bytes.drain(..excess);
-            }
-        }
-        let keep = n.min(limit.saturating_sub(result.len()));
-        result.extend_from_slice(&chunk[..keep]);
-        truncated |= keep < n;
     }
     Ok((result, truncated))
 }
@@ -2192,6 +2344,20 @@ fn note_cleanup_failure(slot: &std::sync::Mutex<Option<WorkerError>>, error: &Wo
     }
 }
 
+/// Judge the on-disk (`real`) workspace-relative name of a target that was requested as
+/// `requested`. Hard names are refused; a step-up name the lexical check did not recognize
+/// cannot be asked about any more at execution time, so a write to it is refused.
+pub(crate) fn on_disk_verdict(requested: &str, real: &str, root: &Path, write: bool) -> Result<()> {
+    crate::protected_paths::refuse_hard(real, root, write)?;
+    if write
+        && crate::protected_paths::needs_step_up_target(real)
+        && !crate::protected_paths::needs_step_up_target(requested)
+    {
+        return Err(crate::protected_paths::protected_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod linux_tree_config_tests {
     use super::*;
@@ -2237,6 +2403,81 @@ mod linux_tree_config_tests {
                 "{bad}"
             );
         }
+    }
+}
+
+/// The output path of the Linux tree profile: the run's proxy token is redacted before the live
+/// buffer and the size cap see the bytes. (Gated to the platforms that have `run_redactor`, so
+/// it also compiles and runs on the macOS development host.)
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tree_redaction_wiring_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn the_token_is_redacted_in_final_and_live_output_even_split_and_capped() {
+        let token = "t0k3n".repeat(10);
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let live = Arc::new(LiveOutput::default());
+        let task = tokio::spawn(drain_redacted(
+            reader,
+            // Small cap: a cap applied before the redaction would cut the token in half.
+            30,
+            Some(live.clone()),
+            true,
+            run_redactor(Some(&token)),
+        ));
+        let (first, second) = token.split_at(23);
+        writer
+            .write_all(format!("x {first}").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        writer
+            .write_all(format!("{second} y").as_bytes())
+            .await
+            .unwrap();
+        drop(writer);
+        let (bytes, _) = task.await.unwrap().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains(&token) && text.starts_with("x <redacted>"),
+            "{text}"
+        );
+        let log = live.stderr.lock().await;
+        assert!(!String::from_utf8_lossy(&log.bytes).contains(&token));
+    }
+
+    /// The Linux call site hands the plan's token to both drains; this guards the wiring
+    /// itself, which a platform-independent test of `drain_redacted` cannot see.
+    #[test]
+    fn the_linux_tree_path_passes_the_plan_token_to_both_drains() {
+        // Only the production code above this module counts (the literals below would too).
+        let source = include_str!("runtime.rs");
+        let source = source
+            .split("mod tree_redaction_wiring_tests {")
+            .next()
+            .unwrap();
+        assert!(source.contains("tree_plan.as_ref().and_then(linux_tree::TreePlan::token)"));
+        assert_eq!(
+            source.matches("run_redactor(token),").count(),
+            2,
+            "stdout and stderr both redact"
+        );
+    }
+}
+
+#[cfg(test)]
+mod body_capacity_tests {
+    use super::body_capacity;
+
+    #[test]
+    fn a_known_length_is_reserved_once_but_never_beyond_the_limit() {
+        assert_eq!(body_capacity(None, 1024), 0);
+        assert_eq!(body_capacity(Some(0), 1024), 0);
+        assert_eq!(body_capacity(Some(300), 1024), 300);
+        assert_eq!(body_capacity(Some(1024), 1024), 1024);
+        assert_eq!(body_capacity(Some(u64::MAX), 1024), 1024);
     }
 }
 
@@ -2543,11 +2784,17 @@ pub fn public_ip(ip: IpAddr) -> bool {
             }),
     }
 }
+/// Room reserved up front for a body: what the server announced, never more than `max`.
+fn body_capacity(content_length: Option<u64>, max: usize) -> usize {
+    content_length.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX).min(max))
+}
 pub async fn bounded_body(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Err(WorkerError::new("body_limit", "HTTP body exceeds limit"));
     }
-    let mut bytes = Vec::new();
+    // One allocation for a body of known length (a large download is not grown by doubling,
+    // which would briefly hold up to twice its size); an announced length is bounded by `max`.
+    let mut bytes = Vec::with_capacity(body_capacity(response.content_length(), max));
     while let Some(chunk) = response
         .chunk()
         .await
@@ -2624,4 +2871,83 @@ pub async fn fetch(url: &str, method: &str, allow_private_origin: Option<&str>) 
     let status = response.status().as_u16();
     let bytes = bounded_body(response, 1_048_576).await?;
     Ok(json!({"status":status,"body":String::from_utf8_lossy(&bytes)}))
+}
+
+/// Open an existing `.werkworker` directory directly beneath the workspace root, without
+/// following a link (`O_PATH`), so the read-only bind below pins the object that was checked
+/// and not a host path that can be swapped before bubblewrap starts.
+#[cfg(target_os = "linux")]
+fn open_werkworker_fd(root: &File) -> Option<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: root is a live descriptor and the name is a fixed NUL-terminated literal;
+    // O_NOFOLLOW makes a symlink fail instead of being resolved.
+    let fd = unsafe {
+        libc::openat(
+            root.as_raw_fd(),
+            c".werkworker".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: openat returned a new owned descriptor.
+    Some(unsafe { File::from_raw_fd(fd) })
+}
+
+/// bubblewrap arguments that make an existing `.werkworker` directory read-only inside a
+/// writable `/workspace` mount (`--ro-bind-fd`, the descriptor is inherited like the
+/// workspace's). Limit: when the directory does not exist at launch the sandboxed process
+/// can still create it (a bind needs an existing source).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn werkworker_protect_args(fd: Option<i32>) -> Vec<std::ffi::OsString> {
+    match fd {
+        Some(fd) => vec![
+            "--ro-bind-fd".into(),
+            fd.to_string().into(),
+            "/workspace/.werkworker".into(),
+        ],
+        None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod werkworker_protect_tests {
+    use super::werkworker_protect_args;
+
+    #[test]
+    fn ro_bind_fd_only_when_a_descriptor_was_opened() {
+        assert!(werkworker_protect_args(None).is_empty());
+        let args = werkworker_protect_args(Some(9));
+        assert_eq!(args, ["--ro-bind-fd", "9", "/workspace/.werkworker"]);
+    }
+}
+
+#[cfg(test)]
+mod on_disk_verdict_tests {
+    use super::on_disk_verdict;
+    use std::path::Path;
+
+    #[test]
+    fn hard_real_names_are_refused_whatever_the_requested_spelling() {
+        let root = Path::new("/definitely/not/here");
+        for write in [false, true] {
+            let error = on_disk_verdict("a/b", ".werkworker/x", root, write).unwrap_err();
+            assert_eq!(error.code, "protected_path");
+        }
+        // `.git` is write-protected only.
+        assert!(on_disk_verdict("a/b", ".git/config", root, false).is_ok());
+        assert!(on_disk_verdict("a/b", ".git/config", root, true).is_err());
+    }
+
+    #[test]
+    fn a_step_up_real_name_behind_an_unrecognized_spelling_is_refused_for_writes_only() {
+        let root = Path::new("/definitely/not/here");
+        let error = on_disk_verdict("sub/alias", ".vscode/tasks.json", root, true).unwrap_err();
+        assert_eq!(error.code, "protected_path");
+        assert!(on_disk_verdict("sub/alias", ".vscode/tasks.json", root, false).is_ok());
+        // A recognized spelling goes through the one-time approval instead.
+        assert!(on_disk_verdict(".vscode/tasks.json", ".vscode/tasks.json", root, true).is_ok());
+        assert!(on_disk_verdict("a.txt", "a.txt", root, true).is_ok());
+    }
 }

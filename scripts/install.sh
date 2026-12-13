@@ -65,7 +65,11 @@ validate_archive_listing() {
         die "could not read downloaded release archive"
     fi
     sorted_entries=$(printf '%s\n' "$archive_entries" | LC_ALL=C sort)
-    expected_entries=$(printf '%s\n' LICENSE NOTICE README.md werk-worker ww)
+    if [ "$WERK_WORKER_PLATFORM" = "macos-aarch64" ]; then
+        expected_entries=$(printf '%s\n' LICENSE NOTICE README.md werk-worker ww ww-macos-tree-supervisor | LC_ALL=C sort)
+    else
+        expected_entries=$(printf '%s\n' LICENSE NOTICE README.md werk-worker ww)
+    fi
     [ "$sorted_entries" = "$expected_entries" ] || die "release archive contains unexpected entries"
     tar -tvzf "$archive" | awk 'substr($0,1,1) != "-" { bad=1 } END { exit bad }' || die "archive contains non-regular files"
 
@@ -74,7 +78,7 @@ validate_archive_listing() {
 validate_extracted_archive() {
     directory=$1
 
-    for name in werk-worker ww README.md LICENSE NOTICE; do
+    for name in $ARCHIVE_BINARIES README.md LICENSE NOTICE; do
         [ -f "$directory/$name" ] || die "release archive did not contain regular file: $name"
         [ ! -L "$directory/$name" ] || die "release archive contained a symbolic link: $name"
     done
@@ -110,6 +114,9 @@ detect_platform() {
 
 configure_artifact() {
     platform=$1
+    # The macOS archive also holds the process-tree helper, installed next to ww.
+    ARCHIVE_BINARIES="werk-worker ww"
+    if [ "$platform" = "macos-aarch64" ]; then ARCHIVE_BINARIES="werk-worker ww ww-macos-tree-supervisor"; fi
     artifact_name="werkWorker-v${WERK_WORKER_VERSION_NUMBER}-${platform}.tar.gz"
     download_url="https://github.com/${WERK_WORKER_REPO}/releases/download/${WERK_WORKER_TAG}/${artifact_name}"
     checksum_name="$artifact_name.sha256"
@@ -174,11 +181,11 @@ verify_checksum "$tmp_dir" "$checksum_name" || die "checksum verification failed
 validate_archive_listing "$archive_path"
 
 # The CLI installer needs only these files, not the bundled examples.
-tar -xzf "$archive_path" -C "$tmp_dir" werk-worker ww README.md LICENSE NOTICE
+tar -xzf "$archive_path" -C "$tmp_dir" $ARCHIVE_BINARIES README.md LICENSE NOTICE
 validate_extracted_archive "$tmp_dir"
 
 mkdir -p "$install_dir"
-for binary in werk-worker ww; do
+for binary in $ARCHIVE_BINARIES; do
     [ ! -d "$install_dir/$binary" ] || die "destination is a directory: $binary"
     staging=$(mktemp "$install_dir/.werk-worker-install.XXXXXX")
     cp "$tmp_dir/$binary" "$staging"

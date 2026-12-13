@@ -26,7 +26,7 @@ async fn context(path: &std::path::Path) -> ToolContext {
         artifacts: None,
         artifact_refs: vec![],
         skills: Default::default(),
-        native_jobs: vec![],
+        native_receipts: vec![],
     }
 }
 async fn call(

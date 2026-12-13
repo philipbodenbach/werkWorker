@@ -90,8 +90,17 @@ fn binary_names(windows: bool) -> &'static [&'static str] {
             "ww-windows-runner.exe",
         ]
     } else {
-        &["ww", "werk-worker"]
+        // The macOS process-tree helper is only in the macOS archive; a missing file is skipped.
+        &["ww", "werk-worker", MACOS_TREE_HELPER]
     }
+}
+
+/// The macOS process-tree helper installed next to `ww`.
+const MACOS_TREE_HELPER: &str = "ww-macos-tree-supervisor";
+
+/// Helpers carry no marker text and are only touched together with a verified main binary.
+fn is_helper(name: &str) -> bool {
+    name.contains("windows-") || name == MACOS_TREE_HELPER
 }
 
 /// True when the regular file at `path` contains the werkWorker marker text.
@@ -161,7 +170,7 @@ pub fn plan_binaries(env: &Env, dir: &Path) -> Result<Vec<Binary>> {
             continue;
         }
         guard_repository(&path, env.home.as_deref())?;
-        let helper = name.contains("windows-");
+        let helper = is_helper(name);
         let verified = !helper && is_werkworker_binary(&path);
         main_verified |= verified;
         found.push((path, helper, verified));
@@ -759,6 +768,35 @@ mod tests {
         fs::write(lone.join("ww-windows-runner.exe"), b"helper").unwrap();
         let plan = plan_binaries(&env(true, Some(lone.clone()), None), &lone).unwrap();
         assert!(matches!(plan[0].action, BinaryAction::Skip(_)));
+    }
+
+    #[test]
+    fn the_macos_helper_goes_with_the_main_binaries_and_never_alone() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bin = fixture.path().join("bin");
+        fake_binary(&bin.join("ww"));
+        fake_binary(&bin.join("werk-worker"));
+        fs::write(bin.join(MACOS_TREE_HELPER), b"helper").unwrap();
+        let plan = plan_binaries(&env(false, Some(bin.clone()), None), &bin).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert!(
+            plan.iter()
+                .all(|binary| binary.action == BinaryAction::Remove)
+        );
+        assert!(
+            plan.iter()
+                .any(|binary| binary.path.ends_with(MACOS_TREE_HELPER))
+        );
+        // Without a verified main binary the helper is not touched; a missing one is not listed.
+        let lone = fixture.path().join("lone");
+        fs::create_dir_all(&lone).unwrap();
+        fs::write(lone.join(MACOS_TREE_HELPER), b"helper").unwrap();
+        let plan = plan_binaries(&env(false, Some(lone.clone()), None), &lone).unwrap();
+        assert!(matches!(plan[0].action, BinaryAction::Skip(_)));
+        let linux_like = fixture.path().join("linux");
+        fake_binary(&linux_like.join("ww"));
+        let plan = plan_binaries(&env(false, Some(linux_like.clone()), None), &linux_like).unwrap();
+        assert_eq!(plan.len(), 1);
     }
 
     #[test]

@@ -61,7 +61,7 @@ part of the approval descriptor (`seccomp`), so **after updating to the first ve
 filter, the default `bubblewrap` profile's descriptor changes once and the next process action
 asks for approval again** (a deliberate exception to "descriptor unchanged": the vsock gap affected
 the default profile). The opt-in `bubblewrap-tree` descriptor also changes once (`PROFILE_VERSION`
-1 to 2, new keys `start_gate` and `seccomp`). On another architecture the default profile runs without the filter and
+1 to 2, new keys `start_gate` and `seccomp`, then to 3 for the read-only `.werkworker` bind). On another architecture the default profile runs without the filter and
 its descriptor says `"seccomp": false`; the tree profile is then unavailable.
 
 Files use `openat2` with `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV`.
@@ -98,12 +98,58 @@ carries the network for approved hosts described below; see
 [Linux process-tree profile](linux-process-tree.md).
 
 By default no network is provided to processes; the exception is the tree profile on Linux and
-the Windows tree profile with the network option, where only hosts approved with
+macOS and the Windows tree profile with the network option, where only hosts approved with
 `ww sandbox net allow` are reachable, through a per-run host proxy. A fixed approved program/argv can execute
 arbitrary code from its workspace; the approval UI therefore shows actual mount,
 write and network rights, not a claim to understand subprocess semantics.
 Shell execution is possible only as explicitly requested program/argv (for
 example `/bin/sh -c ...`) and is fully visible in its concrete approval.
+
+## macOS backends
+
+### Single-process profile (`seatbelt-single-process`)
+
+The macOS single-process Seatbelt profile (`seatbelt-single-process`) now starts with
+`(deny process-info*)` before `(allow process-info-pidinfo (target self))`. Under `(deny default)`
+the profile still let the payload read `proc_pidinfo`, `sysctl kern.procargs2` and
+`kern.proc.pid` of other processes (the host, helpers, unrelated processes of the same user);
+these now fail, while pidinfo on the payload itself keeps working. `PROFILE_VERSION` went from 7
+to 8 and the profile hash changed, so **existing approvals for macOS single-process runs must be
+approved once again**. The `seatbelt-tree` profile has the same rule from its first version.
+
+Both macOS Seatbelt profiles also carry `(deny iokit-get-properties)`: under `(deny default)`
+alone the IOKit registry stayed readable, including `IOPlatformSerialNumber` and
+`IOPlatformUUID`. The single-process descriptor added this in version 8 and is now at version 9
+(the `.werkworker` write deny below); the `seatbelt-tree` profile has the same rules and is now at
+version 2. Both profiles allow `file-read-metadata` on the literal `/dev/null` (the
+single-process profile since version 8, the tree profile since its version 1), so `cat f > /dev/null` and `cp f /dev/null` work; this exposes only
+the metadata of that one device node.
+
+Residual risks of both macOS profiles, because no SBPL operation filters them:
+the payload can still probe foreign processes with `getpriority`, `getpgid` and `getsid` (the
+existence, process group and session of any pid of the same user, an oracle without contents),
+and `csops` with the status or cdhash flavours answers for foreign pids (the code-signing
+status and cdhash of another process; `process-codesigning*` denies have no effect on it).
+Neither reveals arguments, environment or memory.
+
+The single-process supervisor also removes its private temporary directory (`werk_process_*`, mode 0700, created right before the fork and removed only if this run created it) on every exit path, including a supervisor that starts after the host died; before, a host killed at that moment left the empty directory behind. If the host dies between creating the directory and the fork, or the payload left files in it, the directory can still remain: `ww tmp list` shows it and `ww tmp purge` removes it.
+
+### macOS process-tree profile (`seatbelt-tree`)
+
+The opt-in `seatbelt-tree` profile (`ww sandbox setup`, see [macOS process-tree profile](macos-process-tree.md)) runs `process.run` and `process.start` so that a whole program tree (Cargo, rustc, the linker, test binaries) runs inside one Seatbelt boundary:
+
+- **Profile.** A separate deny-default profile with `process-fork` and `process-exec` allowed; every descendant inherits it and none can drop it. Access is limited to the toolchain, the developer root, `/private/etc/ssl`, the workspace and a private temporary directory. `(deny process-info*)` precedes `(allow process-info* (target same-sandbox))`, `signal` is allowed only `(target same-sandbox)`, `(deny iokit-get-properties)` closes the IOKit registry, and there is no `mach-lookup`, `iokit-open` or shared memory. `sysctl-read` has an explicit name list that never contains the PID-specific names (`kern.proc.*`, `kern.procargs`, `kern.procargs2`).
+- **Start gate and membership.** A fixed shell gate reads `go` from a pipe; the host writes it only after checking the gate process from outside. A job's processes are identified by a fingerprint: `sandbox_check` for the sandbox itself, writable canary and not writable fence in a host-only directory. The payload can neither drop the sandbox nor remove or replace the fingerprint files. The host side never calls `killpg`.
+- **Teardown.** Helper: `killpg`, then stop/re-check/kill of every member until two consecutive scans are empty. An unconfirmed cleanup keeps the workspace lease. Details and limits of the guarantee: [macOS process-tree profile](macos-process-tree.md#lifecycle-and-cleanup).
+- **Limits.** `RLIMIT_NPROC` is charged to the real user, so the kernel's process bound is per user, not per job and only approximate even per job (the kernel's per-user count differs from `proc_listpids` by a host-dependent offset, about 12 looser on the development machine); the helper adds a sampled per-job bound (more live members than the budget at a scan ends the job with `limit: process`; a burst between scans can exceed it), and the host refuses to start when the user's headroom below `kern.maxprocperuid` is smaller than the budget. Memory is sampled (`phys_footprint`, 250 ms, 50 ms above 75 % of the limit), not kernel-enforced. `limit: cpu` is reported only when the payload root itself is ended by `SIGXCPU`. This is weaker than the Linux cgroup and the Windows Job Object. If host and helper both die with payload processes alive, the next run in the same workspace is refused with `cleanup_required` until `ww sandbox remove` ended them. That check does not cover a single loss while the helper still holds `owner.lock` during a failing teardown, two separate `ww` processes in one workspace, or nested workspaces (the match is by root device and inode only).
+- **Network.** Only hosts approved with `ww sandbox net allow`, only through the per-run host proxy on `127.0.0.1` and `[::1]` (both are bound, otherwise `network_unavailable`); direct TCP, UDP and DNS fail.
+- **Opt-in toolchain directories.** `ww sandbox setup --toolchain-dir DIR` (host file key `macos_toolchain_dirs`, for Homebrew the subdirectories `/opt/homebrew/bin`, `Cellar`, `opt`, `lib`, `include`, `share` rather than the whole prefix, because `var` and `etc` hold service data) adds read and map-executable access (running a program needs no grant of its own, exec is allowed globally) to those directories in the tree profile; it **widens the read and exec surface** of every sandboxed job to everything below them, so it is user opt-in only, never implied, never writable and never read from a workspace. The list is validated and fails closed (an allowlist: absolute, existing, canonical, and equal to or below `/opt`, `/usr/local`, `/nix`, `/Applications`, `/Library/Developer` or `/Library/Java`; volume aliases such as `/System/Volumes/...` and `/.nofollow`, `/Users`, `/private/var`, `/private/tmp` and `/Volumes` are refused explicitly, and nothing in or above the home directory can ever be granted; at most 16; at launch not overlapping the workspace or the job directory area), is passed as `-D` parameters only and is part of the approval descriptor. The directories need not be root-owned, so keep them writable only by trusted accounts. See [Toolchain directories](macos-process-tree.md#toolchain-directories-homebrew-and-others).
+- **Descriptor.** Backend `seatbelt-tree`, `PROFILE_VERSION` 2. The single-process descriptor is unchanged by it (the descriptor and limits of single-process runs do not depend on saved tree limits; a test compares them byte for byte).
+- **Host file.** On macOS `native-sandbox.json` is now read (trust checks as on Linux). A foreign-platform tree section or a host file that fails the trust checks makes macOS process runs fail, and if `native-sandbox.json` exists and fails its checks, ww stops `run`, `tui`, `rpc`, `resume`, `diagnose`, `sandbox doctor`, `sandbox create-workspace` and `sandbox remove-workspace-profiles` at startup (every command that reaches the load; it is skipped only when both `--native-sandbox-config` and `--process-limits` are given), as on Linux and Windows; see [the host file on macOS](macos-process-tree.md#the-host-file-on-macos).
+
+Residual risks of the tree profile in addition to the ones above: a payload can re-encode the proxy token to defeat the output redaction (below); the helper's descriptors are created without `pipe2` on macOS, so a foreign `Command::spawn` in another host thread in a short window can pass a raw pipe end on (it carries no secret); the sysctl name list is only partly witnessed (built from Seatbelt deny logs, which are lossy); a failed or unconfirmed cleanup is possible and is reported, never hidden; and the profile relies on the private function `sandbox_check`, so a macOS update can make it unavailable (it then fails closed).
+
+**Output redaction.** For runs of the Linux process-tree profile and the macOS process-tree profile that have a proxy token, the host replaces the token and `base64("run:" + token)` with `<redacted>` in stdout, stderr and live output before anything reaches the tool result, the session store or the provider. This protects against accidental printing (a tool that echoes its environment or a request header); it does not protect against a malicious payload that re-encodes the token, because the payload can always read its own environment. **Windows network runs are not redacted** (they use their own proxy flow): a token printed by a Windows payload stays visible in its own output.
 
 ## Native capabilities
 
@@ -112,9 +158,9 @@ example `/bin/sh -c ...`) and is fully visible in its concrete approval.
 | Native packages / shared SDK | Available | Available | Available |
 | Secure workspace files | `openat2` | Descriptor-relative APFS/HFS+ | Handle-relative local NTFS |
 | Persisted session / saved workspace rights | Immutable inode incarnation required | Unavailable; live sessions only | NTFS allocation-sequence identity |
-| Isolated process | Bubblewrap | Opt-in Seatbelt single-process mode, macOS 15+; authenticated system task-access exception | LPAC single-process mode in an explicitly provisioned workspace; opt-in [process-tree profile](windows-process-tree-provisioning.md) after administrator provisioning |
-| Descendants / cleanup | PID namespace teardown | Fork/spawn denied; independent supervisor | LPAC: child creation denied. Process tree: descendants inherit the boundary. Both: kill-on-close Job Object |
-| Resources | Per-process rlimits; UID process ceiling | Single-process rlimits | Job memory, CPU and process limits |
+| Isolated process | Bubblewrap | Opt-in Seatbelt single-process mode, macOS 15+; authenticated system task-access exception; opt-in [process-tree profile](macos-process-tree.md) | LPAC single-process mode in an explicitly provisioned workspace; opt-in [process-tree profile](windows-process-tree-provisioning.md) after administrator provisioning |
+| Descendants / cleanup | PID namespace teardown | Single-process: fork/spawn denied; independent supervisor. Tree profile: descendants inherit the boundary; fingerprint scan until two empty scans | LPAC: child creation denied. Process tree: descendants inherit the boundary. Both: kill-on-close Job Object |
+| Resources | Per-process rlimits; UID process ceiling (tree profile: per-job cgroup) | Single-process rlimits (tree profile: per-user `RLIMIT_NPROC` budget, sampled memory) | Job memory, CPU and process limits |
 | `browser.check` | Separate browser runtime | Unavailable | Unavailable |
 | Persistent browser | Separate isolated proxy/runtime | Unavailable | Unavailable |
 
@@ -210,8 +256,9 @@ not claimed.
 ## Network proxy (developer note)
 
 `net_proxy` is a host-side, CONNECT-only allowlist proxy. It serves sandbox launches of the
-Windows process-tree profile (N2, below) and of the Linux `bubblewrap-tree` profile (next
-paragraph); the default Linux profile, the browser and macOS do not use it. Guarantees:
+Windows process-tree profile (N2, below), of the Linux `bubblewrap-tree` profile (next
+paragraph) and of the macOS `seatbelt-tree` profile (listeners on `127.0.0.1` and `[::1]`, one
+ephemeral port per run); the default Linux profile, the single-process macOS profile and the browser do not use it. Guarantees:
 
 - Listens on loopback only (IPv4, plus IPv6 when available) or a mode-0600 Unix
   socket. Every request needs `Proxy-Authorization: Basic base64(run:<token>)` with a
@@ -372,6 +419,122 @@ reusable approvals are not inherited. Child results are untrusted data. Active
 children, nesting and total tree model requests are bounded. A child cannot
 address another root through the delegation tools. `read_only` restricts workspace
 writes, not independently granted network-write brokers. See [subagents](subagents.md).
+
+## Protected workspace targets (file tools)
+
+The file tools run on the host, so edits to repository or werkWorker metadata can mean host code
+execution (git hooks, `.git/config`, workflows) or redirected egress (`.werkworker/werk-config.json`).
+One platform-neutral matcher (`src/protected_paths.rs`) classifies a target by its path
+components: `.` and empty components are dropped, matching is case-insensitive and folds
+Unicode look-alikes (NFKC-style: Kelvin sign, long s, dotless and dotted i, ligatures such as
+`U+FB02`, full-width and mathematical letters), and a match applies at any depth. The crate does
+not depend on `unicode-normalization`, so the fold is a hand-written table; in addition a
+non-ASCII component whose fold consists only of ASCII letters, digits, `.`, `-` and `_` and
+starts with `.` or with the stem of a protected name (`git`, `werkworker`, `werk-worker`,
+`vscode`, `husky`, `github`, `workflows`, `env`) is refused as a possible spelling of a
+protected name. Other non-ASCII names (`kılavuz.md`, `ﬁnal.txt`, `İzmir.csv`) stay ordinary. On Windows, a component of the form
+`<prefix>~<digit>` is refused when `<prefix>` is a case-insensitive prefix of a protected name
+without its leading dot (`WERKWO~1`, `GIT~1`, `VSCODE~1`, `HUSKY~1`, `GITHUB~1`, `ENV~1`);
+`notes~1.txt` stays allowed; the stems also cover the final names of the hard directories
+(`WERK-W~1`). On macOS (`fcntl(F_GETPATH)`) and Windows (`GetFinalPathNameByHandleW`) the execute
+step also reads the real path of the opened target, or of its parent plus the leaf when the target
+is missing or cannot be opened, and runs the matcher on the path relative to the canonical
+workspace root, so a spelling or 8.3 alias the lexical check missed but the volume resolves to a
+protected directory is refused as well. The name comparison ignores zero-width and bidi format characters: a name that only
+differs from a protected or dot-name by such characters is refused like a protected name. A target that exists but whose parent cannot be opened is
+refused. The Windows layer is written but has not been compiled or run on a Windows host.
+
+| Tier | Targets | Effect |
+| --- | --- | --- |
+| Hard | `.werkworker` (read and write), any `.git` component (write), and, when they lie under the workspace (for example a home directory used as the workspace), werkWorker's own directories: the settings directory (`<config root>/werkworker`), the data and state roots (`<data home>/werk-worker`, `<state home>/werk-worker`; on Windows `%APPDATA%\werkworker`, `%LOCALAPPDATA%\werk-worker`, `%LOCALAPPDATA%\werkWorker\fetch` and `%LOCALAPPDATA%\werkWorker\sandbox`), and a custom `--store` database with its `-wal`, `-shm` and `-journal` files, `.owner.lock` and the `artifacts` directory beside it | Refused with `protected_path`; no approval can unlock it. Enforced in prepare and again in execute of `files.read`, `files.write`, `files.edit`, `files.insert`, and for the search root of `files.list`, `files.find`, `files.search` and `files.read_image`. Recursive discovery (`files.list`, `files.find`, `files.search`, also with `hidden: true`) skips every entry with a hard read tier, including these directories, and `files.search` checks again before each read. |
+| Step-up | `.husky`, `.vscode`, `.github/workflows`, `.env*` except `.env.example`, `.env.sample`, `.env.template` | The normal policy decision is computed first; a step-up path only turns an `Allow` into a one-time `Ask` labelled "protected path" (`protected_path` in the approval description, present only for these calls). A `Deny` (no grant, no approval possible, read-only workspace) stays a `Deny`. Remembered grants, path grants, `.` grants, `ToolPermission::Allow`, full-access mode and run-local similar approvals never satisfy it, and only `AllowOnce` or `Deny` are accepted as the answer (`protected_path_approval` otherwise). |
+
+`.gitignore`, `.gitattributes`, `.gitmodules`, `.github/dependabot.yml` and `.env.example` stay
+writable. Headless consequence: a run without an approval prompt cannot edit step-up paths (the
+`ww run` prompt reads standard input; closed input means deny). Runs that relied on `Allow` for
+workflow or `.env` edits now need an interactive approval. A host that never answers a step-up
+approval (for example a headless SDK host) waits until the approval expires (24 h); such hosts
+should answer it or deny it.
+
+`Workspace::write` itself is not restricted, so the host's own project save keeps working.
+Sandboxed processes: macOS single-process and tree profiles deny `file-write*` below
+`WORKSPACE/.werkworker` (profile versions 9 and 2). Linux bubblewrap mounts an existing
+`.werkworker` read-only (`--ro-bind-fd` on a descriptor opened beneath the workspace root with
+`O_PATH|O_DIRECTORY|O_NOFOLLOW`, so no host path can be swapped before bubblewrap starts; tree
+profile version 3). Limit: on Linux a sandboxed process can still create `.werkworker` when it
+does not exist at launch. The Seatbelt `subpath` rule was observed (Darwin 25.6, case- and
+normalization-insensitive APFS) to match differently cased and normalized spellings as well; this
+is an empirical observation, not a documented guarantee, so the file-tool layer above stays the
+primary protection. Windows already denies these paths through its attach deny list, which derives its built-in entries from
+the same table.
+
+## Saving Werk job outputs (`werk.fetch_output`)
+
+`werk.fetch_output {output_id, path}` saves an output of a Werk job into the workspace. It is
+registered only when the host allowlisted `get_job` and the server advertises an executable
+`api.outputs` capability with the `read` operation; a read-only workspace does not offer it, and
+neither does a host policy that denies `werk.get_job` (the tool only works on ids that lookup
+yields).
+
+Threat model: the server is not trusted. It names the outputs, their type and size, and it
+streams the bytes; it must not be able to pick where they land, overwrite work, exhaust memory
+or make the host trust ids from somewhere else.
+
+- Ids come only from host receipts. After a successful native call the host writes a `ww_receipt`
+  field on the tool result, outside `data`: `{origin, credential_ref, job_id?, output_ids[]}`. It
+  holds no content. A `ww_receipt` key anywhere in a server answer is dropped before the result
+  is built, so a server cannot forge one. Output ids are harvested only from a native result
+  whose job has `url` `/werk/v1/jobs/<id>` and whose `outputs[].url` is `/werk/v1/outputs/<id>`
+  (never from `cancel_job`). The receipt is a field of the stored result, so it survives the
+  8 KiB truncation of a large `get_job` answer; the model-visible message does not carry it.
+- Binding: `werk.fetch_output` uses a receipt only when its `origin` and `credential_ref` equal
+  those of the current connection. `werk.get_job` and `werk.cancel_job` accept any job id that a
+  `werk.*` result of the session named, whatever its origin or credential. `credential_ref` is the non-secret credential name (the secret's
+  environment variable name or the settings entry id; a connection-local name for a key passed
+  as an opaque value), never a hash of the key. Opaque-key names do not survive a restart. After a restart, or under
+  another origin or credential, the agent runs `werk.get_job` once more before
+  `werk.fetch_output`; that new result carries a receipt for the current connection.
+- Results stored before receipts existed carry job ids only, which `werk.get_job` and
+  `werk.cancel_job` accept. Output ids are never taken from them.
+- Subagent runs keep their own results; their job and output ids are not visible in the parent
+  (fail closed).
+- The target goes through the normal policy layer (path grants, writable workspace). When the
+  host policy asks for approval, the prompt shows the output id, the path, and the MIME type and
+  size the server declared, labelled as declared; the type is reduced to plain ASCII token
+  characters (at most 100) so it cannot carry bidi, zero-width or markup text. Whether a
+  prompt appears at all is the host's permission policy, not a property of the tool. It refuses escapes and both protected tiers (hard and step-up, see
+  above); no approval can make a protected path writable here. It is create-only: an existing
+  path is a `write_conflict` ("choose a new path").
+- Download: at most 64 MiB (`OUTPUT_LIMIT`, not configurable, held in memory). A declared size
+  over the limit is `output_too_large` before any download request. The response needs a
+  `Content-Length` equal to the bytes received and to the declared size, otherwise
+  `output_incomplete`; nothing is written then. The announced length is reserved in one
+  allocation (never more than the limit), so a 64 MiB download holds 64 MiB at once; the whole download
+  must finish within the connection's `timeout_ms` (default 120 s, at most 600000 ms = 600 s),
+  so a slow link to a remote server can end it as `output_incomplete` before 64 MiB arrive;
+  raise `timeout_ms` there (up to 600 s), retrying alone does not help. On a very slow link a
+  large output cannot be fetched with this tool at all: 64 MiB at 100 KiB/s needs about 11
+  minutes. A reverse proxy in front of werk1112 must pass
+  `/werk/v1/outputs/<id>` through unchanged (keep `Content-Length`, no re-chunking, no
+  compression); otherwise `werk.fetch_output` reports `output_incomplete` and writes nothing. 401/403 are `auth_error`, a valid 404/410 envelope
+  is `output_unavailable`. All of these are definite: nothing was written.
+- Writing reuses `Workspace::write` (pinned parent, 0600, exclusive create, rename without
+  replace); there is no second write path. Cancellation is checked before the write starts;
+  once it started the result is `written`, or `outcome_unknown` if an error follows. Only the checks before anything is published
+  (`write_conflict`, path and protected-path refusals) are definite failures; every other write
+  error (an I/O error while writing, syncing or after the rename, a lost file worker) is
+  `outcome_unknown`: check whether the path exists.
+  Fetched files are 0600; the ids live in the session and are deleted with it.
+- The declared size and type come from `GET /werk/v1/jobs/<id>`, a job record whose outputs are
+  `result.outputs[]` (matched by `id`). A record with many outputs or large request metadata can
+  exceed the client's `max_body_bytes`; the lookup then fails (`body_limit`) and nothing is
+  downloaded.
+- After a `SIGKILL` an interrupted write can leave `.werk-<uuid>.tmp` in the target directory.
+  `ww data list --kind stray` lists them (in the workspaces of stored sessions; only with the
+  explicit `stray` kind, never in plain `ww data list`, `ww data purge --kind all --all` or `ww uninstall`),
+  `ww data purge --kind stray --all --dry-run` shows what would go. Entries younger than 10 minutes are
+  protected. Only plain files are removed: an entry that became a folder after it was listed is
+  left alone.
 
 ## Interactive setup and project metadata
 

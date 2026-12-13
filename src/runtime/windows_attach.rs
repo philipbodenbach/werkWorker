@@ -294,19 +294,16 @@ pub struct DenyList {
 }
 impl Default for DenyList {
     fn default() -> Self {
-        let builtin: Vec<String> = [
-            ".git",
-            ".werkworker",
-            ".vscode",
-            ".husky",
-            r".github\workflows",
-        ]
-        .map(String::from)
-        .to_vec();
+        // The overlapping entries derive from the platform-neutral table (B0).
+        let builtin: Vec<String> = crate::protected_paths::builtin_nested()
+            .map(|p| p.replace('/', "\\"))
+            .to_vec();
         Self {
             write: builtin.clone(),
             nested: builtin,
-            secret: [".env*", "*.pem", "*.key"].map(String::from).to_vec(),
+            secret: [crate::protected_paths::ENV_SECRET_PATTERN, "*.pem", "*.key"]
+                .map(String::from)
+                .to_vec(),
         }
     }
 }

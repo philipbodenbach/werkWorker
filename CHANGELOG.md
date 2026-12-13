@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- `werk.fetch_output` saves a job output into a new workspace file (64 MiB, create-only, subject to the host's permission policy); `ww data list --kind stray` and `ww data purge --kind stray` find `.werk-<uuid>.tmp` leftovers in the workspaces of stored sessions; this walk is opt-in (only for the explicit `stray` kind, may show a macOS privacy prompt for protected folders): plain `ww data list`, `ww data purge --kind all --all` and `ww uninstall` never enter a workspace. `werk.fetch_output` reads the real job record (`result.outputs[]`). It is SDK-only: the `ww` binary does not register native tools.
+- B0: hard refusals (`.werkworker`, `.git` write, ww config, data and state directories) and step-up asks (`.husky`, `.vscode`, `.github/workflows`, `.env*`) for the file tools; `werk.fetch_output` refuses both tiers.
+- Sandbox approvals are asked again: macOS single-process profile 9, Linux tree profile 3, and the new macOS tree profile.
+- SDK source changes: `ToolContext.native_jobs` became `native_receipts`; `ToolResult` has the new public field `ww_receipt`, so struct literals need `ww_receipt: None`; new `WerkClient::output(id, limit)`.
+- A native task call that the server definitely rejected now returns the server's error code instead of `outcome_unknown`.
+- The A error codes (inference codes in `error.details.inference_code`) apply to the Werk transport only; other backends keep their raw error mapping.
+
 ## [0.3.3] - 2026-11-10
 
 ### Changes

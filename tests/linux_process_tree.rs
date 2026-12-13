@@ -623,7 +623,7 @@ async fn the_descriptor_names_the_profile_and_the_default_one_is_unchanged() {
         description["start_gate"]["sha256"].as_str().unwrap().len(),
         64
     );
-    assert_eq!(description["version"], json!(2));
+    assert_eq!(description["version"], json!(3));
     assert!(matches!(
         description["seccomp"]["arch"].as_str(),
         Some("x86_64" | "aarch64")

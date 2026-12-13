@@ -45,7 +45,9 @@ fn fixture(request: &Request) -> Response {
             {"id":"api.chat.limits","status":"supported","detail":"fixture","operations":["limits"]},
             {"id":"api.chat.token_count","status":"supported","detail":"fixture","operations":["count_tokens"]}
         ]})),
-        "/werk/v1/models" => Response::json(json!({"data":[{"id":"main"},{"id":"helper"}]})),
+        "/werk/v1/models" => Response::json(
+            json!({"data":[{"id":"main","owned_by":"local"},{"id":"helper","owned_by":"local"}]}),
+        ),
         path if path.starts_with("/werk/v1/chat/limits?") => {
             let url = reqwest::Url::parse(&format!("http://localhost{path}")).unwrap();
             let model = url

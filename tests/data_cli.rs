@@ -1085,3 +1085,166 @@ async fn attached_folders_are_a_listed_kind_that_only_detach_can_remove() {
         "{list}"
     );
 }
+
+#[tokio::test]
+async fn werk_tmp_leftovers_in_known_workspaces_are_listed_dry_run_checked_and_purged() {
+    let fx = Fx::new();
+    let (live, _) = populate(&fx).await;
+    let uuid = "123e4567-e89b-42d3-a456-426614174000";
+    let sub = live.workspace.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let old_leftover = sub.join(format!(".werk-{uuid}.tmp"));
+    let recent = live
+        .workspace
+        .join(".werk-223e4567-e89b-42d3-a456-426614174000.tmp");
+    let decoys = [
+        live.workspace.join(".werk-notauuid.tmp"),
+        live.workspace.join(format!(".werk-{uuid}.txt")),
+        live.workspace.join(format!("werk-{uuid}.tmp")),
+    ];
+    fx.write(&old_leftover, "half");
+    old(&old_leftover);
+    fx.write(&recent, "half");
+    for decoy in &decoys {
+        fx.write(decoy, "mine");
+        old(decoy);
+    }
+    let stray = fx.kind("stray");
+    let entries = stray["entries"].as_array().unwrap();
+    let find_entry = |path: &Path| {
+        entries
+            .iter()
+            .find(|e| Path::new(e["path"].as_str().unwrap()).ends_with(path.file_name().unwrap()))
+    };
+    let listed = find_entry(&old_leftover).expect("old leftover listed");
+    assert!(listed["protected"].is_null(), "{listed}");
+    assert!(
+        listed["detail"].as_str().unwrap().contains("download"),
+        "{listed}"
+    );
+    // A leftover younger than the grace period may still be a running write.
+    assert!(find_entry(&recent).unwrap()["protected"].is_string());
+    for decoy in &decoys {
+        assert!(find_entry(decoy).is_none(), "{decoy:?} is not ours");
+    }
+    // Dry run first.
+    let dry = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "stray",
+        "--all",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry["removed"].as_array().unwrap().len(), 0);
+    assert!(old_leftover.exists());
+    fx.json(&["data", "purge", "--kind", "stray", "--all", "--json"]);
+    assert!(!old_leftover.exists());
+    assert!(recent.exists(), "a recent leftover stays");
+    assert!(decoys.iter().all(|d| d.exists()), "user files stay");
+}
+
+#[tokio::test]
+async fn the_workspace_walk_for_werk_tmp_leftovers_runs_only_for_the_stray_kind() {
+    let uuid = "123e4567-e89b-42d3-a456-426614174000";
+    let leftover_of = |live: &Stored| {
+        let path = live.workspace.join(format!(".werk-{uuid}.tmp"));
+        fs::write(&path, "half").unwrap();
+        old(&path);
+        path
+    };
+    let listed = |value: &Value, path: &Path| {
+        value["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|k| k["entries"].as_array().unwrap().iter())
+            .any(|e| Path::new(e["path"].as_str().unwrap()).ends_with(path.file_name().unwrap()))
+    };
+
+    let fx = Fx::new();
+    let (live, _) = populate(&fx).await;
+    let leftover = leftover_of(&live);
+    // The overview never walks the project folders of stored sessions.
+    let all = fx.json(&["data", "list", "--json"]);
+    assert!(!listed(&all, &leftover), "{all}");
+    // Asked for explicitly, the leftover is listed and removed.
+    let stray = fx.json(&["data", "list", "--json", "--kind", "stray"]);
+    assert!(listed(&stray, &leftover), "{stray}");
+    fx.json(&["data", "purge", "--kind", "stray", "--all", "--json"]);
+    assert!(!leftover.exists());
+
+    // `purge --kind all` (what `ww uninstall` runs) leaves project folders alone.
+    let fx = Fx::new();
+    let (live, _) = populate(&fx).await;
+    let leftover = leftover_of(&live);
+    // Dry runs come first: the real purge deletes the store, and with it the session
+    // facts the walk would start from, so only a dry run can prove the walk stays off.
+    let name = leftover.file_name().unwrap().to_str().unwrap().to_owned();
+    let dry = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "all",
+        "--all",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        !dry["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"].as_str().unwrap().ends_with(&name)),
+        "{dry}"
+    );
+    assert!(!dry["entries"].as_array().unwrap().is_empty(), "{dry}");
+    let preview = String::from_utf8(fx.output(&["uninstall", "--dry-run"]).stdout).unwrap();
+    assert!(!preview.contains(&name), "{preview}");
+    assert!(preview.contains("Would remove"), "{preview}");
+    fx.json(&["data", "purge", "--kind", "all", "--all", "--json"]);
+    assert!(
+        leftover.exists(),
+        "purge of all kinds must not enter projects"
+    );
+}
+
+#[tokio::test]
+async fn the_overview_notes_the_workspace_search_only_when_stray_files_are_reported() {
+    // A clean system: no stray report, so no note.
+    let fx = Fx::new();
+    let clean = fx.json(&["data", "list", "--json"]);
+    let stray = clean["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["kind"] == "stray")
+        .unwrap();
+    assert!(stray["note"].is_null(), "{stray}");
+
+    // A settings leftover is reported: the overview says the workspaces were not searched.
+    let fx = Fx::new();
+    populate(&fx).await;
+    let overview = fx.json(&["data", "list", "--json"]);
+    let stray = overview["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["kind"] == "stray")
+        .unwrap();
+    assert!(
+        stray["note"]
+            .as_str()
+            .unwrap()
+            .contains("Only the settings folder was checked"),
+        "{stray}"
+    );
+    // Asked for by name, the workspaces are searched and the note does not apply.
+    assert!(fx.kind("stray")["note"].is_null());
+
+    // An unreadable store is reported on the stray report that depends on it.
+    fs::write(fx.db(), "not a database").unwrap();
+    let note = fx.kind("stray")["note"].as_str().unwrap().to_owned();
+    assert!(note.contains("Sessions could not be read"), "{note}");
+}

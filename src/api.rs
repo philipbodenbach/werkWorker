@@ -3053,23 +3053,9 @@ impl SessionHandle {
                 .filter_map(|i| i.result.as_ref())
                 .flat_map(|r| r.artifacts.clone())
                 .collect(),
-            native_jobs: data
-                .runs
-                .iter()
-                .flat_map(|r| &r.invocations)
-                .filter(|i| i.call.name.starts_with("werk."))
-                .filter_map(|i| i.result.as_ref())
-                .filter_map(|r| {
-                    let job = &r.data["result"];
-                    let id = job["id"].as_str()?;
-                    let url = job["url"].as_str()?;
-                    // Older persisted receipts carry the previous local job URI.
-                    let receipt_id = url
-                        .strip_prefix("/werk/v1/jobs/")
-                        .or_else(|| url.strip_prefix("/v1/jobs/"))?;
-                    (receipt_id == id && validate_id(id).is_ok()).then(|| id.to_owned())
-                })
-                .collect(),
+            native_receipts: crate::tools::native_refs(
+                data.runs.iter().flat_map(|r| &r.invocations),
+            ),
             skills: data
                 .skill_snapshots
                 .into_iter()
@@ -3779,7 +3765,13 @@ impl SessionHandle {
                     run_id: run_id.into(),
                     invocation_id: invocation_id.clone(),
                     arguments_hash: prepared_hash.clone(),
-                    description: json!({"tool":def.name,"version":def.version,"effect":def.effect,"arguments":prepared,"workspace":data.workspace,"sandbox_id":data.sandbox_id,"principal":data.principal,"similar_scope":"same tool version and exact prepared arguments, current run only"}),
+                    description: {
+                        let mut description = json!({"tool":def.name,"version":def.version,"effect":def.effect,"arguments":prepared,"workspace":data.workspace,"sandbox_id":data.sandbox_id,"principal":data.principal,"similar_scope":"same tool version and exact prepared arguments, current run only"});
+                        if crate::protected_paths::needs_step_up(&def.name, &prepared) {
+                            description["protected_path"] = json!("protected path");
+                        }
+                        description
+                    },
                     expires_at_ms: now_ms().saturating_add(86_400_000),
                     decision: None,
                 };
@@ -4337,6 +4329,7 @@ impl RunHandle {
             let i=r.invocations.iter_mut().find(|i|i.approval.as_ref().is_some_and(|a|a.request_id==request_id)).ok_or_else(||WorkerError::new("unknown_request","Approval does not belong to this run"))?;
             let a=i.approval.as_mut().unwrap();if a.decision.is_some()||a.expires_at_ms<=now_ms(){return Err(WorkerError::new("stale_request","Approval is resolved or expired"));}
             if a.arguments_hash!=approval_key(i.definition.as_ref().unwrap(),&i.prepared){return Err(WorkerError::new("scope_conflict","Prepared arguments no longer match approval"));}
+            if crate::protected_paths::needs_step_up(&i.call.name,&i.prepared) && !matches!(decision,ApprovalDecision::AllowOnce|ApprovalDecision::Deny) {return Err(WorkerError::new("protected_path_approval","Protected paths require a one-time approval every time"));}
             if i.call.name=="browser.evaluate" && !matches!(decision,ApprovalDecision::AllowOnce|ApprovalDecision::Deny) {return Err(WorkerError::new("browser_script_approval","Page scripts require one-time approval every time"));}
             a.decision=Some(decision.clone());if decision==ApprovalDecision::AllowSameArguments{r.similar_grants.push(a.arguments_hash.clone());}
             if decision==ApprovalDecision::AllowForSession {

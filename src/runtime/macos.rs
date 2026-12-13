@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const BACKEND: &str = "seatbelt-single-process";
 const EXECUTABLE: &str = "/usr/bin/sandbox-exec";
-const PROFILE_VERSION: u32 = 7;
+const PROFILE_VERSION: u32 = 9;
 const POLL_MS: i32 = 10;
 
 #[path = "macos_task_access.rs"]
@@ -62,13 +62,13 @@ const IKOT_HOST: u32 = 3;
 
 // These tags also identify setup failures in the supervisor's fixed-size report.
 #[derive(Debug)]
-struct MachSetupError {
-    stage: u8,
-    detail: i32,
+pub(super) struct MachSetupError {
+    pub(super) stage: u8,
+    pub(super) detail: i32,
 }
 
 impl MachSetupError {
-    fn into_worker_error(self) -> WorkerError {
+    pub(super) fn into_worker_error(self) -> WorkerError {
         let operation = match self.stage {
             7 => "host-port query",
             8 => "host-port kernel inspection",
@@ -120,7 +120,7 @@ unsafe fn inspect_host_port(task: u32, port: u32) -> std::result::Result<(), Mac
     Ok(())
 }
 
-unsafe fn verify_host_port() -> std::result::Result<(), MachSetupError> {
+pub(super) unsafe fn verify_host_port() -> std::result::Result<(), MachSetupError> {
     #[allow(deprecated)]
     let task = unsafe { libc::mach_task_self() };
     let mut port = 0;
@@ -161,7 +161,9 @@ const PROFILE: &str = r#"(version 1)
 (allow process-exec)
 (deny process-fork)
 (allow signal (target self))
+(deny process-info*)
 (allow process-info-pidinfo (target self))
+(deny iokit-get-properties)
 (allow sysctl-read
   (sysctl-name "hw.ncpu" "hw.logicalcpu" "hw.physicalcpu" "hw.pagesize"
                "hw.pagesize_compat"
@@ -174,7 +176,7 @@ const PROFILE: &str = r#"(version 1)
   (subpath (param "WORKSPACE")) (subpath (param "PRIVATE_TMP")))
 (allow file-read-metadata (literal "/") (literal "/private")
   (literal "/private/var") (literal "/private/tmp") (literal "/Users")
-  (literal "/var") (literal "/tmp")
+  (literal "/var") (literal "/tmp") (literal "/dev/null")
   (path-ancestors (param "PRIVATE_TMP")))
 (if (not (string=? (param "WORKSPACE") "/"))
     (allow file-read-metadata (path-ancestors (param "WORKSPACE"))))
@@ -186,6 +188,7 @@ const PROFILE: &str = r#"(version 1)
 (if (string=? (param "WRITABLE") "true")
     (allow file-write* (subpath (param "WORKSPACE"))))
 (deny file-write-unlink (literal (param "WORKSPACE")))
+(deny file-write* (subpath (string-append (param "WORKSPACE") "/.werkworker")))
 "#;
 
 pub(super) fn requirements(sandbox: &Sandbox) -> Result<()> {
@@ -275,7 +278,7 @@ pub(super) fn requirements(sandbox: &Sandbox) -> Result<()> {
     unsafe { verify_system_task_access() }.map_err(MachSetupError::into_worker_error)
 }
 
-unsafe fn verify_system_task_access() -> std::result::Result<(), MachSetupError> {
+pub(super) unsafe fn verify_system_task_access() -> std::result::Result<(), MachSetupError> {
     unsafe { task_access::verify_system_task_access() }
         .map_err(|(stage, detail)| MachSetupError { stage, detail })
 }
@@ -321,18 +324,30 @@ pub(super) fn description(
     }))
 }
 
-struct PrivateTemp(PathBuf);
+/// Path plus whether this instance created it; only a created directory is removed.
+struct PrivateTemp(PathBuf, bool);
 impl PrivateTemp {
-    fn new() -> Result<Self> {
+    /// Reserves a unique path without creating it, so the directory can be
+    /// created as late as possible (see `create`). Dropping the guard removes
+    /// only what this guard created itself, never a directory somebody else
+    /// put at the reserved path.
+    fn reserve() -> Result<Self> {
         let parent = std::fs::canonicalize(std::env::temp_dir())?;
-        let path = parent.join(id("werk_process"));
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
+        Ok(Self(parent.join(id("werk_process")), false))
+    }
+
+    /// Creates the private directory (mode 0700, fails if it already exists).
+    fn create(&mut self) -> Result<()> {
+        std::fs::DirBuilder::new().mode(0o700).create(&self.0)?;
+        self.1 = true;
+        Ok(())
     }
 }
 impl Drop for PrivateTemp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.1 {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -420,12 +435,12 @@ fn reap_pid(pid: libc::pid_t) -> io::Result<()> {
 }
 
 #[derive(Clone, Copy)]
-struct Identity {
-    device: libc::dev_t,
-    inode: libc::ino_t,
+pub(super) struct Identity {
+    pub(super) device: libc::dev_t,
+    pub(super) inode: libc::ino_t,
 }
 impl Identity {
-    fn of(file: &File) -> io::Result<Self> {
+    pub(super) fn of(file: &File) -> io::Result<Self> {
         let m = file.metadata()?;
         Ok(Self {
             device: m.dev() as libc::dev_t,
@@ -437,7 +452,7 @@ impl Identity {
 // All functions below are called after fork in a multithreaded embedding host.
 // They use only preallocated data and libc syscalls: no allocation, locks,
 // formatting, Rust destruction, Tokio, Objective-C, or sandbox_init.
-unsafe fn same_object(path: &CString, identity: Identity) -> bool {
+pub(super) unsafe fn same_object(path: &CString, identity: Identity) -> bool {
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
     let exists = unsafe { libc::lstat(path.as_ptr(), &mut info) == 0 };
     exists
@@ -446,7 +461,7 @@ unsafe fn same_object(path: &CString, identity: Identity) -> bool {
         && info.st_mode & libc::S_IFMT == libc::S_IFDIR
 }
 
-unsafe fn close_except(buffer: &mut [libc::proc_fdinfo], keep: &[RawFd]) -> bool {
+pub(super) unsafe fn close_except(buffer: &mut [libc::proc_fdinfo], keep: &[RawFd]) -> bool {
     // getdtablesize/RLIMIT_NOFILE are insufficient: the host can retain a
     // descriptor above a subsequently lowered limit. Enumerate this now
     // single-threaded fork snapshot instead. Apple's libproc implementation
@@ -475,7 +490,7 @@ unsafe fn close_except(buffer: &mut [libc::proc_fdinfo], keep: &[RawFd]) -> bool
     true
 }
 
-unsafe fn raw_write(fd: RawFd, bytes: &[u8]) -> bool {
+pub(super) unsafe fn raw_write(fd: RawFd, bytes: &[u8]) -> bool {
     let mut offset = 0;
     while offset < bytes.len() {
         let written =
@@ -491,7 +506,7 @@ unsafe fn raw_write(fd: RawFd, bytes: &[u8]) -> bool {
     true
 }
 
-unsafe fn setup_failed(fd: RawFd) -> ! {
+pub(super) unsafe fn setup_failed(fd: RawFd) -> ! {
     unsafe {
         setup_mach_failed(
             fd,
@@ -503,7 +518,7 @@ unsafe fn setup_failed(fd: RawFd) -> ! {
     }
 }
 
-unsafe fn setup_mach_failed(fd: RawFd, error: MachSetupError) -> ! {
+pub(super) unsafe fn setup_mach_failed(fd: RawFd, error: MachSetupError) -> ! {
     let mut report = [0_u8; 5];
     report[0] = error.stage;
     report[1..].copy_from_slice(&error.detail.to_ne_bytes());
@@ -513,7 +528,7 @@ unsafe fn setup_mach_failed(fd: RawFd, error: MachSetupError) -> ! {
     }
 }
 
-unsafe fn monotonic_ms() -> i64 {
+pub(super) unsafe fn monotonic_ms() -> i64 {
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
         return -1;
@@ -588,7 +603,7 @@ unsafe fn exception_ports_present(
     Ok(present)
 }
 
-unsafe fn scrub_inherited_mach() -> std::result::Result<(), MachSetupError> {
+pub(super) unsafe fn scrub_inherited_mach() -> std::result::Result<(), MachSetupError> {
     #[allow(deprecated)] // local libSystem ABI avoids a second Mach binding dependency
     let task = unsafe { libc::mach_task_self() };
     // The separately authenticated TASK_ACCESS_PORT remains available under
@@ -640,7 +655,7 @@ unsafe fn scrub_inherited_mach() -> std::result::Result<(), MachSetupError> {
     Ok(())
 }
 
-fn resolve_mach_symbols() {
+pub(super) fn resolve_mach_symbols() {
     task_access::resolve_symbols();
     // Invalid destination 0 resolves the MIG stubs without changing host state.
     let mut value = 0;
@@ -674,11 +689,22 @@ struct SpawnData {
     environment: Vec<CString>,
     root_path: CString,
     cwd_path: CString,
+    private_tmp: CString,
     root_identity: Identity,
     cwd_identity: Identity,
     cwd_fd: RawFd,
     limits: super::ProcessLimits,
     descriptors: Vec<libc::proc_fdinfo>,
+}
+
+/// Removes the (normally empty) private temp directory, then exits. Used on
+/// every supervisor exit path so a lost host cannot leak it; ENOTEMPTY is
+/// ignored and left for `ww cleanup`. libc only, no allocation after fork.
+unsafe fn supervisor_exit(data: &SpawnData, code: libc::c_int) -> ! {
+    unsafe {
+        libc::rmdir(data.private_tmp.as_ptr());
+        libc::_exit(code)
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // explicit raw descriptors at the fork boundary
@@ -705,7 +731,7 @@ unsafe fn supervisor(
             }
         }
         if libc::setsid() < 0 {
-            libc::_exit(125);
+            supervisor_exit(data, 125);
         }
     }
     // parent-death monitoring also closes the small pipe()/FD_CLOEXEC race
@@ -714,7 +740,7 @@ unsafe fn supervisor(
         || !unsafe { same_object(&data.root_path, data.root_identity) }
         || !unsafe { same_object(&data.cwd_path, data.cwd_identity) }
     {
-        unsafe { libc::_exit(125) }
+        unsafe { supervisor_exit(data, 125) }
     }
     // Prevent a closed parent report reader from killing the supervisor before
     // it has reaped its child. Reset this in the untrusted process before exec.
@@ -727,12 +753,12 @@ unsafe fn supervisor(
         result[1..].copy_from_slice(&error.detail.to_ne_bytes());
         unsafe {
             raw_write(report, &result);
-            libc::_exit(125)
+            supervisor_exit(data, 125)
         }
     }
     let child = unsafe { libc::fork() };
     if child < 0 {
-        unsafe { libc::_exit(125) }
+        unsafe { supervisor_exit(data, 125) }
     }
     if child == 0 {
         if unsafe { libc::fchdir(data.cwd_fd) } != 0
@@ -799,7 +825,7 @@ unsafe fn supervisor(
         while unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) } < 0
             && unsafe { *libc::__error() } == libc::EINTR
         {}
-        unsafe { libc::_exit(125) }
+        unsafe { supervisor_exit(data, 125) }
     }
     let start = unsafe { monotonic_ms() };
     let mut status = 0;
@@ -907,6 +933,12 @@ unsafe fn supervisor(
             reason = 5;
         }
     }
+    // The child is reaped. Remove the (normally empty) private temp directory
+    // so a lost host cannot leak it; ENOTEMPTY is ignored and left for
+    // `ww cleanup`. No allocation after fork.
+    unsafe {
+        libc::rmdir(data.private_tmp.as_ptr());
+    }
     let mut result = [0_u8; 5];
     result[0] = reason;
     result[1..].copy_from_slice(&status.to_ne_bytes());
@@ -946,7 +978,7 @@ pub(super) async fn run(
     directory.validate()?;
     let root_path = super::workspace_macos::descriptor_path(&workspace.root)?;
     let cwd_path = super::workspace_macos::descriptor_path(&directory.file)?;
-    let private = PrivateTemp::new()?;
+    let mut private = PrivateTemp::reserve()?;
     let root_text = root_path.to_str().ok_or_else(|| {
         WorkerError::new("path_denied", "Seatbelt requires a UTF-8 workspace path")
     })?;
@@ -1014,6 +1046,7 @@ pub(super) async fn run(
             .collect(),
         root_path: cstring(&root_path)?,
         cwd_path: cstring(&cwd_path)?,
+        private_tmp: cstring(&private.0)?,
         root_identity: Identity::of(&workspace.root)?,
         cwd_identity: Identity::of(&directory.file)?,
         cwd_fd: directory.file.as_raw_fd(),
@@ -1039,6 +1072,10 @@ pub(super) async fn run(
     let (report_read, report_write) = pipe()?;
     let (setup_read, setup_write) = pipe()?;
     directory.validate()?;
+    // Create the directory only now, directly before the fork, so a host that
+    // dies earlier cannot leak it. The path is already baked into the profile
+    // arguments and environment above.
+    private.create()?;
     let host_pid = unsafe { libc::getpid() };
     resolve_mach_symbols();
     // SAFETY: the child enters a libc-only, never-returning supervisor. Its
@@ -1180,6 +1217,118 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_temp_removes_only_what_it_created() {
+        // Reserved but never created; someone else creates the path.
+        let foreign = PrivateTemp::reserve().unwrap();
+        let path = foreign.0.clone();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"x").unwrap();
+        drop(foreign);
+        assert!(
+            path.join("keep").exists(),
+            "dropped a directory it did not create"
+        );
+        // create() on an existing path fails and leaves it intact.
+        let mut clash = PrivateTemp(path.clone(), false);
+        assert!(clash.create().is_err());
+        drop(clash);
+        assert!(
+            path.join("keep").exists(),
+            "failed create() removed a foreign directory"
+        );
+        std::fs::remove_dir_all(&path).unwrap();
+        // A created directory is removed on drop.
+        let mut own = PrivateTemp::reserve().unwrap();
+        own.create().unwrap();
+        let own_path = own.0.clone();
+        assert!(own_path.is_dir());
+        drop(own);
+        assert!(!own_path.exists());
+    }
+
+    #[test]
+    fn seatbelt_denies_werkworker_writes_but_not_other_workspace_writes() {
+        use std::process::Command;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let workspace = root.join("ws");
+        let private = root.join("private");
+        std::fs::create_dir_all(workspace.join(".werkworker")).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(workspace.join(".werkworker/existing"), "old").unwrap();
+        let sh = |script: &str| {
+            Command::new(EXECUTABLE)
+                .args(["-p", PROFILE, "-D"])
+                .arg(format!("WORKSPACE={}", workspace.display()))
+                .arg("-D")
+                .arg(format!("PRIVATE_TMP={}", private.display()))
+                .args(["-D", "WRITABLE=true", "--", "/bin/sh", "-c", script])
+                .current_dir(&workspace)
+                .output()
+                .unwrap()
+        };
+        let ok = sh("echo ok > ok.txt");
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert!(workspace.join("ok.txt").exists());
+        assert!(!sh("echo no > .werkworker/x").status.success());
+        assert!(!workspace.join(".werkworker/x").exists());
+        assert!(!sh("echo no > .werkworker/existing").status.success());
+        assert_eq!(
+            std::fs::read(workspace.join(".werkworker/existing")).unwrap(),
+            b"old"
+        );
+        // Other spellings reach the same directory on case-insensitive APFS; the rule is
+        // observed to match them too (Darwin 25.6).
+        for spelling in [".WerkWorker", ".WERKWORKER"] {
+            assert!(!sh(&format!("echo no > {spelling}/x")).status.success());
+            assert!(
+                !sh(&format!("echo no > {spelling}/existing"))
+                    .status
+                    .success()
+            );
+        }
+        assert!(!workspace.join(".werkworker/x").exists());
+        assert_eq!(
+            std::fs::read(workspace.join(".werkworker/existing")).unwrap(),
+            b"old"
+        );
+        // A missing .werkworker cannot be created inside the sandbox either.
+        let missing = root.join("ws2");
+        std::fs::create_dir(&missing).unwrap();
+        let sh2 = |script: &str| {
+            Command::new(EXECUTABLE)
+                .args(["-p", PROFILE, "-D"])
+                .arg(format!("WORKSPACE={}", missing.display()))
+                .arg("-D")
+                .arg(format!("PRIVATE_TMP={}", private.display()))
+                .args(["-D", "WRITABLE=true", "--", "/bin/sh", "-c", script])
+                .current_dir(&missing)
+                .output()
+                .unwrap()
+        };
+        for script in [
+            "mkdir .werkworker",
+            "mkdir -p .WerkWorker/sub",
+            "echo no > .WERKWORKER",
+        ] {
+            assert!(!sh2(script).status.success(), "{script}");
+        }
+        assert!(
+            !std::fs::read_dir(&missing).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                == ".werkworker")
+        );
+        assert!(sh2("echo ok > fine.txt").status.success());
+    }
 
     #[test]
     fn seatbelt_profile_starts_native_payload_before_ipc_probes() {

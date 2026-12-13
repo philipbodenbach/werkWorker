@@ -19,7 +19,7 @@ mod tests;
 pub use allowlist::{Allowlist, PRESETS, Preset, TOOL, preset, preset_grants};
 pub use server::{
     Bind, Limits, ProxyConfig, ProxyHandle, RangeBusy, RangeHold, Resolver, SystemResolver,
-    hold_range, start, start_on,
+    hold_range, start, start_on, start_on_many,
 };
 
 /// Bounded number of hosts kept per list in a receipt.

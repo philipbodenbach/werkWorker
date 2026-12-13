@@ -763,6 +763,21 @@ impl WerkClient {
             _ => text.into(),
         }
     }
+    /// Redact the secret in every decoded string value and object key of a JSON value.
+    fn redact_value(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.redact(text),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.redact_value(v)),
+            Value::Object(map) => {
+                let entries = std::mem::take(map);
+                for (key, mut v) in entries {
+                    self.redact_value(&mut v);
+                    map.insert(self.redact(&key), v);
+                }
+            }
+            _ => {}
+        }
+    }
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         self.send_chat(request.timeout(self.timeout)).await
     }
@@ -801,13 +816,47 @@ impl WerkClient {
         self.control_response(self.send(request).await?).await
     }
 
+    /// POST a non-idempotent control request and say whether a failure proves the
+    /// server did not accept it. Only local pre-send errors and a definite client
+    /// rejection (4xx other than 408 carrying a valid protocol envelope, or 401/403)
+    /// are `NotAccepted`; everything after the request may have left is `Unknown`.
+    pub async fn control_post_classified(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> std::result::Result<Value, PostFailure> {
+        if body.to_string().len() > 1_048_576 {
+            return Err(PostFailure::NotAccepted(WorkerError::new(
+                "body_limit",
+                "Werk Protocol request exceeds 1 MiB",
+            )));
+        }
+        let request = self
+            .request(reqwest::Method::POST, path)
+            .map_err(PostFailure::NotAccepted)?
+            .json(&body);
+        let response = self.send(request).await.map_err(PostFailure::Unknown)?;
+        let status = response.status().as_u16();
+        if (400..=499).contains(&status) && status != 408 {
+            return Err(match self.rejection(response, self.max_body).await {
+                Ok((error, _)) => PostFailure::NotAccepted(error),
+                Err(error) => PostFailure::Unknown(error),
+            });
+        }
+        self.control_response(response)
+            .await
+            .map_err(PostFailure::Unknown)
+    }
+
     async fn control_response(&self, response: reqwest::Response) -> Result<Value> {
         if !response.status().is_success() {
             return Err(self.rejection(response, self.max_body).await?.0);
         }
         let headers = response.headers().clone();
         let bytes = bounded_body(response, self.max_body).await?;
-        let value: Value = serde_json::from_str(&self.redact(&String::from_utf8_lossy(&bytes)))?;
+        let mut value: Value =
+            serde_json::from_str(&self.redact(&String::from_utf8_lossy(&bytes)))?;
+        self.redact_value(&mut value);
         Self::validate_envelope(&headers, &value)?;
         value
             .get("data")
@@ -827,7 +876,10 @@ impl WerkClient {
         }
         let headers = response.headers().clone();
         let bytes = bounded_body(response, max).await?;
-        let value: Value = serde_json::from_str(&self.redact(&String::from_utf8_lossy(&bytes)))?;
+        // Raw text first, then decoded values and keys: JSON escapes can hide the secret.
+        let mut value: Value =
+            serde_json::from_str(&self.redact(&String::from_utf8_lossy(&bytes)))?;
+        self.redact_value(&mut value);
         let request_id = Self::validate_envelope(&headers, &value)?;
         let error = &value["error"];
         let code = error["code"]
@@ -837,17 +889,25 @@ impl WerkClient {
         let message = error["message"].as_str().ok_or_else(|| {
             WorkerError::new("invalid_envelope", "Missing protocol error message")
         })?;
+        // The server text is untrusted: no control characters, bounded length.
+        // Redact again after filtering: dropping a control character can join the halves of a secret.
+        let message: String = self
+            .redact(
+                &message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>(),
+            )
+            .chars()
+            .take(512)
+            .collect();
         let mut e = WorkerError::new(
             &format!("werk_protocol_{code}"),
             format!("{message} [request {request_id}]"),
         );
         e.retryable = error["retryable"].as_bool().unwrap_or(false)
             && matches!(status.as_u16(), 429 | 500..=599);
-        e.retry_after_ms = headers
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|s| s.saturating_mul(1000).min(30_000));
+        e.retry_after_ms = retry_after_ms(&headers);
         Ok((e, value))
     }
 
@@ -956,20 +1016,68 @@ impl WerkClient {
         )
         .await
     }
-    pub async fn output(&self, output_id: &str) -> Result<Vec<u8>> {
+    /// The non-secret name of the credential this client authenticates with (the secret's
+    /// environment name or settings entry id, or a connection-local name for an opaque key).
+    /// `None` without authentication. Never derived from the key itself.
+    pub fn credential_ref(&self) -> Option<String> {
+        self.credential_identity.clone()
+    }
+
+    /// Download one job output of at most `limit` bytes, entirely in memory. The response must
+    /// carry a `Content-Length` that equals the bytes received; a missing or different length,
+    /// a lost connection or a timeout is `output_incomplete`, more than `limit` bytes is
+    /// `output_too_large`, a valid 404/410 envelope is `output_unavailable`, 401/403 are
+    /// `auth_error`. Every one of these is definite: a GET changes nothing on the server.
+    pub async fn output(&self, output_id: &str, limit: usize) -> Result<Vec<u8>> {
         validate_id(output_id)?;
+        let incomplete = |why: &str| {
+            WorkerError::new(
+                "output_incomplete",
+                format!("The output was not completely received: {why}"),
+            )
+        };
+        let request = self.request_accept(
+            reqwest::Method::GET,
+            &format!("/werk/v1/outputs/{output_id}"),
+            "application/octet-stream, application/json",
+        )?;
         let response = self
-            .send(self.request_accept(
-                reqwest::Method::GET,
-                &format!("/werk/v1/outputs/{output_id}"),
-                "application/octet-stream, application/json",
-            )?)
-            .await?;
+            .send(request)
+            .await
+            .map_err(|_| incomplete("the request failed"))?;
+        let status = response.status().as_u16();
         if !response.status().is_success() {
-            return Err(self.rejection(response, self.max_body).await?.0);
+            let (error, _) = self.rejection(response, self.max_body).await?;
+            return Err(if matches!(status, 404 | 410) {
+                WorkerError::new("output_unavailable", error.message)
+            } else {
+                error
+            });
         }
         Self::validate_stream_headers(response.headers(), "application/octet-stream")?;
-        bounded_body(response, self.max_body).await
+        let too_large = || {
+            WorkerError::new(
+                "output_too_large",
+                "The output is larger than the download limit",
+            )
+        };
+        let Some(length) = response.content_length() else {
+            return Err(incomplete("the server sent no Content-Length"));
+        };
+        if length > limit as u64 {
+            return Err(too_large());
+        }
+        let bytes = bounded_body(response, limit).await.map_err(|error| {
+            if error.code == "body_limit" {
+                too_large()
+            } else {
+                incomplete("the connection ended early")
+            }
+        })?;
+        if bytes.len() as u64 != length {
+            return Err(incomplete("the length differs from Content-Length"));
+        }
+        Ok(bytes)
     }
 }
 fn is_connection_unavailable(error: &reqwest::Error) -> bool {
@@ -993,6 +1101,74 @@ fn is_connection_unavailable(error: &reqwest::Error) -> bool {
         cause = err.source();
     }
     false
+}
+
+fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|s| s.saturating_mul(1000).min(30_000))
+}
+
+/// Inference rejection codes published by the Werk protocol in
+/// `error.details.inference_code`. Only these are ever acted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferenceCode {
+    ContextLengthExceeded,
+    OutputLimitExceeded,
+    UnsupportedToolCalling,
+    /// The whole image/vision/multimodal family.
+    UnsupportedImageInput,
+    InvalidReasoningEffort,
+    InvalidReasoningTier,
+    UnsupportedChatOptions,
+    UnsupportedApiOptions,
+}
+impl InferenceCode {
+    /// Exact match against the published set; anything else is unknown.
+    pub fn parse(code: &str) -> Option<Self> {
+        Some(match code {
+            "context_length_exceeded" => Self::ContextLengthExceeded,
+            "output_limit_exceeded" => Self::OutputLimitExceeded,
+            "unsupported_tool_calling" => Self::UnsupportedToolCalling,
+            "images_unsupported"
+            | "image_input_unsupported"
+            | "vision_unsupported"
+            | "multimodal_not_supported"
+            | "missing_mmproj"
+            | "unsupported_vision"
+            | "unsupported_image_input"
+            | "unsupported_multimodal_input" => Self::UnsupportedImageInput,
+            "invalid_reasoning_effort" => Self::InvalidReasoningEffort,
+            "invalid_reasoning_tier" => Self::InvalidReasoningTier,
+            "unsupported_chat_options" => Self::UnsupportedChatOptions,
+            "unsupported_api_options" => Self::UnsupportedApiOptions,
+            _ => return None,
+        })
+    }
+    /// The worker error code this server code maps to.
+    pub fn worker_code(self) -> &'static str {
+        match self {
+            Self::ContextLengthExceeded => "context_length_exceeded",
+            Self::OutputLimitExceeded => "output_limit_exceeded",
+            Self::UnsupportedToolCalling => "unsupported_tool_calling",
+            Self::UnsupportedImageInput => "unsupported_image_input",
+            Self::InvalidReasoningEffort => "invalid_reasoning_effort",
+            Self::InvalidReasoningTier => "invalid_reasoning_tier",
+            Self::UnsupportedChatOptions => "unsupported_chat_options",
+            Self::UnsupportedApiOptions => "unsupported_api_options",
+        }
+    }
+}
+
+/// Failure of [`WerkClient::control_post_classified`].
+#[derive(Debug)]
+pub enum PostFailure {
+    /// The server definitely did not accept the request.
+    NotAccepted(WorkerError),
+    /// The request may have been accepted; reconcile before retrying.
+    Unknown(WorkerError),
 }
 
 fn http_error(status: u16) -> WorkerError {
@@ -2040,12 +2216,7 @@ impl ModelProvider for WerkProvider {
                     .map_err(no_inference_retry)?
             } else {
                 let mut error = http_error(status.as_u16());
-                error.retry_after_ms = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .map(|s| s.saturating_mul(1000).min(30_000));
+                error.retry_after_ms = retry_after_ms(response.headers());
                 let value = if status.as_u16() == 400 {
                     let bytes =
                         bounded_body(response, self.config.max_body_bytes.min(65536)).await?;
@@ -2056,12 +2227,17 @@ impl ModelProvider for WerkProvider {
                 (error, value)
             };
             if status.as_u16() == 400 {
-                if werk
-                    && let Some(code) = value["error"]["details"]["inference_code"]
+                // Only the published inference codes are adopted; anything else
+                // (unknown, over-long, malformed) keeps the protocol code.
+                let inference = if werk {
+                    value["error"]["details"]["inference_code"]
                         .as_str()
-                        .map(str::to_owned)
-                {
-                    value["error"]["code"] = json!(code);
+                        .and_then(InferenceCode::parse)
+                } else {
+                    None
+                };
+                if let Some(code) = inference {
+                    value["error"]["code"] = json!(code.worker_code());
                 }
                 if value["error"]["code"] == "context_length_exceeded" {
                     let reported = value["error"]["context_length"]
@@ -2100,16 +2276,17 @@ impl ModelProvider for WerkProvider {
                     ));
                 }
                 if has_images
-                    && matches!(
-                        value["error"]["code"].as_str(),
-                        Some(
-                            "images_unsupported"
-                                | "image_input_unsupported"
-                                | "vision_unsupported"
-                                | "multimodal_not_supported"
-                                | "missing_mmproj"
-                        )
-                    )
+                    && (inference == Some(InferenceCode::UnsupportedImageInput)
+                        || matches!(
+                            value["error"]["code"].as_str(),
+                            Some(
+                                "images_unsupported"
+                                    | "image_input_unsupported"
+                                    | "vision_unsupported"
+                                    | "multimodal_not_supported"
+                                    | "missing_mmproj"
+                            )
+                        ))
                 {
                     return Err(WorkerError::new(
                         "images_unsupported",
@@ -2130,6 +2307,24 @@ impl ModelProvider for WerkProvider {
                             .chars()
                             .take(2048)
                             .collect::<String>(),
+                    ));
+                }
+                if let Some(code) = inference
+                    && !matches!(
+                        code,
+                        InferenceCode::ContextLengthExceeded
+                            | InferenceCode::InvalidReasoningEffort
+                            | InferenceCode::InvalidReasoningTier
+                    )
+                {
+                    let detail = value["error"]["message"]
+                        .as_str()
+                        .filter(|m| !m.contains("base64,"))
+                        .map(|m| self.client.redact(m).chars().take(512).collect::<String>())
+                        .unwrap_or_else(|| "No structured diagnostic supplied".to_owned());
+                    return Err(WorkerError::new(
+                        code.worker_code(),
+                        format!("The Werk server rejected the request: {detail}"),
                     ));
                 }
                 if has_images && value.is_object() {
@@ -2688,5 +2883,67 @@ mod tool_image_transport_tests {
         assert_eq!(wire[1]["tool_call_id"], "two");
         assert_eq!(wire[2]["role"], "user");
         assert_eq!(wire[2]["content"][1]["type"], "image_url");
+    }
+}
+
+#[cfg(test)]
+mod werk_protocol_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn every_published_inference_code_maps_as_specified() {
+        for (server, worker) in [
+            ("context_length_exceeded", "context_length_exceeded"),
+            ("output_limit_exceeded", "output_limit_exceeded"),
+            ("unsupported_tool_calling", "unsupported_tool_calling"),
+            ("images_unsupported", "unsupported_image_input"),
+            ("image_input_unsupported", "unsupported_image_input"),
+            ("vision_unsupported", "unsupported_image_input"),
+            ("multimodal_not_supported", "unsupported_image_input"),
+            ("missing_mmproj", "unsupported_image_input"),
+            ("unsupported_vision", "unsupported_image_input"),
+            ("unsupported_image_input", "unsupported_image_input"),
+            ("unsupported_multimodal_input", "unsupported_image_input"),
+            ("invalid_reasoning_effort", "invalid_reasoning_effort"),
+            ("invalid_reasoning_tier", "invalid_reasoning_tier"),
+            ("unsupported_chat_options", "unsupported_chat_options"),
+            ("unsupported_api_options", "unsupported_api_options"),
+        ] {
+            assert_eq!(
+                InferenceCode::parse(server).map(InferenceCode::worker_code),
+                Some(worker),
+                "{server}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_or_malformed_inference_codes_are_not_adopted() {
+        let long = "a".repeat(5000);
+        for code in [
+            "",
+            "totally_new_code",
+            "Context_Length_Exceeded",
+            " images_unsupported",
+            "missing_mmproj\n",
+            "auth_error",
+            "../../etc",
+            long.as_str(),
+        ] {
+            assert_eq!(InferenceCode::parse(code), None, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn retry_after_is_delta_seconds_only_and_capped() {
+        let header = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("retry-after", value.parse().unwrap());
+            retry_after_ms(&headers)
+        };
+        assert_eq!(header("7"), Some(7_000));
+        assert_eq!(header("999999"), Some(30_000));
+        assert_eq!(header("Sun, 06 Nov 1994 08:49:37 GMT"), None);
+        assert_eq!(header("soon"), None);
     }
 }

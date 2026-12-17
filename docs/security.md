@@ -517,7 +517,7 @@ The working-state observation shows such a file as `unverified`, with no hash.
 
 Commands run in the OS sandbox, which cannot ask. Each platform enforces what it can before the run and checks the rest after it.
 
-**macOS.** The Seatbelt profile prevents the changes. `src/runtime/macos_protect.rs` generates its protection block from the table, and the block is part of the hashed profile (single-process profile version 10, tree profile version 3). The rules:
+**macOS.** The Seatbelt profile prevents the changes. `src/runtime/macos_protect.rs` generates its protection block from the table, and the block is part of the hashed profile (single-process profile version 10, tree profile version 4). The rules:
 
 - Writes below `.git` and below every auto-run entry are denied at any depth, whether the object exists or not. So `git init`, `git commit` and a new `.vscode` are denied.
 - The first part of a multi-component entry (`.github`, `.cargo`) cannot be created, renamed or linked into place, so `.github/workflows` and `.cargo/config.toml` cannot be planted that way. Writing inside an existing `.github` stays possible.

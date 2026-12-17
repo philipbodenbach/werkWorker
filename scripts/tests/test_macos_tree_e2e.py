@@ -91,7 +91,7 @@ class Scenario(unittest.TestCase):
         self.assertFalse(E2E.parse_args([]).network)
         self.assertTrue(E2E.parse_args(["--network"]).network)
         offline = E2E.cargo_argv("/tc", False)
-        self.assertEqual(offline[:3], ["/tc/bin/cargo", "test", "--offline"])
+        self.assertEqual(offline[:3], [str(Path("/tc") / "bin/cargo"), "test", "--offline"])
         online = E2E.cargo_argv("/tc", True)
         self.assertNotIn("--offline", online)
         self.assertEqual(online[-3:], ["--", "--nocapture", "--test-threads=1"])
@@ -221,6 +221,7 @@ class MacosCiStep(unittest.TestCase):
 
 
 class HelperPackaging(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows cannot set POSIX mode 0755; the helper ships only in the macOS archive")
     def test_the_smoke_check_accepts_only_a_0755_regular_helper_of_the_archive(self):
         directory = Path(tempfile.mkdtemp(prefix="ww-smoke-test-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(directory, ignore_errors=True))

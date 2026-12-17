@@ -740,7 +740,7 @@ async fn the_descriptor_and_the_doctor_name_the_tree_backend() {
         .await
         .unwrap();
     assert_eq!(description["backend"], "seatbelt-tree");
-    assert_eq!(description["version"], 3);
+    assert_eq!(description["version"], 4);
     assert_eq!(description["protected_paths"], 1);
     let report = fx.sandbox.doctor().await.unwrap();
     assert_eq!(

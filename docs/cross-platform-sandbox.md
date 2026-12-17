@@ -178,7 +178,7 @@ version 8 added `(deny process-info*)`, `(deny iokit-get-properties)` and `file-
 the literal `/dev/null`, version 9 added `(deny file-write* (subpath WORKSPACE/.werkworker))`, and
 version 10 replaces that line with the rules of the protected-path table (see
 [Protected paths on each platform](#protected-paths-on-each-platform)), so approvals created with
-versions 1 to 9 are asked for again once. The tree profile has its own descriptor, now version 3.
+versions 1 to 9 are asked for again once. The tree profile has its own descriptor, now version 4.
 See the version 8 paragraph in the validation record and
 [security](security.md#macos-backends).
 

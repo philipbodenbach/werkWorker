@@ -718,6 +718,81 @@ async fn dev_null_redirections_work_for_reads_and_writes() {
     fx.assert_gone(&[]);
 }
 
+/// Binaries of the frameworks that `/System/Library` links into `/Library/Apple/System/Library`
+/// (SIP-protected, installed out of band). Seatbelt checks the resolved path. The returned paths
+/// are the `/System/Library` ones, as a program names them.
+fn out_of_band_framework_binaries() -> Vec<PathBuf> {
+    let target = Path::new("/Library/Apple/System/Library");
+    let mut found = Vec::new();
+    for folder in [
+        "/System/Library/PrivateFrameworks",
+        "/System/Library/Frameworks",
+    ] {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_link =
+                std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+            let linked_out =
+                std::fs::canonicalize(&path).is_ok_and(|real| real.starts_with(target));
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str()?.strip_suffix(".framework"))
+            else {
+                continue;
+            };
+            let binary = path.join("Versions/A").join(name);
+            if is_link && linked_out && binary.exists() {
+                found.push(binary);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn apple_frameworks_linked_from_the_system_library_load_in_the_tree() {
+    let binaries = out_of_band_framework_binaries();
+    if binaries.is_empty() {
+        eprintln!("no framework below /System/Library links into /Library/Apple/System/Library");
+        return;
+    }
+    let Some(fx) = fixture(60_000).await else {
+        return;
+    };
+    // `xcodebuild` (behind `xcrun`) loads such frameworks; the profile must grant the target.
+    let mut pairs = Vec::new();
+    for (index, binary) in binaries.iter().enumerate() {
+        let path = binary.display();
+        pairs.push((
+            format!("read{index}"),
+            format!("/usr/bin/head -c 4 '{path}' >/dev/null"),
+        ));
+        pairs.push((
+            format!("map{index}"),
+            format!(
+                "if [ -x \"$DEVELOPER_DIR/usr/bin/python3\" ]; then \"$DEVELOPER_DIR/usr/bin/python3\" -I -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' '{path}'; fi"
+            ),
+        ));
+    }
+    let pairs: Vec<(&str, String)> = pairs.iter().map(|(n, c)| (n.as_str(), c.clone())).collect();
+    let output = fx.run(false, &sh(&attempts(&pairs))).await;
+    for (index, binary) in binaries.iter().enumerate() {
+        for kind in ["read", "map"] {
+            assert_eq!(
+                status_of(&output, &format!("{kind}{index}")),
+                0,
+                "{kind} of {}: {output:?}",
+                binary.display()
+            );
+        }
+    }
+    fx.assert_gone(&[]);
+}
+
 #[tokio::test]
 async fn git_reads_work_but_writes_to_repository_metadata_are_denied_in_the_workspace() {
     let Some(fx) = fixture(60_000).await else {
@@ -2617,7 +2692,7 @@ async fn the_descriptors_name_the_profile_and_the_single_process_one_is_unchange
         .await
         .unwrap();
     assert_eq!(tree["backend"], "seatbelt-tree");
-    assert_eq!(tree["version"], 3);
+    assert_eq!(tree["version"], 4);
     assert_eq!(tree["protected_paths"], 1);
     let environment: Vec<&str> = tree["environment"]
         .as_array()

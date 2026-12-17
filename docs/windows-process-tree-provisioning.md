@@ -720,7 +720,7 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     inside protected configuration names its kind (`link_way_out`, `windows_attach_scan.rs:414-425`):
     "Delete the link itself: in Command Prompt run `rmdir "<path>"` with the path named here (this
     removes only the link, not what it points to). Never use `rmdir /s`, `del` on a folder link, or
-    PowerShell `Remove-Item` on a link: these can delete what the link points to". A file link, or a
+    PowerShell `Remove-Item` on a link: these can delete what the link points to." A file link, or a
     file with several names, gets `del "<path>"` instead of `rmdir "<path>"`. The kind comes from the
     attributes of the object. Attach uses this text when it refuses, and `--accept` uses it for a
     link, ending with "Then accept again" (`windows_attach.rs:6851-6852`).

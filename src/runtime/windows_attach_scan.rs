@@ -418,7 +418,7 @@ pub(super) fn link_way_out(folder: bool) -> String {
         "del \"<path>\""
     };
     format!(
-        "Delete the link itself: in Command Prompt run `{command}` with the path named here (this removes only the link, not what it points to). Never use `rmdir /s`, `del` on a folder link, or PowerShell `Remove-Item` on a link: these can delete what the link points to"
+        "Delete the link itself: in Command Prompt run `{command}` with the path named here (this removes only the link, not what it points to). Never use `rmdir /s`, `del` on a folder link, or PowerShell `Remove-Item` on a link: these can delete what the link points to."
     )
 }
 

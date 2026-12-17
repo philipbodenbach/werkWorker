@@ -6,7 +6,7 @@ use super::{Result, WorkerError};
 use std::path::{Path, PathBuf};
 
 pub(super) const BACKEND: &str = "seatbelt-tree";
-pub(super) const PROFILE_VERSION: u32 = 3;
+pub(super) const PROFILE_VERSION: u32 = 4;
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// CA bundle inside the sandbox (the `/private/etc/ssl` read grant covers it).
 pub(super) const CA_BUNDLE: &str = "/private/etc/ssl/cert.pem";
@@ -23,6 +23,17 @@ pub(super) const TOOLCHAIN_DIR_SLOTS: usize = super::toolchain_dirs::MAX_TOOLCHA
 // process of the same user still succeed (macOS 26.6, found by the boundary test of
 // `tests/macos_process_tree.rs`); with the explicit deny first, only members of the same
 // sandbox answer.
+//
+// `/Library/Apple/System/Library/PrivateFrameworks` is read and mapped because several entries
+// below `/System/Library` (MobileDevice, AirTrafficHost and DeviceLink on a current Mac) are
+// symlinks into it: SIP-protected frameworks that Apple installs out of band. Seatbelt checks
+// the resolved path, so the `/System/Library` grant does not cover them. `xcrun` (behind
+// `/usr/bin/cc` and `/usr/bin/git`) runs `xcodebuild -find` when its cache in the private
+// TMPDIR is cold; the `xcodebuild` of Xcode 16.4 (macos-14) loads the `IDEiOSSupportCore`
+// plug-in at start, which links MobileDevice, and without the grant it failed with
+// "Initialization failed" and exit status 72. Only that folder is granted: not the rest of
+// `/Library/Apple/System/Library` (CoreServices, LaunchDaemons, Receipts, Preferences) and not
+// `/Library/Developer/PrivateFrameworks`.
 pub(super) const TREE_PROFILE_TEMPLATE: &str = r#"(version 1)
 (deny default)
 (deny mach-task-special-port-get)
@@ -39,8 +50,9 @@ pub(super) const TREE_PROFILE_TEMPLATE: &str = r#"(version 1)
                "kern.osrelease" "kern.ostype" "kern.osversion" "kern.version"
                "sysctl.proc_translated"))
 (allow file-read* file-map-executable
-  (subpath "/System/Library") (subpath "/usr/lib")
-  (subpath "/usr/share") (subpath "/bin") (subpath "/usr/bin")
+  (subpath "/System/Library")
+  (subpath "/Library/Apple/System/Library/PrivateFrameworks")
+  (subpath "/usr/lib") (subpath "/usr/share") (subpath "/bin") (subpath "/usr/bin")
   (subpath "/usr/libexec") (subpath "/Library/Developer/CommandLineTools")
   (subpath (param "TOOLCHAIN")) (subpath (param "DEVELOPER_ROOT"))
   (subpath "/private/var/select") (subpath "/private/etc/ssl")
@@ -377,6 +389,21 @@ pub(super) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tree_profile_reads_the_out_of_band_apple_private_frameworks_and_nothing_wider() {
+        let profile = tree_profile();
+        let start = profile
+            .find("(allow file-read* file-map-executable")
+            .unwrap();
+        let block = &profile[start..start + profile[start..].find("\n(allow").unwrap()];
+        assert!(
+            block.contains(r#"(subpath "/Library/Apple/System/Library/PrivateFrameworks")"#),
+            "{block}"
+        );
+        assert!(!profile.contains(r#"(subpath "/Library/Apple")"#));
+        assert!(!profile.contains(r#"(subpath "/Library/Apple/System/Library")"#));
+    }
+
     #[test]
     fn tree_profile_denies_werkworker_writes_after_the_workspace_grant() {
         let profile = tree_profile();
@@ -721,7 +748,7 @@ mod tests {
     /// Pinned digest of the generated tree profile. A change here changes the approval hash
     /// of every user: bump `PROFILE_VERSION` with it.
     const GOLDEN_TREE_PROFILE_SHA256: &str =
-        "e321c1e6b193fbf3162a566ab2b6407679d3bc34a721d2de673881c3e2320a1f";
+        "f52b769b10cf956e388379b1b04ebfe76cd3bcec9b249247a6e4adebd7914419";
 
     #[test]
     fn golden_generated_tree_profile() {
@@ -828,7 +855,7 @@ mod tests {
         ] {
             assert!(!tree_profile().contains(forbidden), "{forbidden}");
         }
-        assert_eq!(PROFILE_VERSION, 3);
+        assert_eq!(PROFILE_VERSION, 4);
         assert_eq!(BACKEND, "seatbelt-tree");
     }
 

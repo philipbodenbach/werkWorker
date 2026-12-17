@@ -2096,7 +2096,7 @@ mod tests {
             assert!(!described[key].is_null(), "{key} missing");
         }
         assert_eq!(described["backend"], "seatbelt-tree");
-        assert_eq!(described["version"], 3);
+        assert_eq!(described["version"], 4);
         assert_eq!(
             described["protected_paths"],
             crate::protected_paths::POLICY_VERSION

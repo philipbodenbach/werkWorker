@@ -40,7 +40,7 @@ async fn saved_limits_do_not_change_the_single_process_descriptor() {
         .unwrap();
     let b = with.execution_description(&workspace, false).await.unwrap();
     assert_eq!(a["backend"], "seatbelt-single-process");
-    assert_eq!(a["configuration_version"], 9);
+    assert_eq!(a["configuration_version"], 10);
     assert_eq!(
         serde_json::to_string(&a).unwrap(),
         serde_json::to_string(&b).unwrap(),

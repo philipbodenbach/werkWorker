@@ -43,6 +43,8 @@ the filenames and behavior below are werkWorker's own contract.
 | `<global config directory>/profiles/<name>.toml` | User-defined agent prompt, tools and skills |
 | `.werkworker/profiles/<name>.toml` | Project-specific named agent profile |
 
+The `.werkworker` folder is protected: file tools never read or write it (see [Protected paths](security.md#protected-paths)). Sandboxed commands cannot read or write it on macOS and Linux and in attached Windows folders. Because a sandbox can still have written project files there, on macOS and Linux the files below `.werkworker` are read only while the sandbox review store holds nothing open for the workspace: a finding, an interrupted check or a live writable run makes werkWorker skip them until you have run `ww sandbox review`. On Windows they are read only from a `.werkworker` that you own (`src/project.rs:258-300`).
+
 ## Resolution and scope
 
 New CLI `tui` and `run` sessions automatically read project preferences and root

@@ -5,6 +5,7 @@
 //! mode. No project input can select it. A separate, libc-only supervisor owns
 //! the one untrusted process and survives the embedding host's exit.
 use super::{LiveOutput, ProcessOutput, Sandbox, Workspace, drain_live};
+use crate::runtime::review_store::ProcStamp;
 use crate::{core::*, policy::relative_path};
 use serde_json::{Value, json};
 use std::{
@@ -23,9 +24,13 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const BACKEND: &str = "seatbelt-single-process";
 const EXECUTABLE: &str = "/usr/bin/sandbox-exec";
-const PROFILE_VERSION: u32 = 9;
+const PROFILE_VERSION: u32 = 10;
 const POLL_MS: i32 = 10;
 
+#[path = "macos_protect.rs"]
+pub(super) mod protect;
+#[path = "macos_review.rs"]
+pub(super) mod review;
 #[path = "macos_task_access.rs"]
 mod task_access;
 
@@ -154,7 +159,7 @@ pub(super) unsafe fn verify_host_port() -> std::result::Result<(), MachSetupErro
 // directory's entries, never a root subpath grant or descendant file contents.
 // libc's getpagesize/sysconf uses hw.pagesize_compat on Apple Silicon. Denying
 // it breaks Rust's guard-page setup before main, even with hw.pagesize allowed.
-const PROFILE: &str = r#"(version 1)
+pub(super) const PROFILE_TEMPLATE: &str = r#"(version 1)
 (deny default)
 (deny mach-task-special-port-get)
 (deny mach-task-special-port-set)
@@ -190,6 +195,13 @@ const PROFILE: &str = r#"(version 1)
 (deny file-write-unlink (literal (param "WORKSPACE")))
 (deny file-write* (subpath (string-append (param "WORKSPACE") "/.werkworker")))
 "#;
+
+/// The profile that runs: the template with its `.werkworker` line replaced by the generated
+/// protection block (design 4.1). Built once; the descriptor hashes this text.
+fn profile() -> &'static str {
+    static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROFILE.get_or_init(|| protect::generate(PROFILE_TEMPLATE))
+}
 
 pub(super) fn requirements(sandbox: &Sandbox) -> Result<()> {
     if !sandbox.native.macos_path_based_workspace {
@@ -291,7 +303,7 @@ pub(super) fn description(
     requirements(sandbox)?;
     Ok(json!({
         "backend": BACKEND, "configuration_version": PROFILE_VERSION,
-        "launcher": EXECUTABLE, "profile_sha256": hash(PROFILE.as_bytes()),
+        "launcher": EXECUTABLE, "profile_sha256": hash(profile().as_bytes()),
         "workspace_identity": workspace.identity, "workspace_path": workspace.path,
         "workspace_writable": writable, "cwd_namespace": "native-host-path",
         "workspace_binding": "path-filter-with-pinned-cwd-and-rename-monitor",
@@ -312,8 +324,8 @@ pub(super) fn description(
             "ancestors": ["workspace", "private-temporary-directory"]},
         "root_directory_entries": "readable-for-loader;no-descendant-access",
         "temporary_directory": "private-per-invocation",
-        "environment": ["PATH=/usr/bin:/bin", "HOME=<private-temp>",
-            "TMPDIR=<private-temp>", "LANG=C.UTF-8"],
+        "environment": environment_entries(),
+        "protected_paths": crate::protected_paths::POLICY_VERSION,
         "resource_limits": sandbox.limits,
         "fixed_limits": {"file_bytes": 16 * 1024 * 1024,
             "open_files": 128, "core_bytes": 0},
@@ -322,6 +334,19 @@ pub(super) fn description(
         "supervisor_failure": "no-kernel-kill-on-close-guarantee",
         "api_status": "sandbox-exec-is-deprecated; native-probes-required"
     }))
+}
+
+/// The payload environment as the descriptor shows it (the private temp and the root are
+/// placeholders).
+fn environment_entries() -> Vec<String> {
+    let mut entries: Vec<String> = ["PATH=/usr/bin:/bin", "HOME=<private-temp>"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    entries.push("TMPDIR=<private-temp>".to_owned());
+    entries.push("LANG=C.UTF-8".to_owned());
+    entries.extend(super::payload_env::descriptor_entries());
+    entries
 }
 
 /// Path plus whether this instance created it; only a created directory is removed.
@@ -720,6 +745,8 @@ unsafe fn supervisor(
     report: RawFd,
     setup_read: RawFd,
     setup_write: RawFd,
+    go_read: RawFd,
+    go_write: RawFd,
 ) -> ! {
     let mut empty: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
@@ -761,6 +788,8 @@ unsafe fn supervisor(
         unsafe { supervisor_exit(data, 125) }
     }
     if child == 0 {
+        // The write end stays with the host alone: its closing is the payload's abort signal.
+        unsafe { libc::close(go_write) };
         if unsafe { libc::fchdir(data.cwd_fd) } != 0
             || unsafe { libc::dup2(input, 0) } < 0
             || unsafe { libc::dup2(out, 1) } < 0
@@ -768,7 +797,7 @@ unsafe fn supervisor(
         {
             unsafe { setup_failed(setup_write) }
         }
-        if !unsafe { close_except(&mut data.descriptors, &[0, 1, 2, setup_write]) } {
+        if !unsafe { close_except(&mut data.descriptors, &[0, 1, 2, setup_write, go_read]) } {
             unsafe { setup_failed(setup_write) }
         }
         // Reset inherited signal state rather than leaking host callbacks or a
@@ -811,12 +840,29 @@ unsafe fn supervisor(
                 unsafe { setup_mach_failed(setup_write, error) }
             }
         }
+        // Wait until the host recorded the stamps of the run. EOF or an error means the host
+        // gave up (or died): the payload never starts.
+        let mut go = 0_u8;
+        let got = loop {
+            let n = unsafe { libc::read(go_read, (&raw mut go).cast(), 1) };
+            if n < 0 && unsafe { *libc::__error() } == libc::EINTR {
+                continue;
+            }
+            break n;
+        };
+        if got != 1 || go != 1 {
+            unsafe { setup_failed(setup_write) }
+        }
         // sandbox-exec installs Seatbelt before it runs the requested program.
         // Neither an inherited shell nor a host environment is involved.
         unsafe {
             libc::execve(data.executable.as_ptr(), argv.as_ptr(), env.as_ptr());
         }
         unsafe { setup_failed(setup_write) }
+    }
+    unsafe {
+        libc::close(go_read);
+        libc::close(go_write);
     }
     if !unsafe { close_except(&mut data.descriptors, &[control, report, setup_read]) } {
         unsafe {
@@ -948,6 +994,42 @@ unsafe fn supervisor(
     unsafe { libc::_exit(0) }
 }
 
+/// The payload child of the supervisor `supervisor` (its only child), with its stamp. Polls for
+/// at most two seconds, and stops at once when the supervisor has already reported (readable
+/// or closed `report`): the child is gone then. `None` when it cannot be found.
+fn payload_child(supervisor: libc::pid_t, report: RawFd) -> Option<ProcStamp> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(2) {
+        let mut pids = [0 as libc::pid_t; 16];
+        // SAFETY: the buffer is valid for its size; the call only writes pids into it.
+        unsafe {
+            libc::proc_listchildpids(
+                supervisor,
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&pids) as libc::c_int,
+            )
+        };
+        if let Some(stamp) = pids
+            .iter()
+            .filter(|pid| **pid > 0)
+            .find_map(|pid| ProcStamp::of(*pid))
+        {
+            return Some(stamp);
+        }
+        let mut ready = libc::pollfd {
+            fd: report,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; a zero timeout never blocks.
+        if unsafe { libc::poll(&mut ready, 1, 0) } > 0 {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     sandbox: &Sandbox,
@@ -978,6 +1060,52 @@ pub(super) async fn run(
     directory.validate()?;
     let root_path = super::workspace_macos::descriptor_path(&workspace.root)?;
     let cwd_path = super::workspace_macos::descriptor_path(&directory.file)?;
+    // This backend has no liveness check of its own: an orphan run file counts as live while
+    // a process it recorded exists (see `Reviewed::record_processes`). Then the review guard:
+    // findings or a pending check refuse the launch here, before anything starts.
+    // Survivors of a tree run whose host and helper died still write to the workspace: the
+    // liveness check of the tree backend applies here too (review P3 M3).
+    {
+        let id = super::macos_tree_membership::WorkspaceId {
+            path: root_path.to_str().map(str::to_owned).ok_or_else(|| {
+                WorkerError::new("path_denied", "Seatbelt requires a UTF-8 workspace path")
+            })?,
+            dev: std::os::unix::fs::MetadataExt::dev(&workspace.root.metadata()?),
+            ino: std::os::unix::fs::MetadataExt::ino(&workspace.root.metadata()?),
+        };
+        tokio::task::spawn_blocking(move || {
+            super::macos_tree_membership::ensure_workspace_free(&id)
+        })
+        .await
+        .map_err(|_| WorkerError::new("sandbox_unavailable", "Workspace check worker failed"))??;
+    }
+    let reviewed = review::begin(sandbox, &workspace.root, &root_path, writable).await?;
+    // From here on every path ends in the post-run check. The check may block up to the lock
+    // wait of the review store, so a cancellation waits for it too (the run is already over
+    // by then).
+    let result = launch(
+        sandbox, workspace, writable, argv, cancel, live, stdin, &reviewed, &directory, &root_path,
+        &cwd_path,
+    )
+    .await;
+    reviewed.conclude(result).await
+}
+
+/// The launch proper: everything after the review guard began.
+#[allow(clippy::too_many_arguments)]
+async fn launch(
+    sandbox: &Sandbox,
+    workspace: &Workspace,
+    writable: bool,
+    argv: &[String],
+    cancel: CancellationToken,
+    live: Option<Arc<LiveOutput>>,
+    stdin: Option<&str>,
+    reviewed: &review::Reviewed,
+    directory: &super::workspace_macos::Opened,
+    root_path: &Path,
+    cwd_path: &Path,
+) -> Result<ProcessOutput> {
     let mut private = PrivateTemp::reserve()?;
     let root_text = root_path.to_str().ok_or_else(|| {
         WorkerError::new("path_denied", "Seatbelt requires a UTF-8 workspace path")
@@ -988,22 +1116,36 @@ pub(super) async fn run(
     let mut arguments = vec![
         EXECUTABLE.to_owned(),
         "-p".into(),
-        PROFILE.into(),
+        profile().into(),
         "-D".into(),
         format!("WORKSPACE={root_text}"),
         "-D".into(),
         format!("PRIVATE_TMP={temp_text}"),
         "-D".into(),
         format!("WRITABLE={writable}"),
-        "--".into(),
     ];
+    // The protection parameters of the plan of this run (computed when the guard began).
+    for (key, value) in &reviewed.params {
+        arguments.push("-D".into());
+        arguments.push(format!("{key}={value}"));
+    }
+    arguments.push("--".into());
     arguments.extend_from_slice(argv);
-    let environment = [
+    let mut environment = vec![
         "PATH=/usr/bin:/bin".to_owned(),
         format!("HOME={temp_text}"),
         format!("TMPDIR={temp_text}"),
         "LANG=C.UTF-8".to_owned(),
     ];
+    environment.extend(
+        super::payload_env::pairs(root_text)
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
+    // The whole command line, the profile text and the environment included, must fit into
+    // `kern.argmax`: a plan that does not is refused, not left to fail with E2BIG.
+    protect::check_payload_size(argv, &environment)?;
+    protect::check_full_size(&arguments, &environment)?;
     let mut descriptors: Vec<libc::proc_fdinfo> =
         (0..65_536).map(|_| unsafe { std::mem::zeroed() }).collect();
     // Resolve the libproc symbol before fork and reject an unavailable query.
@@ -1044,8 +1186,8 @@ pub(super) async fn run(
             .into_iter()
             .map(|s| CString::new(s).unwrap())
             .collect(),
-        root_path: cstring(&root_path)?,
-        cwd_path: cstring(&cwd_path)?,
+        root_path: cstring(root_path)?,
+        cwd_path: cstring(cwd_path)?,
         private_tmp: cstring(&private.0)?,
         root_identity: Identity::of(&workspace.root)?,
         cwd_identity: Identity::of(&directory.file)?,
@@ -1071,6 +1213,8 @@ pub(super) async fn run(
     let (control_read, control_write) = pipe()?;
     let (report_read, report_write) = pipe()?;
     let (setup_read, setup_write) = pipe()?;
+    // The payload waits on this pipe until the host recorded both stamps (review P3 M2).
+    let (go_read, mut go_write) = pipe()?;
     directory.validate()?;
     // Create the directory only now, directly before the fork, so a host that
     // dies earlier cannot leak it. The path is already baked into the profile
@@ -1098,6 +1242,8 @@ pub(super) async fn run(
                 report_write.as_raw_fd(),
                 setup_read.as_raw_fd(),
                 setup_write.as_raw_fd(),
+                go_read.as_raw_fd(),
+                go_write.as_raw_fd(),
             );
         }
     }
@@ -1116,7 +1262,39 @@ pub(super) async fn run(
         report_write,
         setup_read,
         setup_write,
+        go_read,
     ));
+    // Host and supervisor can both die while the payload child lives on: record both in the run
+    // file, so the run stays live for the next launch while either exists (design 11.4). A
+    // record that cannot be made ends the run (the guard above kills and reaps the child).
+    let report_fd = report_read.as_raw_fd();
+    let recorded = async {
+        if let Some(stamp) = ProcStamp::of(pid) {
+            reviewed.record_processes(vec![stamp]).await?;
+        }
+        let child = tokio::task::spawn_blocking(move || payload_child(pid, report_fd))
+            .await
+            .ok()
+            .flatten();
+        if let Some(stamp) = child {
+            reviewed.record_processes(vec![stamp]).await?;
+        }
+        Ok::<(), WorkerError>(())
+    }
+    .await;
+    if let Err(error) = recorded {
+        // Close the go pipe unwritten (the payload exits), end the run and wait for the reap
+        // BEFORE the post-run check walks (review P3 M2).
+        drop(go_write);
+        guard.stop();
+        let _ = guard.reap().await;
+        return Err(error);
+    }
+    {
+        use std::io::Write;
+        let _ = go_write.write_all(&[1]);
+    }
+    drop(go_write);
     let input = async {
         let mut writer = tokio::fs::File::from_std(input_write);
         if let Err(error) = writer.write_all(stdin.unwrap_or_default().as_bytes()).await
@@ -1248,6 +1426,67 @@ mod tests {
         assert!(!own_path.exists());
     }
 
+    /// `-D K=V` arguments for the protection parameters of one workspace (empty plan).
+    fn protection_args(workspace: &Path) -> Vec<String> {
+        protect::launch_params(
+            &crate::runtime::launch_scan::LaunchPlan::default(),
+            workspace,
+        )
+        .unwrap()
+        .into_iter()
+        .flat_map(|(key, value)| ["-D".to_owned(), format!("{key}={value}")])
+        .collect()
+    }
+
+    /// Pinned digest of the generated single-process profile. A change here changes the
+    /// approval hash of every user: bump `PROFILE_VERSION` with it.
+    const GOLDEN_PROFILE_SHA256: &str =
+        "91aba13f6affa9dc4a8609c511f43b881d8f0f2557b2ad930a88654da5c9e1db";
+
+    #[test]
+    fn golden_generated_profile() {
+        let text = profile();
+        assert_eq!(
+            hash(text.as_bytes()),
+            GOLDEN_PROFILE_SHA256,
+            "generated single-process profile changed; full text:\n{text}"
+        );
+        // The template line is gone, the block sits where it was, the rest is unchanged.
+        assert!(!text.contains("/.werkworker\")))"));
+        let (before, after) = PROFILE_TEMPLATE.split_once("(deny file-write* (subpath (string-append (param \"WORKSPACE\") \"/.werkworker\")))\n").unwrap();
+        assert_eq!(text, format!("{before}{}{after}", protect::block()));
+        assert_eq!(PROFILE_VERSION, 10);
+    }
+
+    #[test]
+    fn descriptor_names_protection_and_environment() {
+        let entries = environment_entries();
+        for wanted in [
+            "PATH=/usr/bin:/bin",
+            "HOME=<private-temp>",
+            "TMPDIR=<private-temp>",
+            "LANG=C.UTF-8",
+            "GIT_CONFIG_COUNT=4",
+            "GIT_CONFIG_VALUE_3=<workspace>",
+            "GIT_OPTIONAL_LOCKS=0",
+            "HUSKY=0",
+        ] {
+            assert!(entries.iter().any(|e| e == wanted), "{wanted}: {entries:?}");
+        }
+    }
+
+    #[test]
+    fn launch_params_with_an_empty_plan_define_every_slot() {
+        let params = protect::launch_params(
+            &crate::runtime::launch_scan::LaunchPlan::default(),
+            Path::new("/w/a b"),
+        )
+        .unwrap();
+        assert_eq!(params.len(), 29);
+        assert_eq!(params[0], ("WORKSPACE_RE".to_owned(), "/w/a b".to_owned()));
+        assert!(params[1..].iter().all(|(_, v)| v.is_empty()));
+    }
+
     #[test]
     fn seatbelt_denies_werkworker_writes_but_not_other_workspace_writes() {
         use std::process::Command;
@@ -1260,11 +1499,13 @@ mod tests {
         std::fs::write(workspace.join(".werkworker/existing"), "old").unwrap();
         let sh = |script: &str| {
             Command::new(EXECUTABLE)
-                .args(["-p", PROFILE, "-D"])
+                .args(["-p", profile(), "-D"])
                 .arg(format!("WORKSPACE={}", workspace.display()))
                 .arg("-D")
                 .arg(format!("PRIVATE_TMP={}", private.display()))
-                .args(["-D", "WRITABLE=true", "--", "/bin/sh", "-c", script])
+                .args(["-D", "WRITABLE=true"])
+                .args(protection_args(&workspace))
+                .args(["--", "/bin/sh", "-c", script])
                 .current_dir(&workspace)
                 .output()
                 .unwrap()
@@ -1303,11 +1544,13 @@ mod tests {
         std::fs::create_dir(&missing).unwrap();
         let sh2 = |script: &str| {
             Command::new(EXECUTABLE)
-                .args(["-p", PROFILE, "-D"])
+                .args(["-p", profile(), "-D"])
                 .arg(format!("WORKSPACE={}", missing.display()))
                 .arg("-D")
                 .arg(format!("PRIVATE_TMP={}", private.display()))
-                .args(["-D", "WRITABLE=true", "--", "/bin/sh", "-c", script])
+                .args(["-D", "WRITABLE=true"])
+                .args(protection_args(&missing))
+                .args(["--", "/bin/sh", "-c", script])
                 .current_dir(&missing)
                 .output()
                 .unwrap()
@@ -1375,7 +1618,9 @@ mod tests {
                 .arg(format!("WORKSPACE={}", workspace.display()))
                 .arg("-D")
                 .arg(format!("PRIVATE_TMP={}", private.display()))
-                .args(["-D", "WRITABLE=false", "--"])
+                .args(["-D", "WRITABLE=false"])
+                .args(protection_args(&workspace))
+                .arg("--")
                 .arg(&executable)
                 .current_dir(&workspace)
                 .env_clear()
@@ -1401,13 +1646,13 @@ mod tests {
             let output = child.wait_with_output().unwrap();
             (output, timed_out)
         };
-        let (output, timed_out) = run_profile(PROFILE);
+        let (output, timed_out) = run_profile(profile());
         if !timed_out && output.status.success() && output.stdout == b"native-profile-started\n" {
             return;
         }
 
         // Failure-only differential controls, never a production fallback or a
-        // passing substitute for PROFILE. No input or executable is user supplied.
+        // passing substitute for the profile. No input or executable is user supplied.
         let mut diagnostics = format!(
             "production: status={}, signal={:?}, timeout={timed_out}, stdout={:?}, stderr={:?}",
             output.status,
@@ -1420,7 +1665,7 @@ mod tests {
             ("without explicit setter denial", false, true),
             ("without both explicit denials", true, true),
         ] {
-            let mut profile = PROFILE.to_owned();
+            let mut profile = profile().to_owned();
             if getter {
                 profile = profile.replace("(deny mach-task-special-port-get)\n", "");
             }

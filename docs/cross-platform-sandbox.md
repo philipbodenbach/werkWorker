@@ -173,11 +173,13 @@ programs that start further programs (Cargo, rustc, the linker) in one inherited
 with a fingerprint-based owner; see [macOS process-tree profile](macos-process-tree.md). The paragraphs
 below describe the single-process mode unless they say otherwise.
 
-**Backend configuration version 9.** `PROFILE_VERSION` of the single-process profile is now 9:
+**Backend configuration version 10.** `PROFILE_VERSION` of the single-process profile is now 10:
 version 8 added `(deny process-info*)`, `(deny iokit-get-properties)` and `file-read-metadata` on
-the literal `/dev/null`, and version 9 adds `(deny file-write* (subpath WORKSPACE/.werkworker))`,
-so approvals created with versions 1 to 8 are asked for again once. The tree profile has its own
-descriptor, now version 2. See the version 8 paragraph in the validation record and
+the literal `/dev/null`, version 9 added `(deny file-write* (subpath WORKSPACE/.werkworker))`, and
+version 10 replaces that line with the rules of the protected-path table (see
+[Protected paths on each platform](#protected-paths-on-each-platform)), so approvals created with
+versions 1 to 9 are asked for again once. The tree profile has its own descriptor, now version 3.
+See the version 8 paragraph in the validation record and
 [security](security.md#macos-backends).
 
 The mode uses the system `/usr/bin/sandbox-exec` with a fixed deny-default
@@ -356,6 +358,29 @@ Windows manages temporary storage inside the AppContainer profile. It is shared
 by that workspace/mode and persists until explicit profile removal; it is not
 an ephemeral per-invocation directory. Job cleanup terminates processes but does
 not automatically remove this retained private data.
+
+## Protected paths on each platform
+
+One table of protected names (werkWorker state, `.git`, auto-run files, secrets) is enforced on all three platforms. The table and the full rules are in [Protected paths](security.md#protected-paths). The file tools run on the host and behave the same everywhere. Commands run in the OS sandbox, and the three sandboxes can do different things, so the table below says for each case whether the platform **prevents** the change, **detects** it after the run (and blocks the next start until `ww sandbox review`), or **allows** it. Every finding in `ww sandbox review` has an id on all three platforms, and the listing leads with `ww sandbox review --accept-id <id>`. `--accept <path>` is the second way, for scripts or a path you type; never paste a listed path into a command line.
+
+| Case | File tools (host) | macOS | Linux | Windows (attached folders) |
+|---|---|---|---|---|
+| werkWorker state: `.werkworker` at any depth, werkWorker's own folders | Prevent: read and write refused | Prevent: unreadable and unwritable, by name, also in a read-only workspace | Existing: prevent (empty read-only tmpfs over it). New: detect after the run | Existing: prevent (deny read and write). Missing at the folder root: placeholder prevents it. New below the root: detect after the run; the sandbox-owned object can only be deleted |
+| `.git` (repository) | Read: allow. Write: prevent | Read: allow. Write: prevent, existing or new, at any depth outside dependency trees | Read: allow. Existing: write prevented (read-only mount). New: detect after the run | Read: allow. Existing: write prevented (deny entry). New: detect after the run; a `.git` folder the sandbox made is inert and only reported |
+| Auto-run (`.husky`, `.vscode`, `.github/workflows`, `.idea`, `.devcontainer`, `.npmrc`, `.cargo/config.toml`, and the others) | Read: allow. Write: only after "Allow once" | Read: allow. Write: prevent, existing or new, outside dependency trees | Read: allow. Existing: write prevented (read-only mount). New: detect after the run | Read: allow. Existing: write prevented (deny entry). Missing folder at the root: placeholder. New: detect after the run; the sandbox-owned object can only be deleted |
+| Secrets (`.env*` except the three templates, `*.pem`, `*.key`) | Read and write: only after "Allow once"; search never returns their content | Existing: read and write prevented. New: allow; noted, protected from the next run on | Existing: read and write prevented (`/dev/null` over it). New: allow; noted, protected from the next run on | Existing at attach: read and write prevented (deny entry). Made by you later: protected at the next start, also below dependency trees and inside protected folders (not inside a protected folder the sandbox owns); the receipt names it. Made by the sandbox: allow (the sandbox owns it and can read it). A file with several names, or of another account: noted in the receipt, not protected; below a dependency tree a file with several names is skipped without a note. The secret scan never refuses a start: a folder that cannot be listed, or a scan that reaches its limit, gives a "NOT checked" note |
+| A link named like a protected entry | Prevent: the real path is checked (macOS, Windows); links are refused (Linux) | Existing: the start is refused until the link is removed. New: prevent (the name cannot be written) | Existing: the start is refused until the link is removed. New: detect after the run | Existing: the start is refused until the link is removed; attach refuses a link inside protected configuration. New: detect after the run |
+| A new object made by a command | Not applicable | Prevent for names in the table. Allow for new secret files. A folder moved into place from a dependency tree: detect after the run | Detect after the run for every table name; allow for new secret files | Prevent for folders missing at the root (placeholders). Detect after the run for the rest. A new secret file made by you is protected at the next start; one made by the sandbox is allowed |
+
+Below `node_modules`, `site-packages` and `dist-packages`, repository and auto-run names are allowed on every platform. `.werkworker` and secrets are not exempt. The file tools also refuse the content of a file with several names (hard links) that is requested under a free name, because another name of it may be a secret. On macOS and Linux this does not apply inside `.git` and dependency trees; on Windows no name is exempt ([Limits](security.md#limits-of-the-protected-path-policy)). The Windows column applies to project folders attached with `ww sandbox attach`; the primary workspace of the Windows profile gets no deny list and is not scanned.
+
+**Why the platforms differ.**
+
+- **macOS** checks every access by path at the moment it happens. Seatbelt can therefore deny a name before the object exists, so macOS prevents new objects and not only existing ones. Its rules are name patterns plus a list of the paths found at launch, so a secret file made during the run is not on the list, and a folder moved into place from a dependency tree is found after the run.
+- **Linux** works with mounts. A mount covers an object that exists at launch, and a mounted object cannot be renamed or replaced. A mount cannot cover a name that does not exist yet, so a new object is found after the run. `git init` and `cargo new` work in one run and block the next one.
+- **Windows** works with access lists on objects. An access entry needs an object to hold it, so existing objects are protected and missing folders at the root get placeholders. The sandbox account owns what it creates, and an owner can change the permissions of its own object. Such an object therefore cannot be protected by an entry. It can only be deleted, and it blocks the next start until it is. The same owner right is why a secret file the sandbox made stays readable for it. A secret file that you make later has no sandbox owner, so the next start can protect it.
+
+A check after the run sees that an object appeared. It cannot tell a sandboxed command from a host process that wrote at the same time. The limits that remain (for example, protected configuration that calls unprotected scripts) are listed in [Limits of the protected-path policy](security.md#limits-of-the-protected-path-policy).
 
 ## Prepared calls, recovery and diagnostics
 

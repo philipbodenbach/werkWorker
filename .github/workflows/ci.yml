@@ -80,6 +80,8 @@ jobs:
           # Exercise the custom-host-port positive control on this SIP-relaxed
           # runner; the regression must not pass via the SIP-protected branch.
           WERK_REQUIRE_CUSTOM_MACH_HOST_PORT: ${{ runner.os == 'macOS' && '1' || '0' }}
+          # A job-private state home: no test may use (or leave anything in) a real review store.
+          XDG_STATE_HOME: ${{ runner.temp }}/ww-state
         run: |
           import subprocess
           import sys
@@ -103,6 +105,18 @@ jobs:
               else:
                   if result.returncode != 0:
                       failed = True
+          # Second layer (design 16.4): every real-sandbox test injects its own store, so the
+          # job-private state home must still hold no file.
+          import os
+          import pathlib
+
+          store = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "werk-worker" / "sandbox-review"
+          leftovers = [p for p in store.rglob("*") if p.is_file()] if store.is_dir() else []
+          if leftovers:
+              print("A test wrote into the review store of the runner:", file=sys.stderr, flush=True)
+              for leftover in leftovers:
+                  print(f"  {leftover}", file=sys.stderr, flush=True)
+              failed = True
           sys.exit(1 if failed else 0)
       - name: Report macOS native denial evidence
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native_integration.outcome == 'failure' }}
@@ -113,6 +127,7 @@ jobs:
         env:
           REQUIRE_MACOS_TREE: "1"
           REQUIRE_SANDBOX: "1"
+          XDG_STATE_HOME: ${{ runner.temp }}/ww-state
         run: |
           import subprocess
           import sys
@@ -141,6 +156,18 @@ jobs:
               else:
                   if result.returncode != 0:
                       failed = True
+          # Second layer (design 16.4): every real-sandbox test injects its own store, so the
+          # job-private state home must still hold no file.
+          import os
+          import pathlib
+
+          store = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "werk-worker" / "sandbox-review"
+          leftovers = [p for p in store.rglob("*") if p.is_file()] if store.is_dir() else []
+          if leftovers:
+              print("A test wrote into the review store of the runner:", file=sys.stderr, flush=True)
+              for leftover in leftovers:
+                  print(f"  {leftover}", file=sys.stderr, flush=True)
+              failed = True
           sys.exit(1 if failed else 0)
       - name: Check native SDK and lint
         if: ${{ !cancelled() && runner.os != 'Linux' }}
@@ -208,6 +235,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo "REQUIRE_SANDBOX=1" >> "$GITHUB_ENV"
           echo "WERK_WORKER_BWRAP=/usr/bin/bwrap" >> "$GITHUB_ENV"
+          echo "XDG_STATE_HOME=$RUNNER_TEMP/ww-state" >> "$GITHUB_ENV"
       - name: Lint and test with real Linux sandbox
         if: runner.os == 'Linux'
         run: |
@@ -231,7 +259,7 @@ jobs:
           test -S "/run/user/$uid/bus"
           export XDG_RUNTIME_DIR="/run/user/$uid"
           cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
-          cargo nextest run --locked --test linux_process_tree --no-fail-fast
+          cargo nextest run --locked --test linux_process_tree --no-fail-fast --test-threads=1
           # The gate, listener and seccomp tests are library unit tests that skip without
           # REQUIRE_LINUX_TREE; run them here as well.
           cargo nextest run --locked --lib --no-fail-fast -E 'test(/linux_tree|linux_netns|linux_seccomp/)'
@@ -278,6 +306,17 @@ jobs:
           /tmp/worker-install/bin/werk-worker profiles inspect coding-basic
           /tmp/worker-install/bin/werk-worker skills inspect ticket-drafting
           /tmp/worker-install/bin/ww --store /tmp/worker-short.sqlite run --demo "short command smoke"
+      - name: Check that no test used the review store of the runner
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          # Second layer (design 16.4): every real-sandbox test injects its own store, so the
+          # job-private state home must still hold no file.
+          store="$XDG_STATE_HOME/werk-worker/sandbox-review"
+          if [ -d "$store" ] && [ -n "$(find "$store" -type f -print -quit)" ]; then
+            echo "A test wrote into the review store of the runner:" >&2
+            find "$store" -type f >&2
+            exit 1
+          fi
 
   windows_process_tree:
     # Full native acceptance of the Windows process-tree profile. It needs Windows 11 x64, an

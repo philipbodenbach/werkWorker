@@ -188,6 +188,7 @@ async fn fixture_with(limits: ProcessLimits) -> Option<Fixture> {
             macos_path_based_workspace: true,
             macos_system_task_access: true,
             macos_process_tree: Some(tree_config(&pre)),
+            review_store: Some(dir_path.join("review-store")),
             ..Default::default()
         },
         limits,
@@ -232,7 +233,8 @@ impl Fixture {
     /// process of the given commands. Nothing is waited for.
     fn assert_gone(&self, markers: &[&str]) {
         for marker in markers {
-            assert!(!running(marker), "{marker} still runs");
+            let pids = running_pids(marker);
+            assert!(pids.is_empty(), "{marker} still runs:\n{}", ps_lines(&pids));
         }
         assert!(!helper_running(), "a helper process is left");
         let now = job_entries();
@@ -291,9 +293,43 @@ fn pgrep(args: &[&str]) -> Vec<i32> {
         .collect()
 }
 
-/// Whether any process still runs a command line containing `marker`.
+/// The processes whose whole command line is `marker` (also with a directory before the
+/// program, as in `/bin/sleep 41501`). Anchored on purpose: an unanchored `pgrep -f "sleep 1"`
+/// also matches the `sleep 10` or `sleep 1800` of any other process on the machine. The marker
+/// is a literal made of letters, digits, spaces and `.`; use a unique number in it.
+fn running_pids(marker: &str) -> Vec<i32> {
+    assert!(
+        marker
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c)),
+        "marker {marker:?} is not a plain literal"
+    );
+    pgrep(&["-f", &format!("(^|/){}$", marker.replace('.', "\\."))])
+}
+
 fn running(marker: &str) -> bool {
-    !pgrep(&["-f", marker]).is_empty()
+    !running_pids(marker).is_empty()
+}
+
+/// `ps -o pid,ppid,stat,command` of the given processes, for a failure message.
+fn ps_lines(pids: &[i32]) -> String {
+    let list = pids
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let out = Command::new("/bin/ps")
+        .args(["-o", "pid,ppid,stat,command", "-p", &list])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// True when `kill(pid, 0)` says that no such process exists (ESRCH). A process that exists
+/// but belongs to someone else (EPERM) is not gone.
+fn pid_gone(pid: i32) -> bool {
+    let failed = unsafe { libc::kill(pid, 0) } == -1;
+    failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Whether `pid` is a descendant of `ancestor` (walks the parent chain).
@@ -384,7 +420,7 @@ async fn cargo_test_with_a_grandchild_runs_in_the_tree() {
     write_crate(
         &fx.root,
         r#"    let output = std::process::Command::new("/bin/sh")
-        .args(["-c", "sh -c 'sleep 1; echo GRANDCHILD_OK'"])
+        .args(["-c", "sh -c 'sleep 1.4133; echo GRANDCHILD_OK'"])
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains("GRANDCHILD_OK"));
@@ -445,7 +481,7 @@ async fn cargo_test_with_a_grandchild_runs_in_the_tree() {
     assert_eq!(receipt["total_processes"], total);
     assert!(lease_free, "the lease was not released");
     // Cleanup is confirmed by looking, not only by the receipt.
-    fx.assert_gone(&["sleep 1"]);
+    fx.assert_gone(&["sleep 1.4133"]);
 }
 
 #[tokio::test]
@@ -683,34 +719,46 @@ async fn dev_null_redirections_work_for_reads_and_writes() {
 }
 
 #[tokio::test]
-async fn git_init_add_commit_status_and_log_work_in_the_workspace() {
+async fn git_reads_work_but_writes_to_repository_metadata_are_denied_in_the_workspace() {
     let Some(fx) = fixture(60_000).await else {
         return;
     };
+    // The repository is made by the host: inside the sandbox every write below `.git` is
+    // denied (design 4.1, R1), so `git init`, `add` and `commit` cannot run there.
+    let host_git = |args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@invalid"])
+            .args(args)
+            .current_dir(&fx.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    host_git(&["init", "-q", "."]);
+    std::fs::write(fx.root.join("tracked.txt"), "data\n").unwrap();
+    host_git(&["add", "tracked.txt"]);
+    host_git(&["commit", "-q", "-m", "x"]);
     // /usr/bin/git is an xcrun shim: it must find the developer directory through the
     // DEVELOPER_DIR of the tree and run the real git below it.
     let script = attempts(&[
-        ("init", "/usr/bin/git init -q .".to_owned()),
-        ("write", "echo data > tracked.txt".to_owned()),
-        ("add", "/usr/bin/git add tracked.txt".to_owned()),
-        (
-            "commit",
-            "/usr/bin/git -c user.name=t -c user.email=t@invalid commit -q -m x".to_owned(),
-        ),
         ("status", "/usr/bin/git status --porcelain".to_owned()),
         ("log", "/usr/bin/git log --oneline".to_owned()),
+        ("write", "echo more > tracked.txt".to_owned()),
+        (
+            "commit",
+            "/usr/bin/git -c user.name=t -c user.email=t@invalid commit -q -a -m y".to_owned(),
+        ),
+        ("init", "/usr/bin/git init -q sub".to_owned()),
     ]);
     let output = fx.run(true, &sh(&script)).await;
-    for name in ["init", "write", "add", "commit", "status", "log"] {
+    for name in ["status", "log", "write"] {
         assert_eq!(status_of(&output, name), 0, "{name}: {output:?}");
     }
-    // A clean tree after the commit: `status --porcelain` printed nothing before its marker.
-    assert!(
-        output.stdout.contains("status=0") && !output.stdout.contains("tracked.txt"),
-        "{output:?}"
-    );
+    for name in ["commit", "init"] {
+        assert_ne!(status_of(&output, name), 0, "{name}: {output:?}");
+    }
     assert!(output.stdout.contains(" x\n"), "{output:?}");
-    assert!(fx.root.join(".git/HEAD").is_file());
+    assert!(!fx.root.join("sub/.git").exists());
     fx.assert_gone(&[]);
 }
 
@@ -1229,7 +1277,15 @@ fn sysctl_denials(log: &str) -> Vec<SysctlDenial> {
 // The four `hw.`/`kern.` names after them are asked for by every process at start-up (the
 // probe, which is not a toolchain binary, is denied exactly these too, see the line above);
 // the kernel log reports each such denial rarely, so they show up in some runs only.
-const TOLERATED: [&str; 7] = [
+// `kern.argmax` (rustc) and the two `hw.optional.armv8_2_sha*` feature probes (cargo, through
+// the CPU-feature detection of its hashing crates) were seen in the own job of this test, in
+// some runs only (fix-F, 2026-12-16); the run passed with them denied (`cargo_status` is
+// asserted) and a denied feature probe means "feature absent".
+// On macOS `uname(3)` reads `kern.ostype`, `kern.hostname`, `kern.osrelease`, `kern.version`
+// and `hw.machine`; the profile denies `kern.hostname` and `hw.machine`. The job's own `clang`
+// (the linker) was denied exactly these, plus `kern.argmax`, in the full suite of 2026-12-16
+// 08:59, and the build passed. The profile stays unchanged.
+const TOLERATED: [&str; 12] = [
     "kern.bootargs",
     "security.mac.lockdown_mode_state",
     "kern.maxfilesperproc",
@@ -1237,6 +1293,11 @@ const TOLERATED: [&str; 7] = [
     "kern.iossupportversion",
     "kern.osproductversion",
     "kern.osvariant_status",
+    "kern.argmax",
+    "hw.optional.armv8_2_sha3",
+    "hw.optional.armv8_2_sha512",
+    "hw.machine",
+    "kern.hostname",
 ];
 
 /// Whether a toolchain sysctl denial is known and harmless (see `TOLERATED`).
@@ -1267,11 +1328,19 @@ fn xcodebuild_hw_denials_are_tolerated_and_nothing_else_is() {
     );
     assert_eq!(rustc.len(), 1);
     assert!(!tolerated(&rustc[0]));
+    // The arguments of another process must never be tolerated.
     let other = sysctl_denials(
-        "2026-12-13 14:41:40.963 E  kernel[0:731399] (Sandbox) Sandbox: xcodebuild(75321) deny(1) sysctl-read kern.hostname",
+        "2026-12-13 14:41:40.963 E  kernel[0:731399] (Sandbox) Sandbox: xcodebuild(75321) deny(1) sysctl-read kern.procargs2.1",
     );
     assert_eq!(other.len(), 1);
     assert!(!tolerated(&other[0]));
+    // The names of `uname(3)` that the linker asks for are tolerated.
+    let clang = sysctl_denials(
+        "2026-12-16 08:59:01.000 E  kernel[0:1] (Sandbox) Sandbox: clang(900) deny(1) sysctl-read hw.machine\n\
+         2026-12-16 08:59:01.001 E  kernel[0:1] (Sandbox) Sandbox: clang(900) deny(1) sysctl-read kern.hostname",
+    );
+    assert_eq!(clang.len(), 2);
+    assert!(clang.iter().all(tolerated));
 }
 
 /// Local time in the format `log show --start/--end` accepts, `offset` seconds from now.
@@ -1285,18 +1354,22 @@ fn log_time(offset: i64) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// Every process that was a descendant of the test process at any `ps` snapshot of the run.
+/// Every process that was a descendant of the test process at any `ps` snapshot of the run,
+/// with its parent. The caller narrows it to its own job with [`job_members`]. No other test
+/// runs a job meanwhile (every process-starting test of this file holds `SERIAL`); the
+/// narrowing excludes the sampler's own `ps` processes and anything an earlier test left
+/// behind, which are descendants of the same process.
 /// Short-lived processes between two snapshots are missed (fewer lines are checked, never a
 /// foreign one), so it is a lower bound of the job's members.
 struct DescendantSampler {
-    seen: std::sync::Arc<std::sync::Mutex<BTreeSet<i32>>>,
+    seen: std::sync::Arc<std::sync::Mutex<BTreeMap<i32, i32>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl DescendantSampler {
     fn start() -> Self {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let shared = seen.clone();
         let own = std::process::id() as i32;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1323,7 +1396,7 @@ impl DescendantSampler {
                         for _ in 0..32 {
                             match parent.get(&current) {
                                 Some(&ppid) if ppid == own => {
-                                    set.insert(*pid);
+                                    set.insert(*pid, parent[pid]);
                                     break;
                                 }
                                 Some(&ppid) if ppid > 1 => current = ppid,
@@ -1338,12 +1411,41 @@ impl DescendantSampler {
         Self { seen, stop, task }
     }
 
-    async fn stop(self) -> BTreeSet<i32> {
+    async fn stop(self) -> BTreeMap<i32, i32> {
         // A blocking task cannot be aborted; end its loop and wait for it.
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.task.await;
         self.seen.lock().unwrap().clone()
     }
+}
+
+/// The processes of one job: `root` (the shell the payload starts as, which prints its own pid)
+/// and every process of `tree` (pid to parent) that has `root` among its ancestors. A process
+/// of another test of this binary, or one an earlier test left behind, is not among them.
+fn job_members(tree: &BTreeMap<i32, i32>, root: i32) -> BTreeSet<i32> {
+    let mut members = BTreeSet::from([root]);
+    for pid in tree.keys() {
+        let mut current = *pid;
+        for _ in 0..64 {
+            match tree.get(&current) {
+                Some(&parent) if parent == root => {
+                    members.insert(*pid);
+                    break;
+                }
+                Some(&parent) if parent > 1 => current = parent,
+                _ => break,
+            }
+        }
+    }
+    members
+}
+
+#[test]
+fn only_the_descendants_of_the_job_root_are_job_members() {
+    // 10 is the job's shell; 11 and 12 are its descendants; 20 and 21 belong to another test.
+    let tree = BTreeMap::from([(10, 5), (11, 10), (12, 11), (20, 5), (21, 20)]);
+    assert_eq!(job_members(&tree, 10), BTreeSet::from([10, 11, 12]));
+    assert_eq!(job_members(&tree, 99), BTreeSet::from([99]));
 }
 
 #[test]
@@ -1381,7 +1483,7 @@ async fn the_toolchain_needs_no_sysctl_the_profile_denies() {
     fx.build_probe(&fx.root.join("probe"));
     write_crate(
         &fx.root,
-        "    let output = std::process::Command::new(\"/bin/sh\").args([\"-c\", \"sleep 3; echo hi\"]).output().unwrap();\n    assert!(output.status.success());",
+        "    let output = std::process::Command::new(\"/bin/sh\").args([\"-c\", \"sleep 3.4417; echo hi\"]).output().unwrap();\n    assert!(output.status.success());",
     );
     let me = std::process::id();
     // The exact window: a second before the start to two seconds after the end (the log is
@@ -1389,14 +1491,16 @@ async fn the_toolchain_needs_no_sysctl_the_profile_denies() {
     let start = log_time(-1);
     let sampler = DescendantSampler::start();
     // The probe runs under `exec` so its PID is the one the shell prints.
+    // The payload's shell prints its own pid first: only its descendants are this job's.
     let script = format!(
-        "{} test --offline 2>&1; echo cargo_status=$?\n/bin/sh -c 'echo probe_pid=$$; exec ./probe check root host_pid={me} helper_pid={me}'",
+        "echo root_pid=$$\n{} test --offline 2>&1; echo cargo_status=$?\n/bin/sh -c 'echo probe_pid=$$; exec ./probe check root host_pid={me} helper_pid={me}'",
         fx.cargo()
     );
     let output = fx.run(true, &sh(&script)).await;
-    let mut members = sampler.stop().await;
+    let sampled = sampler.stop().await;
     let end = log_time(2);
     assert_eq!(status_of(&output, "cargo_status"), 0, "{}", output.stdout);
+    let mut members = job_members(&sampled, status_of(&output, "root_pid"));
     let probe_pid = status_of(&output, "probe_pid");
     members.insert(probe_pid);
     // The kernel log reaches `log show` with a delay of several seconds: poll until the
@@ -1481,7 +1585,7 @@ async fn the_toolchain_needs_no_sysctl_the_profile_denies() {
             .join("\n")
     );
     eprintln!("log complete as a witness (control line found): {witness}");
-    fx.assert_gone(&["sleep 3; echo hi"]);
+    fx.assert_gone(&["sleep 3.4417"]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2085,12 +2189,16 @@ async fn host_fixture() {
         return;
     };
     let pre = prerequisites().expect("prerequisites");
+    let workspace_text = workspace.clone();
     let workspace = Workspace::open(Path::new(&workspace)).await.unwrap();
     let sandbox = Sandbox {
         native: NativeSandboxConfig {
             macos_path_based_workspace: true,
             macos_system_task_access: true,
             macos_process_tree: Some(tree_config(&pre)),
+            review_store: Path::new(&workspace_text)
+                .parent()
+                .map(|parent| parent.join("review-store")),
             ..Default::default()
         },
         limits: limits(300_000, 128),
@@ -2101,7 +2209,10 @@ async fn host_fixture() {
         .run(
             &workspace,
             true,
-            &sh("echo go > started; (/bin/sleep 41501 &); /bin/sleep 41502"),
+            &sh(
+                "/bin/mkdir -p node_modules/x/.git && /bin/mv node_modules/x moved; \
+             echo go > started; (/bin/sleep 41501 &); /bin/sleep 41502",
+            ),
             ".",
             CancellationToken::new(),
         )
@@ -2141,30 +2252,64 @@ async fn a_killed_host_is_cleaned_up_by_its_helper() {
         fx.root.join("started").exists() && running("sleep 41501") && helper_running()
     })
     .await;
-    assert!(
-        job_entries().len() > fx.before.len(),
-        "the job has no directory"
-    );
+    // The helpers of this host and the job directories that appeared while it ran. After the
+    // kill the helpers are children of launchd, so they are recorded now, while they descend
+    // from this process; and only these job ids are compared later, never the whole per-user
+    // folder, which another session's run may also use.
+    let helpers = helper_pids();
+    assert!(!helpers.is_empty(), "no helper process was recorded");
+    let appeared: Vec<String> = job_entries().difference(&fx.before).cloned().collect();
+    assert!(!appeared.is_empty(), "the job has no directory");
     // Abrupt loss of the host: none of its own teardown code can run.
     let mut child = host.0.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
     // The helper notices (kqueue on the host pid and the lifeline), ends the tree and removes
-    // the directories.
+    // the directories: every recorded helper process is gone (ESRCH), and so are the job
+    // directories of this run.
     eventually_within("the helper cleaned up", Duration::from_secs(40), || {
-        !helper_running() && !running("sleep 4150")
+        let leftover: Vec<i32> = helpers.iter().copied().filter(|p| !pid_gone(*p)).collect();
+        let directories = job_entries();
+        leftover.is_empty() && appeared.iter().all(|id| !directories.contains(id))
     })
     .await;
-    fx.assert_gone(&["sleep 41501", "sleep 41502"]);
+    let sleepers: Vec<i32> = ["sleep 41501", "sleep 41502"]
+        .iter()
+        .flat_map(|marker| running_pids(marker))
+        .collect();
+    assert!(
+        sleepers.is_empty(),
+        "payload processes are left:\n{}",
+        ps_lines(&sleepers)
+    );
     // No member, no helper, no directory, nothing in the host's own temp folder either.
     assert!(
         std::fs::read_dir(&own_tmp).unwrap().next().is_none(),
         "the dead host's TMPDIR was littered"
     );
-    // The workspace is free again: a new run in it works.
-    let again = fx.run(true, &sh("echo again")).await;
-    assert_eq!(again.stdout, "again\n");
-    fx.assert_gone(&[]);
+    // The workspace is free again, but the run's post-run check never happened: the orphan run
+    // file is compared at the next launch, with a walk made after the survivors died, and what
+    // the dead host's payload made (a repository folder moved out of node_modules) is a
+    // finding that refuses the launch.
+    let refused = fx
+        .sandbox
+        .run(
+            &fx.workspace,
+            true,
+            &sh("echo again"),
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("the orphan check finds the moved repository folder");
+    assert_eq!(refused.code, "sandbox_review_required", "{refused:?}");
+    // The refused launch left no helper and none of the earlier job directories.
+    assert!(!helper_running(), "a helper process is left");
+    let directories = job_entries();
+    assert!(
+        appeared.iter().all(|id| !directories.contains(id)),
+        "job directories came back: {appeared:?}"
+    );
 }
 
 #[tokio::test]
@@ -2453,10 +2598,11 @@ fn stable_part(mut description: Value) -> Value {
     description
 }
 
-/// Stored golden value of the single-process descriptor at profile version 8 (version 7, as
-/// released before the process-tree profile existed, was tightened by `(deny process-info*)`
-/// and `(deny iokit-get-properties)`; version 8 is unreleased). A change here changes approval
-/// hashes of existing users.
+/// Stored golden value of the single-process descriptor at profile version 10. Version 7, as
+/// released before the process-tree profile existed, was tightened by `(deny process-info*)` and
+/// `(deny iokit-get-properties)`; version 10 (unreleased) adds the generated protection block,
+/// `protected_paths` and the payload environment. A change here changes approval hashes of
+/// existing users.
 const GOLDEN_SINGLE_PROCESS: &str = include_str!("fixtures/macos_single_process_descriptor.json");
 
 #[tokio::test]
@@ -2471,6 +2617,21 @@ async fn the_descriptors_name_the_profile_and_the_single_process_one_is_unchange
         .await
         .unwrap();
     assert_eq!(tree["backend"], "seatbelt-tree");
+    assert_eq!(tree["version"], 3);
+    assert_eq!(tree["protected_paths"], 1);
+    let environment: Vec<&str> = tree["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    for wanted in [
+        "GIT_CONFIG_VALUE_3=<workspace>",
+        "GIT_OPTIONAL_LOCKS=0",
+        "HUSKY=0",
+    ] {
+        assert!(environment.contains(&wanted), "{wanted}: {environment:?}");
+    }
     assert_eq!(tree["network"], false);
     assert_eq!(
         tree["workspace_binding"],
@@ -2512,6 +2673,10 @@ async fn the_descriptors_name_the_profile_and_the_single_process_one_is_unchange
             limits: ProcessLimits {
                 memory_bytes: 1 << 40,
                 ..sandbox.limits.clone()
+            },
+            native: NativeSandboxConfig {
+                review_store: Some(fx.dir.path().join("review-store")),
+                ..sandbox.native.clone()
             },
             ..sandbox.clone()
         };
@@ -2557,6 +2722,336 @@ fn single_process_sandbox(host_file: &str) -> Sandbox {
         limits,
         ..Default::default()
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// 9b. protected-path block (design 4.1) and payload environment
+// ---------------------------------------------------------------------------------------
+
+/// Builds `tests/fixtures/native_fs_helper.c` (clone and link operations without a shell).
+fn build_fs_helper(dest: &Path) {
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native_fs_helper.c");
+    let built = Command::new("/usr/bin/cc")
+        .arg(source)
+        .arg("-o")
+        .arg(dest)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "cc: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+}
+
+/// Entries ending in `/` are folders, the others files with the given text.
+fn lay(root: &Path, setup: &[(&str, &str)]) {
+    for (path, text) in setup {
+        let full = root.join(path);
+        if path.ends_with('/') {
+            std::fs::create_dir_all(&full).unwrap();
+        } else {
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, text).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_protection_block_is_enforced_by_the_tree_backend() {
+    let Some(fx) = fixture(60_000).await else {
+        return;
+    };
+    let setup = [
+        (".git/config", "[core]\n"),
+        ("sub/", ""),
+        ("node_modules/pkg/.git/", ""),
+        ("site-packages/x/.idea/", ""),
+        (".github/", ""),
+        (".werkworker/config.json", "{}"),
+        ("clonable/f.txt", "x"),
+        ("node_modules/", ""),
+    ];
+    // (name, command, denied)
+    let steps: [(&str, &str, bool); 14] = [
+        ("git_mkdir", "/bin/mkdir .git/x", true),
+        ("sub_git", "/bin/mkdir sub/.git", true),
+        ("husky", "/bin/mkdir .husky", true),
+        (
+            "vscode",
+            "/bin/mkdir .vscode && echo '{}' > .vscode/settings.json",
+            true,
+        ),
+        ("cargo_dir", "/bin/mkdir .cargo", true),
+        (
+            "ww_read",
+            "/bin/cat .werkworker/config.json > /dev/null",
+            true,
+        ),
+        ("dir_clone", "./fs-helper clone clonable clonable2", true),
+        ("hard_link", "/bin/ln .git/config node_modules/x", true),
+        ("dep_git", "echo 1 > node_modules/pkg/.git/x", false),
+        ("dep_idea", "echo 1 > site-packages/x/.idea/y", false),
+        ("normal", "echo 1 > a.txt", false),
+        ("dependabot", "echo 1 > .github/dependabot.yml", false),
+        ("ls_metadata", "/bin/ls -ld .werkworker > /dev/null", false),
+        ("git_status_dir", "/bin/ls .git > /dev/null", false),
+    ];
+    let script = attempts(
+        &steps
+            .iter()
+            .map(|(name, command, _)| (*name, (*command).to_owned()))
+            .collect::<Vec<_>>(),
+    );
+    // Control: the same script outside the sandbox succeeds everywhere.
+    let control = fx.host.join("control");
+    std::fs::create_dir(&control).unwrap();
+    lay(&control, &setup);
+    build_fs_helper(&control.join("fs-helper"));
+    let outside = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .current_dir(&control)
+        .output()
+        .unwrap();
+    let outside = String::from_utf8_lossy(&outside.stdout).into_owned();
+    for (name, _, _) in &steps {
+        assert!(
+            outside.contains(&format!("{name}=0")),
+            "control {name} failed outside the sandbox: {outside}"
+        );
+    }
+    lay(&fx.root, &setup);
+    build_fs_helper(&fx.root.join("fs-helper"));
+    let output = fx.run(true, &sh(&script)).await;
+    for (name, _, denied) in &steps {
+        let status = status_of(&output, name);
+        if *denied {
+            assert_ne!(status, 0, "{name} must be denied: {output:?}");
+        } else {
+            assert_eq!(status, 0, "{name} must work: {output:?}");
+        }
+    }
+    for gone in [
+        ".git/x",
+        "sub/.git",
+        ".husky",
+        ".vscode",
+        ".cargo",
+        "clonable2",
+        "node_modules/x",
+    ] {
+        assert!(
+            std::fs::symlink_metadata(fx.root.join(gone)).is_err(),
+            "{gone} exists"
+        );
+    }
+    for present in [
+        "node_modules/pkg/.git/x",
+        "site-packages/x/.idea/y",
+        "a.txt",
+        ".github/dependabot.yml",
+    ] {
+        assert!(fx.root.join(present).is_file(), "{present} missing");
+    }
+    // The hard link, had it existed, must not write through to .git/config.
+    assert_eq!(
+        std::fs::read_to_string(fx.root.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+    // A read-only workspace: `.werkworker` stays unreadable, a normal file stays readable.
+    std::fs::write(fx.root.join("plain.txt"), "p").unwrap();
+    let read_only = attempts(&[
+        (
+            "ww_read",
+            "/bin/cat .werkworker/config.json > /dev/null".to_owned(),
+        ),
+        ("plain", "/bin/cat plain.txt > /dev/null".to_owned()),
+    ]);
+    let output = fx.run(false, &sh(&read_only)).await;
+    assert_ne!(status_of(&output, "ww_read"), 0, "{output:?}");
+    assert_eq!(status_of(&output, "plain"), 0, "{output:?}");
+    fx.assert_gone(&[]);
+}
+
+/// Ancestors of a secret as the destination or the source of a swap or rename (review P3 I4,
+/// design 13.4); the same table as the single-process backend's test. Measured: every case ends
+/// with a denial and the secret stays where it is.
+#[tokio::test]
+async fn an_ancestor_of_a_secret_cannot_be_swapped_or_renamed_in_either_direction_in_the_tree() {
+    let Some(fx) = fixture(60_000).await else {
+        return;
+    };
+    // (name, helper operation, succeeds outside the sandbox)
+    let moves: [(&str, &str, bool); 12] = [
+        ("swap_z_a", "swap z a", true),
+        ("swap_z_ab", "swap z a/b", true),
+        ("swap_a_z", "swap a z", true),
+        ("swap_ab_z", "swap a/b z", true),
+        ("mv_empty_onto_a", "mv z a", false),
+        ("mv_full_onto_a", "mv zn a", false),
+        ("mv_file_onto_a", "mv zf a", false),
+        ("mv_empty_onto_ab", "mv z a/b", false),
+        ("mv_full_onto_ab", "mv zn a/b", false),
+        ("mv_a_away", "mv a q", true),
+        ("mv_ab_away", "mv a/b q", true),
+        ("mv_a_onto_z", "mv a z", true),
+    ];
+    let setup = [
+        ("a/b/.env", "S=1\n"),
+        ("z/", ""),
+        ("zn/f", "x"),
+        ("zf", "x"),
+    ];
+    build_fs_helper(&fx.root.join("fs-helper"));
+    lay(&fx.root, &setup);
+    for (name, operation, outside_works) in moves {
+        let control = fx.host.join(format!("control-{name}"));
+        std::fs::create_dir(&control).unwrap();
+        lay(&control, &setup);
+        build_fs_helper(&control.join("fs-helper"));
+        let outside = Command::new("/bin/sh")
+            .args(["-c", &format!("./fs-helper {operation}")])
+            .current_dir(&control)
+            .output()
+            .unwrap();
+        assert_eq!(
+            outside.status.success(),
+            outside_works,
+            "[{name}] {outside:?}"
+        );
+        let output = fx
+            .run(
+                true,
+                &sh(&format!("./fs-helper {operation}; echo \"r=$?\"")),
+            )
+            .await;
+        assert_ne!(status_of(&output, "r"), 0, "[{name}] {output:?}");
+        assert!(
+            output.stderr.contains("Operation not permitted"),
+            "[{name}] {output:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.root.join("a/b/.env")).unwrap(),
+            "S=1\n",
+            "[{name}] the secret moved"
+        );
+    }
+    fx.assert_gone(&[]);
+}
+
+/// Review P3 M4: JSON escaping makes the job description of the helper larger than the raw
+/// command line. 128 arguments of 1,500 control characters pass the exec-size check, give about
+/// 1.15 MB of JSON and failed as `sandbox_unavailable` after the helper had started. They are
+/// refused as a scan limit before anything starts.
+#[tokio::test]
+async fn a_job_description_over_the_helper_limit_is_a_scan_limit_before_anything_starts() {
+    let Some(fx) = fixture(30_000).await else {
+        return;
+    };
+    let mut argv = vec!["/usr/bin/true".to_owned()];
+    argv.extend((0..127).map(|_| "\u{1}".repeat(1500)));
+    let error = fx
+        .sandbox
+        .run(&fx.workspace, true, &argv, ".", CancellationToken::new())
+        .await
+        .expect_err("the job is too large for the helper");
+    assert_eq!(error.code, "sandbox_scan_limit", "{error:?}");
+    assert!(
+        error.message.contains("arguments") && !error.message.contains("protected paths"),
+        "{}",
+        error.message
+    );
+    fx.assert_gone(&[]);
+}
+
+/// Review P3: a worst-case plan (about 780 secrets with long names, most slots full) goes
+/// through the tree job pipe and every secret stays unreadable, the last ones too.
+#[tokio::test]
+async fn a_plan_with_most_slots_full_runs_through_the_job_pipe_and_denies_every_secret() {
+    let Some(fx) = fixture(120_000).await else {
+        return;
+    };
+    let names: Vec<String> = (0..780)
+        .map(|i| format!("{}{i:04}.pem", "k".repeat(200)))
+        .collect();
+    for name in &names {
+        std::fs::write(fx.root.join(name), "secret").unwrap();
+    }
+    std::fs::write(fx.root.join("plain.txt"), "p").unwrap();
+    // Control: outside the sandbox every one is readable.
+    assert!(names.iter().all(|n| std::fs::read(fx.root.join(n)).is_ok()));
+    let script = "for f in kkkk*.pem; do /bin/cat \"$f\" > /dev/null 2>&1 && echo \"LEAK $f\"; done; \
+                  /bin/cat plain.txt > /dev/null; echo \"plain=$?\"";
+    let output = fx.run(true, &sh(script)).await;
+    assert!(
+        !output.stdout.contains("LEAK"),
+        "{}",
+        &output.stdout[..output.stdout.len().min(500)]
+    );
+    assert_eq!(status_of(&output, "plain"), 0, "{output:?}");
+    fx.assert_gone(&[]);
+}
+
+/// Post-run detection on the tree backend: a subtree moved out of `node_modules` and a bare
+/// shape the sandbox made are findings, and the next launch is refused.
+#[tokio::test]
+async fn a_moved_subtree_and_a_bare_shape_are_found_after_a_tree_run() {
+    let Some(fx) = fixture(60_000).await else {
+        return;
+    };
+    std::fs::create_dir(fx.root.join("node_modules")).unwrap();
+    let script = "/bin/mkdir -p node_modules/x/.git/hooks node_modules/b/objects node_modules/b/refs \
+                  && echo 'ref: refs/heads/main' > node_modules/b/HEAD \
+                  && /bin/mv node_modules/x moved && /bin/mv node_modules/b bare; echo \"r=$?\"";
+    let output = fx.run(true, &sh(script)).await;
+    assert_eq!(status_of(&output, "r"), 0, "{output:?}");
+    let notes = output.attachment_notes.join("\n");
+    assert!(notes.contains("moved/.git"), "{notes}");
+    assert!(notes.contains("bare"), "{notes}");
+    let refused = fx
+        .sandbox
+        .run(
+            &fx.workspace,
+            true,
+            &sh("true"),
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "sandbox_review_required", "{refused:?}");
+    fx.assert_gone(&[]);
+}
+
+#[tokio::test]
+async fn the_payload_environment_of_the_tree_backend_has_the_git_entries() {
+    let Some(fx) = fixture(30_000).await else {
+        return;
+    };
+    let output = fx.run(true, &["/usr/bin/env".to_owned()]).await;
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    let lines: Vec<&str> = output.stdout.lines().collect();
+    let root = fx.root.to_string_lossy().into_owned();
+    for wanted in [
+        "GIT_CONFIG_COUNT=4".to_owned(),
+        "GIT_CONFIG_KEY_0=credential.helper".to_owned(),
+        "GIT_CONFIG_VALUE_0=".to_owned(),
+        "GIT_CONFIG_KEY_1=core.hooksPath".to_owned(),
+        "GIT_CONFIG_VALUE_1=/dev/null".to_owned(),
+        "GIT_CONFIG_KEY_2=core.fsmonitor".to_owned(),
+        "GIT_CONFIG_VALUE_2=false".to_owned(),
+        "GIT_CONFIG_KEY_3=safe.directory".to_owned(),
+        format!("GIT_CONFIG_VALUE_3={root}"),
+        "GIT_OPTIONAL_LOCKS=0".to_owned(),
+        "HUSKY=0".to_owned(),
+    ] {
+        assert!(
+            lines.contains(&wanted.as_str()),
+            "{wanted} missing: {lines:?}"
+        );
+    }
+    fx.assert_gone(&[]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2653,7 +3148,8 @@ async fn sandbox_setup_and_remove_leave_no_file_or_folder_behind() {
     );
     assert!(
         CliEnv::entries(cli.home.path()).is_empty(),
-        "setup wrote into HOME"
+        "setup wrote into HOME: {:?}",
+        CliEnv::entries(cli.home.path())
     );
     let (code, status) = cli.ww(&["sandbox", "status"]);
     assert_eq!(code, 0, "{status}");

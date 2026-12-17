@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+#[path = "support/platform.rs"]
+mod platform;
 use werk_worker::{
     net_proxy::Allowlist,
     runtime::{
@@ -89,6 +92,7 @@ async fn fixture(timeout_ms: u64) -> Fixture {
                 developer_dir: output_of("/usr/bin/xcode-select", &["-p"]),
                 supervisor: Some(PathBuf::from(HELPER)),
             }),
+            review_store: Some(dir.path().join("review-store")),
             ..Default::default()
         },
         limits: werk_worker::runtime::ProcessLimits {
@@ -112,7 +116,8 @@ impl Fixture {
     /// process of the given commands. Nothing is waited for.
     fn assert_gone(&self, markers: &[&str]) {
         for marker in markers {
-            assert!(!running(marker), "{marker} still runs");
+            let pids = running_pids(marker);
+            assert!(pids.is_empty(), "{marker} still runs:\n{}", ps_lines(&pids));
         }
         assert!(!helper_running(), "a helper process is left");
         let now = job_entries();
@@ -125,14 +130,44 @@ fn sh(script: &str) -> Vec<String> {
     ["/bin/sh", "-c", script].map(String::from).to_vec()
 }
 
-/// Whether any process still runs a command line containing `marker`.
-fn running(marker: &str) -> bool {
-    Command::new("/usr/bin/pgrep")
-        .args(["-f", marker])
+/// The processes whose whole command line is `marker` (also with a directory before the
+/// program, as in `/bin/sleep 31901`). Anchored on purpose: an unanchored `pgrep -f "sleep 1"`
+/// also matches the `sleep 10` or `sleep 1800` of any other process on the machine. The marker
+/// is a literal made of letters, digits, spaces and `.`; use a unique number in it.
+fn running_pids(marker: &str) -> Vec<i32> {
+    assert!(
+        marker
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c)),
+        "marker {marker:?} is not a plain literal"
+    );
+    let pattern = format!("(^|/){}$", marker.replace('.', "\\."));
+    let out = Command::new("/usr/bin/pgrep")
+        .args(["-f", &pattern])
         .output()
-        .unwrap()
-        .status
-        .success()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect()
+}
+
+fn running(marker: &str) -> bool {
+    !running_pids(marker).is_empty()
+}
+
+/// `ps -o pid,ppid,stat,command` of the given processes, for a failure message.
+fn ps_lines(pids: &[i32]) -> String {
+    let list = pids
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let out = Command::new("/bin/ps")
+        .args(["-o", "pid,ppid,stat,command", "-p", &list])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// Whether `pid` is a descendant of `ancestor` (walks the parent chain).
@@ -456,14 +491,14 @@ async fn a_truly_detached_descendant_is_killed_by_the_fingerprint_scan() {
         &fx.sandbox,
         &fx.workspace,
         true,
-        &sh("./probe 31912; sleep 60"),
+        &sh("./probe 31912; sleep 60.3141"),
         cancel,
     )
     .await;
     assert!(ok(result).cancelled);
     assert!(was_running.load(Ordering::SeqCst));
     assert!(lease_free);
-    fx.assert_gone(&[marker, "sleep 60"]);
+    fx.assert_gone(&[marker, "sleep 60.3141"]);
 }
 
 #[tokio::test]
@@ -481,7 +516,7 @@ async fn a_killed_helper_is_replaced_by_the_host_teardown() {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     };
-    let argv = sh("./probe 31913; echo go > started; sleep 61");
+    let argv = sh("./probe 31913; echo go > started; sleep 61.3142");
     let ((result, lease_free), ()) = tokio::join!(
         run_leased(
             &fx.sandbox,
@@ -496,7 +531,7 @@ async fn a_killed_helper_is_replaced_by_the_host_teardown() {
     assert_ne!(error.code, "cleanup_failed", "{}", error.message);
     // The lease went only after the host's own scans found nothing; right now all is gone.
     assert!(lease_free, "the lease was not released");
-    fx.assert_gone(&[marker, "sleep 61"]);
+    fx.assert_gone(&[marker, "sleep 61.3142"]);
 }
 
 #[tokio::test]
@@ -705,6 +740,8 @@ async fn the_descriptor_and_the_doctor_name_the_tree_backend() {
         .await
         .unwrap();
     assert_eq!(description["backend"], "seatbelt-tree");
+    assert_eq!(description["version"], 3);
+    assert_eq!(description["protected_paths"], 1);
     let report = fx.sandbox.doctor().await.unwrap();
     assert_eq!(
         report["capabilities"]["process"]["available"], true,
@@ -935,4 +972,111 @@ async fn a_workspace_with_stranded_processes_refuses_a_new_run_until_they_are_go
     assert!(stranded.root().exists());
     drop(stranded);
     fx.assert_gone(&[]);
+}
+
+/// Review P3 M3: survivors of a tree run (host and helper lost) still write to the workspace.
+/// A single-process launch of the same workspace is refused too, instead of claiming the
+/// orphan run file and comparing it while they write.
+#[tokio::test]
+async fn a_single_process_launch_is_refused_while_a_tree_run_left_survivors() {
+    use werk_worker::runtime::macos_tree_test_support::StrandedJob;
+    let fx = fixture(30_000).await;
+    let single = Sandbox {
+        native: NativeSandboxConfig {
+            macos_path_based_workspace: true,
+            macos_system_task_access: true,
+            review_store: Some(fx._dir.path().join("single-store")),
+            ..Default::default()
+        },
+        limits: werk_worker::runtime::ProcessLimits {
+            memory_bytes: 1024 * 1024 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut stranded = StrandedJob::start(&fx.root).unwrap();
+    let error = single
+        .run(
+            &fx.workspace,
+            false,
+            &["/usr/bin/true".to_owned()],
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("the workspace is held by stranded processes");
+    assert_eq!(error.code, "cleanup_required", "{error:?}");
+    assert!(!stranded.member_pids().is_empty());
+    stranded.end_members();
+    let again = single
+        .run(
+            &fx.workspace,
+            false,
+            &["/usr/bin/true".to_owned()],
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.exit_code, Some(0), "{again:?}");
+    drop(stranded);
+    fx.assert_gone(&[]);
+}
+
+#[tokio::test]
+async fn a_folder_the_host_makes_during_a_tree_run_blocks_the_next_launch_with_the_hint() {
+    let fx = fixture(30_000).await;
+    let argv = sh("sleep 2");
+    let (output, ()) = tokio::join!(
+        fx.sandbox
+            .run(&fx.workspace, true, &argv, ".", CancellationToken::new()),
+        async {
+            // After the launch has taken its baseline, never after a fixed delay: the first tree
+            // launch of a process hashes the launcher and the toolchain first (about 1 s).
+            platform::wait_for_run_file(&fx._dir.path().join("review-store")).await;
+            std::fs::create_dir(fx.root.join(".vscode")).unwrap();
+        }
+    );
+    let output = ok(output);
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    assert!(
+        output
+            .attachment_notes
+            .iter()
+            .any(|n| n.contains(".vscode")),
+        "{:?}",
+        output.attachment_notes
+    );
+    let refused = fx
+        .sandbox
+        .run(
+            &fx.workspace,
+            true,
+            &sh("echo no"),
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "sandbox_review_required", "{refused:?}");
+    assert!(refused.message.contains("ww sandbox review"));
+    fx.assert_gone(&[]);
+}
+
+#[tokio::test]
+async fn a_secret_of_the_real_plan_is_read_denied_in_the_tree_backend() {
+    let fx = fixture(30_000).await;
+    std::fs::write(fx.root.join(".env"), "K=v\n").unwrap();
+    let output = ok(fx
+        .sandbox
+        .run(
+            &fx.workspace,
+            true,
+            &sh("cat .env; echo rc=$?"),
+            ".",
+            CancellationToken::new(),
+        )
+        .await);
+    assert!(!output.stdout.contains("K=v"), "{output:?}");
+    assert!(!output.stdout.contains("rc=0"), "{output:?}");
 }

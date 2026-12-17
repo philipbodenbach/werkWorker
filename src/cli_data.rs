@@ -115,6 +115,10 @@ pub enum DataKind {
     All,
 }
 
+/// The hint of a listed review finding: its id comes from `ww sandbox review`, and the id form
+/// leads because the sandbox chose the names and a shell can run parts of a name as code.
+const REVIEW_HINT: &str = "Listed only; run `ww sandbox review` to see each finding's id, then `ww sandbox review --accept-id <id>` after you looked at it";
+
 impl DataKind {
     const LISTED: [DataKind; 19] = [
         DataKind::Store,
@@ -205,7 +209,7 @@ impl DataKind {
                 "ww sandbox detach <folder> (detaches; never deletes the folder)"
             }
             DataKind::ReviewFindings => {
-                "ww sandbox review --accept <path> (purge never clears a finding)"
+                "ww sandbox review --accept-id <id> (purge never clears a finding)"
             }
             DataKind::FetchWork => {
                 "ww data purge --kind fetch-work --all (leftovers are also removed after 24 hours)"
@@ -288,6 +292,13 @@ impl Locations {
                 })
                 .flatten(),
         }
+    }
+    /// macOS and Linux: `<state home>/werk-worker/sandbox-review`.
+    #[cfg(unix)]
+    pub(crate) fn review_store_dir(&self) -> Option<PathBuf> {
+        self.state_home
+            .as_ref()
+            .map(|base| base.join("werk-worker").join("sandbox-review"))
     }
     fn store_dir(&self) -> Option<&Path> {
         self.store.as_deref()?.parent()
@@ -1312,6 +1323,7 @@ impl Collector<'_> {
 
     /// Unreviewed findings of sandboxed runs in attached folders (read-only). They block further
     /// runs in that folder; only `ww sandbox review` clears one, so a purge never does.
+    #[cfg(not(unix))]
     fn review_findings(&self) -> KindReport {
         let manifest = self
             .loc
@@ -1340,10 +1352,7 @@ impl Collector<'_> {
                         info.owner,
                         info.folder.display()
                     ))),
-                    protected: Some(
-                        "Listed only; `ww sandbox review --accept <path>` after you looked at it"
-                            .into(),
-                    ),
+                    protected: Some(REVIEW_HINT.into()),
                     members: vec![path.clone()],
                     root: info.folder.clone(),
                     path,
@@ -1356,6 +1365,296 @@ impl Collector<'_> {
             manifest.and_then(|m| m.parent().map(Path::to_path_buf)),
             entries,
         )
+    }
+
+    #[cfg(unix)]
+    fn review_findings(&self) -> KindReport {
+        self.review_store_findings()
+    }
+
+    /// macOS and Linux: the review store (findings of the post-run check, interrupted and open
+    /// runs), read-only. The owned-record count of a workspace is part of the detail of each of
+    /// its findings. Nothing is created: a missing store folder is "absent".
+    #[cfg(unix)]
+    fn review_store_findings(&self) -> KindReport {
+        use werk_worker::runtime::{attach_notes::sanitize_full, review_ops, review_render};
+        let kind = DataKind::ReviewFindings;
+        let Some(dir) = self.loc.review_store_dir() else {
+            return self.report(kind, None, vec![]);
+        };
+        // Folders an interrupted uninstall renamed next to the store are listed too.
+        let leftovers = review_ops::removing_leftovers(&dir);
+        if fs::symlink_metadata(&dir).is_err() && leftovers.is_empty() {
+            return self.report(kind, Some(dir), vec![]);
+        }
+        let protected = REVIEW_HINT;
+        let item = |path: PathBuf, state: &str, detail: String| Item {
+            id: item_id(&path),
+            kind,
+            files: 0,
+            bytes: 0,
+            size_complete: false,
+            last_change_ms: None,
+            last_change: None,
+            state: state.to_owned(),
+            detail: Some(sanitize_full(&detail)),
+            protected: Some(protected.to_owned()),
+            members: vec![dir.clone()],
+            root: dir.clone(),
+            path,
+        };
+        // Read-only: a store that is missing (or empty) is simply empty; one that holds files but
+        // no lock file is damaged (design 12.4), and `ww sandbox review` repairs it.
+        let settings = werk_worker::runtime::review_guard::Settings::at(&dir);
+        let state = settings.dir_state();
+        let listing = state.and_then(|state| match state {
+            werk_worker::runtime::review_store::DirState::Store => settings
+                .open_existing_store()
+                .and_then(|store| match store {
+                    Some(store) => review_ops::list_all(&store),
+                    None => Ok(review_ops::Listing::default()),
+                }),
+            _ => Ok(review_ops::Listing::default()),
+        });
+        let mut entries = Vec::new();
+        for leftover in &leftovers {
+            let mut found = item(
+                leftover.clone(),
+                "leftover",
+                "a review store folder that an interrupted uninstall renamed; `ww uninstall` \
+                 removes it"
+                    .to_owned(),
+            );
+            found.root = leftover
+                .parent()
+                .map_or_else(|| dir.clone(), Path::to_path_buf);
+            found.members = vec![leftover.clone()];
+            entries.push(found);
+        }
+        if let Ok(werk_worker::runtime::review_store::DirState::Damaged(files)) =
+            settings.dir_state()
+        {
+            entries.push(item(
+                dir.clone(),
+                "damaged review store (no lock file)",
+                format!(
+                    "the store folder holds {} but no lock file, so its findings cannot be \
+                     trusted; `ww sandbox review` repairs it. Files: {}",
+                    if files.len() == 1 {
+                        "1 file".to_owned()
+                    } else {
+                        format!("{} files", files.len())
+                    },
+                    files
+                        .iter()
+                        .map(|f| review_render::escape_display(f))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        match listing {
+            Err(error) => entries.push(item(dir.clone(), "unusable", error.message)),
+            Ok(listing) => {
+                for workspace in &listing.workspaces {
+                    let record_file =
+                        werk_worker::runtime::review_store::Key::parse(&workspace.key)
+                            .map(|key| dir.join(key.record_name()))
+                            .unwrap_or_else(|| dir.clone());
+                    let shown = review_render::escape_display(&workspace.workspace);
+                    // A record whose file cannot be read: its findings and owned records are
+                    // unknown until it is reviewed (removed).
+                    if workspace.unreadable {
+                        let id = review_ops::finding_id_of(&workspace.key, &workspace.findings[0]);
+                        entries.push(item(
+                            record_file,
+                            "unreadable record",
+                            format!(
+                                "the record file cannot be read, so its findings and owned records are unknown; it blocks further runs in its workspace until reviewed: `ww sandbox review --accept-id {id}` removes it (id {id})"
+                            ),
+                        ));
+                        continue;
+                    }
+                    // Only acknowledged keys: stored data too (design 14.3 item 6).
+                    if workspace.findings.is_empty()
+                        && workspace.owned == 0
+                        && workspace.acknowledged > 0
+                    {
+                        entries.push(item(
+                            record_file,
+                            "acknowledged",
+                            format!(
+                                "{shown}: {} acknowledged earlier {} (pointers to other folders that were accepted); no open finding",
+                                workspace.acknowledged,
+                                if workspace.acknowledged == 1 { "folder" } else { "folders" },
+                            ),
+                        ));
+                        continue;
+                    }
+                    // Owned entries and nothing to review: the record is still stored data.
+                    if workspace.findings.is_empty() {
+                        if workspace.owned > 0 {
+                            entries.push(item(
+                                record_file,
+                                "kept",
+                                format!(
+                                    "{shown}: {} owned {} (secret files the sandbox made inside dependency trees, kept so that it cannot change them); no open finding",
+                                    workspace.owned,
+                                    if workspace.owned == 1 { "record" } else { "records" },
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    for finding in &workspace.findings {
+                        let class = finding
+                            .class
+                            .map(|c| format!(", {}", review_render::class_name(c)))
+                            .unwrap_or_default();
+                        // A folder that is not at its recorded path with its identity: its
+                        // findings are listed relative to it, never as full paths (design 12.5).
+                        let (path, state, shown) = if workspace.earlier {
+                            (
+                                PathBuf::from(format!(
+                                    "(earlier folder {shown} {}:{}) {}",
+                                    workspace.root.dev,
+                                    workspace.root.ino,
+                                    review_render::escape_display(&finding.path)
+                                )),
+                                "earlier folder",
+                                format!(
+                                    "the earlier folder at {shown} ({}:{}; not at that path with its identity)",
+                                    workspace.root.dev, workspace.root.ino
+                                ),
+                            )
+                        } else {
+                            (
+                                PathBuf::from(review_render::display_full(
+                                    &workspace.workspace,
+                                    &finding.path,
+                                )),
+                                "unreviewed",
+                                shown.clone(),
+                            )
+                        };
+                        let mut found = item(
+                            path,
+                            state,
+                            format!(
+                                "{}{class}: {} ({}); blocks further runs in {shown} until reviewed; {} owned {} in this workspace; id {}",
+                                finding.kind,
+                                finding.reason,
+                                review_render::format_utc_secs(finding.found_at),
+                                workspace.owned,
+                                if workspace.owned == 1 {
+                                    "record"
+                                } else {
+                                    "records"
+                                },
+                                review_ops::finding_id_of(&workspace.key, finding),
+                            ),
+                        );
+                        found.last_change_ms = Some(finding.found_at.saturating_mul(1000));
+                        found.last_change = Some(format_utc(finding.found_at.saturating_mul(1000)));
+                        if workspace.earlier {
+                            // Only the id clears it: a full path names the folder that is at
+                            // that path now (design 12.5).
+                            found.protected = Some(format!(
+                                "Listed only; this folder is not at its path with its identity, so `ww sandbox review --accept-id {}` after you looked at it",
+                                review_ops::finding_id_of(&workspace.key, finding)
+                            ));
+                        }
+                        entries.push(found);
+                    }
+                }
+                for run in &listing.runs {
+                    let workspace = run
+                        .workspace
+                        .clone()
+                        .unwrap_or_else(|| "(unknown workspace)".to_owned());
+                    // Not at its path with its identity: an earlier folder (design 12.5).
+                    let workspace = match (&run.place, run.root) {
+                        (
+                            Some(
+                                werk_worker::runtime::review_store::Place::Gone
+                                | werk_worker::runtime::review_store::Place::Unknown(_),
+                            ),
+                            Some(root),
+                        ) => format!(
+                            "earlier folder at {} ({}:{}); not at that path with its identity",
+                            review_render::escape_display(&workspace),
+                            root.dev,
+                            root.ino
+                        ),
+                        _ => workspace,
+                    };
+                    let (state, what) = if run.claimed {
+                        (
+                            "claimed run",
+                            "being checked by a werkWorker process (possibly this one)".to_owned(),
+                        )
+                    } else if run.live {
+                        ("live run", "a sandboxed command is running now".to_owned())
+                    } else if run.broken {
+                        (
+                            "broken run",
+                            format!(
+                                "its run file cannot be read, so its check cannot complete; `ww sandbox review --accept-id {id}` drops it (pending check id {id})",
+                                id = review_ops::pending_id(&run.name)
+                            ),
+                        )
+                    } else {
+                        (
+                            "orphan run",
+                            format!(
+                                "interrupted or its check is pending; `ww sandbox review` checks it (pending check id {})",
+                                review_ops::pending_id(&run.name)
+                            ),
+                        )
+                    };
+                    let mut found = item(
+                        dir.join(&run.name),
+                        state,
+                        format!(
+                            "{workspace}: {what}{}{}",
+                            run.pid
+                                .map(|p| format!(" (process {p})"))
+                                .unwrap_or_default(),
+                            match run.writable {
+                                Some(true) => ", writable",
+                                Some(false) => ", read-only",
+                                None => "",
+                            }
+                        ),
+                    );
+                    found.last_change_ms = run.started_at.map(|t| t.saturating_mul(1000));
+                    found.last_change = found.last_change_ms.map(format_utc);
+                    entries.push(found);
+                }
+                for temp in &listing.temps {
+                    entries.push(item(
+                        dir.join(temp),
+                        "interrupted write",
+                        "interrupted write; removed by the next launch".to_owned(),
+                    ));
+                }
+                for unknown in &listing.unknown {
+                    entries.push(item(
+                        dir.join(unknown),
+                        "unknown file",
+                        "not a file of the review store; it stays until `ww uninstall` removes the store folder".to_owned(),
+                    ));
+                }
+                for claim in &listing.claims {
+                    entries.push(item(
+                        dir.join(claim),
+                        "claim file",
+                        "shows that a run file is being checked (stale when nobody holds it); removed by the next launch or `ww uninstall`".to_owned(),
+                    ));
+                }
+            }
+        }
+        self.report(kind, Some(dir), entries)
     }
 
     /// Leftover `ww-fetch-*` work folders of `ww sandbox fetch`; they hold copies of
@@ -2221,6 +2520,22 @@ mod tests {
         }
         // A short list keeps at least the header's width.
         assert_eq!(kind_width(&[kind_report(DataKind::Temp)]), 4);
+    }
+
+    #[test]
+    fn the_review_finding_hints_lead_with_the_id_and_never_show_the_path_placeholder() {
+        let purge = DataKind::ReviewFindings.remove_with();
+        assert!(
+            purge.starts_with("ww sandbox review --accept-id <id>"),
+            "{purge}"
+        );
+        for text in [purge, REVIEW_HINT] {
+            assert!(!text.contains("<path>"), "{text}");
+        }
+        assert!(
+            REVIEW_HINT.contains("`ww sandbox review --accept-id <id>`"),
+            "{REVIEW_HINT}"
+        );
     }
 
     #[test]

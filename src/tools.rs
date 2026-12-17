@@ -56,6 +56,14 @@ async fn refuse_protected(
     Ok(())
 }
 
+/// Read a file for a file tool. A regular file with several names (hard links) is refused when
+/// it is requested under a Free name outside `.git` and dependency trees (design 19.6), because
+/// another name of it may be a protected file. `write` says which access the tool wants.
+async fn read_for_tool(ctx: &ToolContext, path: &str, max: usize, write: bool) -> Result<Vec<u8>> {
+    let several = crate::protected_paths::several_names_allowed(path, &ctx.workspace.path, write);
+    ctx.workspace.read_with(path, max, several).await
+}
+
 #[cfg(windows)]
 impl ToolContext {
     /// Engine calls retain this guard from preparation through approval and
@@ -451,7 +459,7 @@ impl Tool for Builtin {
         match self.name.as_str() {
             "browser.check" => return crate::browser::prepare(args, ctx).await,
             "files.insert" => {
-                let bytes = ctx.workspace.read(field(&args, "path")?, 1_048_576).await?;
+                let bytes = read_for_tool(ctx, field(&args, "path")?, 1_048_576, true).await?;
                 if hash(&bytes) != field(&args, "expected_hash")? {
                     return Err(WorkerError::new(
                         "write_conflict",
@@ -484,7 +492,7 @@ impl Tool for Builtin {
                 args["content"] = json!(content);
             }
             "files.edit" => {
-                let bytes = ctx.workspace.read(field(&args, "path")?, 1_048_576).await?;
+                let bytes = read_for_tool(ctx, field(&args, "path")?, 1_048_576, true).await?;
                 if hash(&bytes) != field(&args, "expected_hash")? {
                     return Err(WorkerError::new(
                         "write_conflict",
@@ -505,8 +513,22 @@ impl Tool for Builtin {
                 args["diff"] = json!({"path":args["path"],"before":original,"after":content});
             }
             "files.write" => {
+                // Replacing is fine for a file with several names (writes publish a new file by
+                // rename), and its old content is never shown. But `expected_hash` would
+                // compare a hash of it: for a file that may be a protected one under another
+                // name that is an oracle for guessing its content, so it is refused (D-impl-151).
                 let original = if args.get("expected_hash").is_some() {
-                    let bytes = ctx.workspace.read(field(&args, "path")?, 1_048_576).await?;
+                    let path = field(&args, "path")?;
+                    let bytes = match read_for_tool(ctx, path, 1_048_576, true).await {
+                        Ok(bytes) => bytes,
+                        Err(error) if error.code == "protected_path" => {
+                            return Err(WorkerError::new(
+                                "protected_path",
+                                "The content of a file with several names (hard links) cannot be checked against expected_hash: write it without expected_hash (which only creates a new file), or remove the other name",
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     if hash(&bytes) != field(&args, "expected_hash")? {
                         return Err(WorkerError::new(
                             "write_conflict",
@@ -575,7 +597,7 @@ impl Tool for Builtin {
         }
         let value=match self.name.as_str(){
             "files.read"=>{
-                let path=field(&args,"path")?;let bytes=ctx.workspace.read(path,1_048_576).await?;
+                let path=field(&args,"path")?;let bytes=read_for_tool(ctx,path,1_048_576,false).await?;
                 if bytes.contains(&0){return Err(WorkerError::new("binary_file","Binary file is not text"));}
                 let text=String::from_utf8(bytes.clone()).map_err(|_|WorkerError::new("encoding_error","File is not UTF-8"))?;
                 if let Some(start) = args["start_byte"].as_u64() {
@@ -595,7 +617,7 @@ impl Tool for Builtin {
             "files.list"=>json!({"entries":ctx.workspace.list(field(&args,"path")?,1000).await?,"hidden":false,"recursive":false}),
             "files.search" | "files.find" => crate::discovery::execute(&self.name, &args, ctx).await?,
             "files.read_image" => {
-                let bytes = ctx.workspace.read(field(&args,"path")?,crate::attachments::CLIPBOARD_IMAGE_LIMIT).await?;
+                let bytes = read_for_tool(ctx,field(&args,"path")?,crate::attachments::CLIPBOARD_IMAGE_LIMIT,false).await?;
                 let image = crate::attachments::ImageAttachment::from_bytes(&bytes)?;
                 let mut result = ToolResult::ok(json!({"path":args["path"],"sha256":hash(bytes),"width":image.width,"height":image.height}));
                 result.images.push(image); return Ok(result);
@@ -1093,8 +1115,10 @@ impl FetchOutputTool {
         if path == "." {
             return Err(WorkerError::new("path_denied", "Expected a file path"));
         }
-        crate::protected_paths::refuse_hard(path, &ctx.workspace.path, true)?;
-        if crate::protected_paths::needs_step_up_target(path) {
+        // Nothing can approve a write here: any write that is not free is refused.
+        if crate::protected_paths::access_in_workspace(path, &ctx.workspace.path, true)
+            != crate::protected_paths::Access::Free
+        {
             return Err(crate::protected_paths::protected_error());
         }
         if on_disk {

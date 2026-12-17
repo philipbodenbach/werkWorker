@@ -155,9 +155,19 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def config_env(config_home):
-    """Environment of the checked `ww` commands with a private configuration folder."""
-    return {**os.environ, "XDG_CONFIG_HOME": str(config_home)}
+def config_env(config_home, home=None, environ=None):
+    """Environment of the checked `ww` commands: private configuration folder, private HOME."""
+    env = dict(os.environ if environ is None else environ)
+    env["XDG_CONFIG_HOME"] = str(config_home)
+    if home is not None:
+        env["HOME"] = str(home)
+        # Hermetic: the caller's own XDG folders must never receive a review store or any other
+        # state of the checked commands. They live inside the private HOME.
+        home_path = Path(home)
+        env["XDG_STATE_HOME"] = str(home_path / ".local" / "state")
+        env["XDG_DATA_HOME"] = str(home_path / ".local" / "share")
+        env["XDG_CACHE_HOME"] = str(home_path / ".cache")
+    return env
 
 
 def grants_files(config_home):
@@ -225,10 +235,15 @@ def main():
                "/usr/e2e-outside-probe.txt",
                "/opt/toolchain/e2e-outside-probe.txt"]
     ww = args.bin / "ww"
-    # With --network the approval lives in a private configuration folder inside the scratch
-    # folder; nothing of it can reach the user's own configuration.
+    # Hermetic in both modes (design 15.5 M-6): the configuration (with --network it holds the
+    # approval), HOME, the state home (the review store of the guarded launch), the data and
+    # the cache folders all live inside the scratch folder; nothing of it can reach the user's
+    # own folders. Every checked command runs with this environment.
     config_home = scratch / "config"
-    env = config_env(config_home) if network else None
+    private_home = scratch / "home"
+    config_home.mkdir(mode=0o700)
+    private_home.mkdir(mode=0o700)
+    env = config_env(config_home, private_home)
     result = {"passed": False, "crate": str(crate), "toolchain": str(toolchain), "network": network}
     try:
         if network:

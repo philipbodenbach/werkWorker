@@ -1,5 +1,6 @@
 //! Host-owned supervision of a separately provisioned, unprivileged Windows tree.
 //! No provisioning, account repair, elevation or backend fallback occurs here.
+use super::redact::{RedactedCapture as Capture, proxy_token_redactor};
 use super::{
     LiveOutput, NetworkObservation, ProcessOutput, Sandbox, Workspace, windows_git_env,
     windows_net_probe, windows_net_run, windows_provision, windows_tree_desktop,
@@ -407,42 +408,39 @@ impl Pipe {
             {
                 return Err(failure("Read runner output"));
             }
-            capture.append(&bytes[..read as usize]);
-            if let Some(live) = live {
-                let mut log = if stderr {
-                    live.stderr.blocking_lock()
-                } else {
-                    live.stdout.blocking_lock()
-                };
-                log.total = log.total.saturating_add(read as usize);
-                log.bytes.extend_from_slice(&bytes[..read as usize]);
-                let excess = log.bytes.len().saturating_sub(65536);
-                if excess != 0 {
-                    log.bytes.drain(..excess);
-                }
-            }
+            // The replacement of the run's secrets comes first: the capture's size limit and
+            // the live ring buffer would otherwise cut a token into pieces nobody recognises.
+            let shown = capture.append(&bytes[..read as usize]);
+            append_live(live, stderr, &shown);
         }
         Ok(())
     }
 }
-struct Capture {
-    bytes: Vec<u8>,
-    limit: usize,
-    truncated: bool,
+
+/// Adds output that has been redacted already to the live ring buffer of one stream.
+fn append_live(live: &Option<Arc<LiveOutput>>, stderr: bool, data: &[u8]) {
+    let Some(live) = live else { return };
+    if data.is_empty() {
+        return;
+    }
+    let mut log = if stderr {
+        live.stderr.blocking_lock()
+    } else {
+        live.stdout.blocking_lock()
+    };
+    log.total = log.total.saturating_add(data.len());
+    log.bytes.extend_from_slice(data);
+    let excess = log.bytes.len().saturating_sub(65536);
+    if excess != 0 {
+        log.bytes.drain(..excess);
+    }
 }
-impl Capture {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-            truncated: false,
-        }
-    }
-    fn append(&mut self, bytes: &[u8]) {
-        let keep = bytes.len().min(self.limit.saturating_sub(self.bytes.len()));
-        self.bytes.extend_from_slice(&bytes[..keep]);
-        self.truncated |= keep < bytes.len();
-    }
+
+/// Ends one stream after its last read: what the redactor still withheld (a possible start of
+/// the proxy token) goes to the capture and the live output, then the bytes may be used.
+fn finish_stream(capture: &mut Capture, live: &Option<Arc<LiveOutput>>, stderr: bool) {
+    let rest = capture.finish();
+    append_live(live, stderr, &rest);
 }
 
 fn payload_exit(process: HANDLE) -> Result<i32> {
@@ -966,6 +964,7 @@ fn supervise(
     lease: Option<Arc<WorkspaceLease>>,
     completion: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<ProcessOutput>>>>>,
     net_env: BTreeMap<String, String>,
+    proxy_token: Option<String>,
 ) -> Result<ProcessOutput> {
     validate(&sandbox, writable)?;
     relative_path(&cwd)?;
@@ -1433,8 +1432,15 @@ fn supervise(
     // Kept alive in tree.auxiliary throughout supervision and cleanup.
     let mut resumed_payload = None;
     let mut input_offset = 0;
-    let mut out = Capture::new(sandbox.limits.output_bytes);
-    let mut err = Capture::new(sandbox.limits.output_bytes);
+    // One redactor per stream for the whole run: a token cut by a read boundary is still found.
+    let mut out = Capture::with_redactor(
+        sandbox.limits.output_bytes,
+        proxy_token_redactor(proxy_token.as_deref()),
+    );
+    let mut err = Capture::with_redactor(
+        sandbox.limits.output_bytes,
+        proxy_token_redactor(proxy_token.as_deref()),
+    );
     let result = (|| -> Result<i32> {
         loop {
             if let Some(reason) = tree.members.failure() {
@@ -1703,6 +1709,10 @@ fn supervise(
     if stderr.connected {
         stderr.drain_until_empty(&mut err, &live, true)?;
     }
+    // The pipes are empty for good: flush what the redactors still withheld, before the output
+    // is assembled below.
+    finish_stream(&mut out, &live, false);
+    finish_stream(&mut err, &live, true);
     let exit_code = result?;
     if stage < 2 && !timed_out && !cancelled {
         // Before the authenticated payload handoff only the trusted runner can write stderr.
@@ -1775,6 +1785,8 @@ impl windows_net_run::ProbeRunner for TreeProbe {
             None,
             Some(self.lease.clone()),
             BTreeMap::new(),
+            // The probe's output is the report; its proxy token never reaches the payload.
+            None,
             // The probe's own proxy holds the range; the supervisor thread keeps it alive.
             Some(keep),
             false,
@@ -1816,6 +1828,7 @@ pub(super) async fn run(
             stdin,
             lease,
             BTreeMap::new(),
+            None,
             // No proxy: the range is held by a deny-all holder (when provisioned).
             None,
             true,
@@ -1864,6 +1877,8 @@ pub(super) async fn run(
         stdin,
         Some(lease),
         net_env,
+        // The proxy token is redacted from the output of the run (both streams).
+        run.as_ref().map(|r| r.token().to_owned()),
         // The supervisor thread keeps the proxy alive for the life of the Job.
         run.as_ref().map(|r| r.keepalive()),
         // With a running proxy it holds the range itself; otherwise a deny-all holder does.
@@ -1906,6 +1921,7 @@ async fn run_supervised(
     stdin: Option<&str>,
     lease: Option<Arc<WorkspaceLease>>,
     net_env: BTreeMap<String, String>,
+    proxy_token: Option<String>,
     proxy_keep: Option<windows_net_run::RunKeep>,
     hold_range: bool,
 ) -> Result<ProcessOutput> {
@@ -1969,6 +1985,7 @@ async fn run_supervised(
                 lease,
                 completion.clone(),
                 net_env,
+                proxy_token,
             );
             // The Job has ended (or its end is unconfirmed: then the range stays held).
             if matches!(&result, Err(e) if e.code == "cleanup_failed") {
@@ -2145,6 +2162,7 @@ pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {
         None,
         None,
         BTreeMap::new(),
+        None,
         None,
         true,
     )
@@ -2413,6 +2431,59 @@ mod exit_tests {
         assert_eq!(
             confirmed_payload_exit(child.as_raw_handle(), 37).unwrap(),
             37
+        );
+    }
+
+    /// A real private pipe: a proxy token that straddles two reads (and one more drain after
+    /// the writer is gone) is replaced in the capture and in the live output, with the
+    /// redactor kept across the calls. The chunk logic itself is tested everywhere in
+    /// `runtime::redact`; this test runs `drain_chunks` and `finish_stream` for real.
+    #[test]
+    fn a_proxy_token_split_across_drain_calls_of_a_pipe_is_redacted() {
+        use std::io::Write;
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sid = windows_provision::current_sid().unwrap();
+        let name = format!(r"\\.\pipe\werk-redact-test-{}", uuid::Uuid::new_v4());
+        let mut pipe = Pipe::create(&name, true, &sid, &sid).unwrap();
+        let mut client = std::fs::OpenOptions::new().write(true).open(&name).unwrap();
+        let mut connected = false;
+        for _ in 0..200 {
+            if pipe.connect(std::process::id()).unwrap() {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(connected, "the test's own client connects");
+        let live = Some(Arc::new(LiveOutput::default()));
+        let mut capture = Capture::with_redactor(1 << 16, proxy_token_redactor(Some(TOKEN)));
+        let (first, second) = TOKEN.split_at(23);
+        client
+            .write_all(format!("before {first}").as_bytes())
+            .unwrap();
+        pipe.drain(&mut capture, &live, false).unwrap();
+        assert_eq!(
+            capture.bytes, b"before ",
+            "a possible token start is withheld"
+        );
+        client
+            .write_all(format!("{second} after").as_bytes())
+            .unwrap();
+        pipe.drain(&mut capture, &live, false).unwrap();
+        drop(client);
+        pipe.drain_until_empty(&mut capture, &live, false).unwrap();
+        finish_stream(&mut capture, &live, false);
+        assert_eq!(capture.bytes, b"before <redacted> after");
+        let log = live.as_ref().unwrap().stdout.blocking_lock();
+        assert_eq!(log.bytes, b"before <redacted> after");
+        assert_eq!(log.total, b"before <redacted> after".len());
+        assert!(
+            live.as_ref()
+                .unwrap()
+                .stderr
+                .blocking_lock()
+                .bytes
+                .is_empty()
         );
     }
 }

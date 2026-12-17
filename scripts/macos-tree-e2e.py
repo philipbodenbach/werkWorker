@@ -202,6 +202,12 @@ def config_env(config_home, home=None, environ=None):
     env["XDG_CONFIG_HOME"] = str(config_home)
     if home is not None:
         env["HOME"] = str(home)
+        # Hermetic: the caller's own XDG folders must never receive a review store or any other
+        # state of the checked commands. They live inside the private HOME.
+        home_path = Path(home)
+        env["XDG_STATE_HOME"] = str(home_path / ".local" / "state")
+        env["XDG_DATA_HOME"] = str(home_path / ".local" / "share")
+        env["XDG_CACHE_HOME"] = str(home_path / ".cache")
     return env
 
 

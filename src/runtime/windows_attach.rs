@@ -39,9 +39,10 @@ const MAX_PRELABELLED: usize = 1000;
 const MAX_DENY_JSON_BYTES: usize = 512 * 1024;
 /// Entries of the deny list shown in the manifest; the journal is the authority.
 const MANIFEST_DENY_SHOWN: usize = 20;
-/// Names the sandbox could create in a subfolder to run code with the user's rights later
-/// (`core.fsmonitor`, hooks, tasks, ww's endpoint): detach never hands such objects over.
-const ARMING_NAMES: [&str; 4] = [".git", ".husky", ".vscode", ".werkworker"];
+// The names the sandbox could create in a subfolder to run code with the user's rights later
+// (`core.fsmonitor`, hooks, tasks, build and package-manager configuration, ww's endpoint) are
+// the entries of the platform-neutral table (`protected_paths::builtin_entries`): detach never
+// hands such objects over (`arming_path`).
 const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
 const PROGRESS_EVERY: u64 = 2000;
 
@@ -166,11 +167,31 @@ pub struct AttachJournal {
     /// written before that existed are not checked for them).
     #[serde(default)]
     pub ancestors_denied: bool,
-    /// Every directory that existed at attach time (the root included, except below `node_modules`)
+    /// Every directory that existed at attach time (the root included, except below a dependency tree)
     /// carries a non-inheritable DELETE deny for the sandbox SIDs (journals written before
     /// that existed are not accepted at launch).
     #[serde(default)]
     pub dirs_delete_denied: bool,
+    /// The attach that wrote this journal read the owner of every deny target outside
+    /// dependency trees BEFORE it changed anything and found nothing the sandbox owns that must
+    /// be deleted (design 18.8, D-impl-128). Journals written before that existed recorded
+    /// targets without owners: they are not accepted at launch, like `dirs_delete_denied`.
+    /// Every journal this version writes carries it, so a werkWorker from before the field
+    /// refuses every such journal (`deny_unknown_fields`): detach with this version before a
+    /// downgrade.
+    #[serde(default)]
+    pub owners_checked: bool,
+    /// The secret file-name patterns of this attachment when they differ from the built-in ones
+    /// (the project's own `secret` lines included): the pre-run scan protects secret files that
+    /// appear after the attach by them (design 19.9). Empty: the built-in patterns. Written only
+    /// for project patterns, and `raw_env_secret` only when true: they add no break of their
+    /// own (a werkWorker from before `owners_checked` refuses every journal of this version
+    /// anyway).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_patterns: Vec<String>,
+    /// A project's own `secret .env*` line was recorded (it also hides the three templates).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_env_secret: bool,
     /// Parent folders (strictly between the volume root and this folder) on which attach added
     /// the metadata-only entry git needs (see `ancestors`); detach removes exactly these
     /// (journals written before that existed have none and detach as before).
@@ -291,19 +312,26 @@ pub struct DenyList {
     /// File-name patterns (`prefix*` or `*suffix` or exact) of existing files that become
     /// unreadable and unwritable at any depth.
     pub secret: Vec<String>,
+    /// A project's own `secret .env*` line was added: a raw prefix pattern that also hides the
+    /// three documentation templates (design 18.7, M-5). The built-in `.env*` entry of `secret`
+    /// never does. Private, so a list is only built by `Default` and `parse_extension`.
+    raw_env_secret: bool,
 }
 impl Default for DenyList {
     fn default() -> Self {
-        // The overlapping entries derive from the platform-neutral table (B0).
-        let builtin: Vec<String> = crate::protected_paths::builtin_nested()
-            .map(|p| p.replace('/', "\\"))
-            .to_vec();
+        // Every entry of the platform-neutral table, folders and files, in table order
+        // (design 4.3). Only the folders get placeholders (`DenyList::folder_entry`).
+        let builtin: Vec<String> = crate::protected_paths::builtin_entries()
+            .iter()
+            .map(|(path, _)| path.replace('/', "\\"))
+            .collect();
         Self {
             write: builtin.clone(),
             nested: builtin,
             secret: [crate::protected_paths::ENV_SECRET_PATTERN, "*.pem", "*.key"]
                 .map(String::from)
                 .to_vec(),
+            raw_env_secret: false,
         }
     }
 }
@@ -347,7 +375,16 @@ impl DenyList {
                         "Line {number}: a secret pattern is a file name with at most one * at its start or end"
                     )));
                 }
-                if !list.secret.iter().any(|s| s.eq_ignore_ascii_case(value)) {
+                // A project's own `.env*` line is a raw pattern (it hides the three templates
+                // too); it is not the built-in pattern with its exception (design 18.7, M-5).
+                // The built-in entry therefore does not count as its duplicate, and the flag
+                // `raw_env_secret` marks the project's line explicitly.
+                if is_env_pattern(value) {
+                    if !list.raw_env_secret {
+                        list.raw_env_secret = true;
+                        list.secret.push(value.to_owned());
+                    }
+                } else if !list.secret.iter().any(|s| s.eq_ignore_ascii_case(value)) {
                     list.secret.push(value.to_owned());
                 }
             } else {
@@ -383,15 +420,17 @@ impl DenyList {
     }
 
     /// Whether a path relative to the attached folder ends in one of the built-in protected
-    /// paths (compared per component, ignoring case).
-    fn nested_match(&self, relative: &str) -> bool {
+    /// paths (compared per component): ignoring ASCII case, and with the shared fold of
+    /// `protected_paths` (`.v\u{17F}code`, `.g\u{131}t`, full-width letters, soft hyphens), as on
+    /// macOS and Linux (design 18.6). Project entries (`write`) keep the ASCII comparison.
+    pub(super) fn nested_match(&self, relative: &str) -> bool {
         let text = relative.as_bytes();
         self.nested.iter().any(|pattern| {
             let p = pattern.as_bytes();
             text.len() >= p.len()
                 && text[text.len() - p.len()..].eq_ignore_ascii_case(p)
                 && (text.len() == p.len() || text[text.len() - p.len() - 1] == b'\\')
-        })
+        }) || crate::protected_paths::builtin_entry_ending(relative).is_some()
     }
 
     /// The deny target for a protected path. ww's own `.werkworker` folder (API key,
@@ -400,7 +439,9 @@ impl DenyList {
         let hidden = relative
             .rsplit('\\')
             .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(".werkworker"));
+            .is_some_and(|name| name.eq_ignore_ascii_case(".werkworker"))
+            || crate::protected_paths::builtin_class_ending(relative)
+                == Some(crate::protected_paths::Class::WwState);
         DenyTarget {
             path: relative.to_owned(),
             dir,
@@ -408,9 +449,59 @@ impl DenyList {
         }
     }
 
+    /// Whether a built-in entry is a FOLDER (`.git`, `.github\workflows`, `.idea`, ...). Only
+    /// folders get placeholders: a file entry (`.npmrc`, `.cargo\config.toml`) is protected when
+    /// it exists, and a sandbox-made one is a blocking finding after the run.
+    fn folder_entry(relative: &str) -> bool {
+        crate::protected_paths::builtin_entry_ending(relative)
+            == Some(crate::protected_paths::EntryKind::Dir)
+    }
+
+    /// The secret names to record in the journal: the patterns when they differ from the
+    /// built-in ones (empty otherwise) and the `raw_env_secret` flag.
+    fn recorded_secrets(&self) -> (Vec<String>, bool) {
+        let patterns = if self.secret == Self::default().secret {
+            Vec::new()
+        } else {
+            self.secret.clone()
+        };
+        (patterns, self.raw_env_secret)
+    }
+
+    /// The secret names of an attachment from its journal: the recorded patterns, or the
+    /// built-in ones for a journal without any (an older attach). A pattern without a name
+    /// (`*`, an empty line) is dropped: it would match every file.
+    pub(super) fn recorded_names(patterns: &[String], raw_env_secret: bool) -> Self {
+        let mut list = Self::default();
+        let usable: Vec<String> = patterns
+            .iter()
+            .filter(|p| !p.trim_matches('*').is_empty())
+            .cloned()
+            .collect();
+        if !usable.is_empty() {
+            list.secret = usable;
+        }
+        list.raw_env_secret = raw_env_secret;
+        list
+    }
+
     fn secret_matches(&self, name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
+        // The built-in `.env*` pattern leaves out the three documentation templates, as
+        // `protected_paths::is_secret_name` does on every platform. A project's own `.env*`
+        // line (`raw_env_secret`) is a raw prefix pattern and hides them too.
+        if self.secret.iter().any(|p| is_env_pattern(p)) {
+            if crate::protected_paths::matches_env_pattern(name) {
+                return true;
+            }
+            if self.raw_env_secret && lower.starts_with(".env") {
+                return true;
+            }
+        }
         self.secret.iter().any(|pattern| {
+            if is_env_pattern(pattern) {
+                return false;
+            }
             let p = pattern.to_ascii_lowercase();
             match (p.strip_prefix('*'), p.strip_suffix('*')) {
                 (Some(suffix), _) => lower.ends_with(suffix),
@@ -419,6 +510,12 @@ impl DenyList {
             }
         })
     }
+}
+
+/// Whether a secret pattern is the `.env*` pattern, whoever wrote it. Which one is the built-in
+/// is not decided by position: `DenyList::raw_env_secret` marks the project's line.
+fn is_env_pattern(pattern: &str) -> bool {
+    pattern.eq_ignore_ascii_case(crate::protected_paths::ENV_SECRET_PATTERN)
 }
 
 /// A relative path with backslash separators and no escape, drive, device or wildcard.
@@ -620,6 +717,46 @@ pub fn check_location(dir: &Path, locations: &Locations) -> Result<()> {
     Ok(())
 }
 
+/// A folder that lies inside protected data cannot be attached or launched with: the policy
+/// covers only what is below the folder, so nothing would be protected (D-impl-76, the same
+/// three cases and codes as on macOS and Linux). `sandbox_workspace_holds_ww_state` for
+/// `.werkworker` and werkWorker's settings, data, state and store folders, `sandbox_scan_unsafe`
+/// for a folder inside `.git`, `.github`, `.vscode`, `.cargo` and the other folder entries of
+/// the table. Detach is never refused for this reason.
+fn check_not_inside_protected(canonical: &Path) -> Result<()> {
+    check_not_inside_protected_with(canonical, &crate::protected_paths::user_hard_dirs())
+}
+
+/// [`check_not_inside_protected`] with the hard directories given (tests). On Windows the
+/// refusal also names the way out of an attachment made before the rule (M-3, design 18.7; m6,
+/// design 18.8): detach the folder, named as the message already shows it. The words fit attach
+/// time and launch time. The shared text of macOS and Linux is unchanged.
+fn check_not_inside_protected_with(canonical: &Path, hard_dirs: &[PathBuf]) -> Result<()> {
+    let folder = plain(canonical);
+    crate::protected_paths::refuse_root_inside_protected(&folder, hard_dirs).map_err(
+        |mut error| {
+            let shown = crate::runtime::attach_notes::sanitize_full(&folder.to_string_lossy());
+            let hint = format!(
+                "open the project folder instead (if this folder is attached, detach it first with `ww sandbox detach \"{shown}\"`)"
+            );
+            match error.message.strip_suffix("open the project folder instead") {
+                Some(head) => error.message = format!("{head}{hint}"),
+                None => error.message.push_str(&format!("; {hint}")),
+            }
+            error
+        },
+    )
+}
+
+/// The checks of an attached folder that run at EVERY launch, in the process that launches
+/// (the user's `ww`, which knows a configured `--store`: `main` registers it per process): the
+/// folder does not lie inside protected data (D-impl-76), and it does not CONTAIN one of
+/// werkWorker's own folders in `hard_dirs` (design 18.5, D-impl-126).
+fn check_launch_root(root: &Path, hard_dirs: &[PathBuf]) -> Result<()> {
+    check_not_inside_protected_with(root, hard_dirs)?;
+    crate::protected_paths::refuse_root_holding_hard_dirs(&plain(root), hard_dirs)
+}
+
 /// Local fixed NTFS volume with ACL support.
 fn check_volume(dir: &Path) -> Result<()> {
     let text = plain(dir).to_string_lossy().into_owned();
@@ -693,6 +830,12 @@ pub(super) fn is_link(attributes: u32) -> bool {
     attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// A link that stands for a folder (a junction, or a symbolic link to a folder): it carries the
+/// directory attribute as well. The text that tells the user how to delete it depends on this.
+pub(super) fn is_folder_link(attributes: u32) -> bool {
+    is_link(attributes) && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
 /// Number of names (hard links) of the file behind an open handle.
 fn link_count(file: &File) -> Result<u32> {
     let mut info: FILE_STANDARD_INFO = unsafe { zeroed() };
@@ -723,6 +866,62 @@ fn path_link_count(path: &Path) -> Option<u32> {
 
 const HARD_LINK_NOTE: &str = "not writable by the sandbox (hard link)";
 const PLACEHOLDER_NOTE: &str = "placeholder, removed on detach if empty";
+
+/// Whether a path below `root` goes through a link (a junction or symbolic link): a component
+/// BEFORE the last one is a reparse point, or with `with_last` the last one too. Nothing is
+/// followed; the walk stops at the first component that does not exist. One implementation for
+/// the launch check (`open_below`) and for attach (design 18.3): an access entry must never be
+/// applied through a link, because it would land outside the attached folder.
+///
+/// Three states (D-impl-129): a link, no link, and "cannot be checked" (a component that fails
+/// with an error other than NotFound, for example access denied). Attach skips an entry it cannot
+/// check, the launch check fails closed.
+fn link_in_path(root: &Path, relative: &str, with_last: bool) -> PathLink {
+    let parts: Vec<&str> = relative.split('\\').collect();
+    let checked = if with_last {
+        parts.len()
+    } else {
+        parts.len().saturating_sub(1)
+    };
+    let mut current = root.to_path_buf();
+    for part in &parts[..checked] {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(m) if is_link(m.file_attributes()) => return PathLink::Link,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return PathLink::Clear;
+            }
+            Err(_) => return PathLink::Unchecked,
+        }
+    }
+    PathLink::Clear
+}
+
+/// The result of [`link_in_path`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathLink {
+    /// A checked component is a link.
+    Link,
+    /// No link (a component that does not exist ends the walk).
+    Clear,
+    /// A component could not be checked (an error other than NotFound).
+    Unchecked,
+}
+
+/// Whether a table-named object is exempt from protection because it lies below a dependency
+/// tree (`in_modules`): only Repository and AutoRun names are. `.werkworker` is protected at any
+/// depth, as on macOS and Linux (design 18.4).
+pub(super) fn exempt_below_tree(in_modules: bool, relative: &str) -> bool {
+    in_modules
+        && crate::protected_paths::builtin_class_ending(relative)
+            != Some(crate::protected_paths::Class::WwState)
+}
 
 /// The missing directories (parents first) of a protected path below `root`, or `None` when
 /// something that is not a plain directory is in the way.
@@ -798,19 +997,22 @@ pub fn preflight_tree(
                     result.prelabelled.push(relative.clone());
                 }
                 let mut child_inside = inside;
+                // Below a dependency tree only Repository and AutoRun names are exempt:
+                // `.werkworker` keeps its protection at any depth (design 18.4).
                 if let Some(relative) = &relative
                     && !inside
-                    && !in_modules
+                    && !exempt_below_tree(in_modules, relative)
                     && deny.nested_match(relative)
                 {
                     nested.push(DenyList::target_for(relative, true));
                     child_inside = true;
                 }
+                // Dependency trees (`node_modules`, `site-packages`, `dist-packages`): nothing
+                // below them is protected by name, as on macOS and Linux (design 17.8).
                 let child_modules = in_modules
-                    || entry
-                        .file_name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case("node_modules");
+                    || crate::protected_paths::is_dependency_dir_name(
+                        &entry.file_name().to_string_lossy(),
+                    );
                 pending.push((path, child_inside, child_modules));
             } else {
                 result.files += 1;
@@ -822,7 +1024,10 @@ pub fn preflight_tree(
                         result.hardlink_files.push(relative.clone());
                     }
                 } else if let Some(relative) = &relative {
-                    if !inside && !in_modules && deny.nested_match(relative) {
+                    if !inside
+                        && !exempt_below_tree(in_modules, relative)
+                        && deny.nested_match(relative)
+                    {
                         nested.push(DenyList::target_for(relative, false));
                     }
                     if deny.secret_matches(&entry.file_name().to_string_lossy()) {
@@ -873,6 +1078,24 @@ pub fn preflight_tree(
     let mut seen = std::collections::HashSet::new();
     for relative in &deny.write {
         let path = root.join(relative);
+        // An entry behind a link (`.cargo` -> a folder elsewhere, then `.cargo\config.toml`)
+        // would be resolved through it: its deny entries would land outside the attached
+        // folder (design 18.3). Project-defined entries are covered too.
+        match link_in_path(root, relative, false) {
+            PathLink::Link => {
+                result.warnings.push(format!(
+                    "{relative} lies behind a link: NOT protected (nothing outside the folder is changed)"
+                ));
+                continue;
+            }
+            PathLink::Unchecked => {
+                result.warnings.push(format!(
+                    "{relative} cannot be checked: NOT protected; skipped"
+                ));
+                continue;
+            }
+            PathLink::Clear => {}
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(m) if is_link(m.file_attributes()) => result.warnings.push(format!(
                 "{relative} is a link: NOT protected (it cannot be changed; the sandbox cannot reach through it either)"
@@ -893,10 +1116,16 @@ pub fn preflight_tree(
             result.deny.push(target);
         }
     }
-    // Missing built-in paths at the root become empty protected directories: otherwise the
+    // Missing built-in FOLDERS at the root become empty protected directories: otherwise the
     // sandbox could create them itself (a `.git\config` with `core.fsmonitor` runs on the
-    // next `git status`; a `.werkworker\werk-config.json` redirects ww's endpoint).
-    for relative in &deny.nested {
+    // next `git status`; a `.werkworker\werk-config.json` redirects ww's endpoint). The file
+    // entries (`.npmrc`, `.cargo\config.toml`, ...) get no placeholder, a file cannot be one:
+    // a sandbox-made file with such a name is a blocking finding of the post-run scan.
+    // Placeholders for folder names added to the table later (`.idea`, `.devcontainer`) exist
+    // only for attachments made after that change: an existing attachment keeps the journal it
+    // was made with, and gets them after detach and attach. Its pre-run scan applies the new
+    // names (files and folders) to user-owned objects at the next start all the same.
+    for relative in deny.nested.iter().filter(|r| DenyList::folder_entry(r)) {
         let Some(chain) = missing_chain(root, relative) else {
             if relative.contains('\\') {
                 result.warnings.push(format!(
@@ -926,7 +1155,7 @@ pub fn preflight_tree(
             format!("More than {MAX_DENY_TARGETS} protected files; narrow the secret patterns")
         } else {
             format!(
-                "More than {MAX_DENY_TARGETS} protected paths (nested .git, .github\\workflows, .vscode, .husky or .werkworker folders); attach a smaller folder"
+                "More than {MAX_DENY_TARGETS} protected paths (nested .git, .github\\workflows, .vscode, .husky, .idea, .devcontainer or .werkworker folders, or files such as .npmrc); attach a smaller folder"
             )
         }));
     }
@@ -1424,6 +1653,10 @@ pub fn needs_reown(owner: &str, sids: &SandboxSids) -> bool {
 // Context, journal and manifest persistence
 // ---------------------------------------------------------------------------------------
 
+/// An owner lookup injected by tests (`None`: the owner cannot be read).
+#[cfg(test)]
+type OwnerLookup = Box<dyn Fn(&Path) -> Option<String>>;
+
 /// Everything the operations need from the (privileged) environment; tests build it with
 /// synthetic SIDs and temporary folders.
 pub struct Context {
@@ -1437,6 +1670,10 @@ pub struct Context {
     pub ancestors: AncestorScope,
     /// Keeps the provisioning root pinned for the operation.
     _pin: Option<Pinned>,
+    /// Tests only: an owner lookup for the owner check of the attach (an unelevated test cannot
+    /// make objects of two owners). Production always reads the real owner.
+    #[cfg(test)]
+    owner_lookup: Option<OwnerLookup>,
 }
 
 fn trusted_for(host: &str) -> String {
@@ -1458,7 +1695,23 @@ impl Context {
             trusted_sddl,
             ancestors: AncestorScope::Off,
             _pin: None,
+            #[cfg(test)]
+            owner_lookup: None,
         }
+    }
+
+    /// The owner check of an attach with the real owners (tests may inject a lookup).
+    fn check_owners(
+        &self,
+        root: &Path,
+        targets: &[DenyTarget],
+        unreadable: scan::Unreadable,
+    ) -> Result<scan::OwnersChecked> {
+        #[cfg(test)]
+        if let Some(lookup) = &self.owner_lookup {
+            return scan::check_owners_with(root, targets, &self.sids, lookup.as_ref(), unreadable);
+        }
+        scan::check_owners_with(root, targets, &self.sids, &scan::owner_of, unreadable)
     }
 
     /// The elevated path: administrator token, pinned trusted root, a complete manifest whose
@@ -1496,6 +1749,8 @@ impl Context {
             trusted_sddl: trusted_for(&manifest.host_sid),
             ancestors: AncestorScope::All,
             _pin: Some(pin),
+            #[cfg(test)]
+            owner_lookup: None,
         })
     }
 
@@ -1651,7 +1906,7 @@ pub struct WalkStats {
     pub failed: u64,
     pub failures: Vec<String>,
     /// Detach: links whose own sandbox entries were removed, handed back to the host, or
-    /// left owned by the sandbox (inside repository metadata; the first few listed).
+    /// left owned by the sandbox (inside protected configuration; the first few listed).
     pub links_stripped: u64,
     pub links_reowned: u64,
     pub links_left_owned: u64,
@@ -2336,6 +2591,7 @@ fn prepare_target(ctx: &Context, dir: &Path) -> Result<(PathBuf, File)> {
     let canonical = pin_chain(dir, &mut guards)
         .map_err(|e| refuse(format!("{}: {}", dir.display(), e.message)))?;
     check_location(&canonical, &ctx.locations)?;
+    check_not_inside_protected(&canonical)?;
     check_volume(&canonical)?;
     let file = open_object(&canonical, true)?;
     let metadata = file.metadata()?;
@@ -2854,6 +3110,9 @@ pub fn attach_with(
             ),
         ));
     }
+    // The owners of the deny targets, read with the real SIDs before anything on disk changes
+    // (a resumed attach runs it again: it never sets the flag without the check).
+    let owners = ctx.check_owners(&canonical, &preflight.deny, scan::Unreadable::Refuse)?;
     ctx.ensure_manifest_free()?;
     let mut journal = match existing {
         Some(journal) => journal,
@@ -2897,6 +3156,9 @@ pub fn attach_with(
                 prelabelled: Vec::new(),
                 ancestors_denied: false,
                 dirs_delete_denied: false,
+                owners_checked: false,
+                secret_patterns: Vec::new(),
+                raw_env_secret: false,
                 ancestor_grants: Vec::new(),
                 phase: "journal".into(),
                 objects_total: preflight.objects(),
@@ -2919,6 +3181,8 @@ pub fn attach_with(
     }
     journal.ancestors_denied = true;
     journal.dirs_delete_denied = true;
+    journal.owners_checked = true;
+    (journal.secret_patterns, journal.raw_env_secret) = deny.recorded_secrets();
     if serde_json::to_vec_pretty(&journal).map_or(usize::MAX, |b| b.len()) > MAX_DENY_JSON_BYTES {
         return Err(refuse(
             "The journal for this folder would be too large to record safely; attach a smaller folder",
@@ -2982,7 +3246,7 @@ pub fn attach_with(
     // No label inside protected paths and below the user's own Low labels.
     let mut no_label_below = std::collections::HashSet::new();
     // Pre-existing folders cannot be renamed or deleted by the sandbox (a rename to `.git`
-    // would keep the user as owner): not below node_modules, not inside protected paths
+    // would keep the user as owner): not below a dependency tree, not inside protected paths
     // (they have their own, inheritable denies).
     let mut modules_below = std::collections::HashSet::<PathBuf>::new();
     let mut protected_below = std::collections::HashSet::<PathBuf>::new();
@@ -3006,9 +3270,9 @@ pub fn attach_with(
                 let parent = path.parent();
                 let in_modules = parent.is_some_and(|p| modules_below.contains(p));
                 if in_modules
-                    || path
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("node_modules"))
+                    || path.file_name().is_some_and(|n| {
+                        crate::protected_paths::is_dependency_dir_name(&n.to_string_lossy())
+                    })
                 {
                     modules_below.insert(path.to_path_buf());
                 }
@@ -3079,6 +3343,8 @@ pub fn attach_with(
     // 4. Deny entries.
     journal.phase = "deny".into();
     let mut warnings = preflight.warnings.clone();
+    // Repository folders the sandbox made that were accepted as inert (design 18.9, D-impl-137).
+    warnings.extend(owners.inert_git.iter().map(|shown| sandbox_git_note(shown)));
     if inherited.label_skipped > 0 {
         warnings.push(format!(
             "{} objects keep their own integrity label and stay closed to the sandbox, for example {}",
@@ -3091,6 +3357,25 @@ pub fn attach_with(
     for target in journal.deny_targets.clone() {
         progress(format!("Protecting {}...", target.path));
         let path = canonical.join(&target.path);
+        // Never through a link in a parent folder: the entry would be applied outside the
+        // attached folder (design 18.3; also for an older journal or a resumed attach).
+        match link_in_path(&canonical, &target.path, false) {
+            PathLink::Link => {
+                warnings.push(format!(
+                    "{} lies behind a link: NOT protected; skipped",
+                    target.path
+                ));
+                continue;
+            }
+            PathLink::Unchecked => {
+                warnings.push(format!(
+                    "{} cannot be checked: NOT protected; skipped",
+                    target.path
+                ));
+                continue;
+            }
+            PathLink::Clear => {}
+        }
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             warnings.push(format!("{} no longer exists; skipped", target.path));
             continue;
@@ -3134,6 +3419,16 @@ pub fn attach_with(
     // `.github\workflows\x.yml`). Creating other files inside them stays allowed.
     for relative in ancestors_of(&journal.deny_targets) {
         let path = canonical.join(&relative);
+        match link_in_path(&canonical, &relative, false) {
+            PathLink::Link => continue,
+            PathLink::Unchecked => {
+                warnings.push(format!(
+                    "{relative} cannot be checked: NOT protected; skipped"
+                ));
+                continue;
+            }
+            PathLink::Clear => {}
+        }
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -3509,10 +3804,12 @@ pub struct DetachReport {
     pub hardlinks_stripped: u64,
     /// Placeholder directories removed again (they were empty).
     pub placeholders_removed: u64,
-    /// Objects below `.git`, `.husky`, `.vscode`, `.werkworker` created by the sandbox that
-    /// were NOT handed over to the user.
+    /// Objects named like a protected-path entry (`.git`, `.husky`, `.vscode`, `.werkworker`,
+    /// `.idea`, `.npmrc`, ...) or below one, created by the sandbox, that were NOT handed over
+    /// to the user.
     pub left_sandbox_owned: u64,
-    /// Host-owned `.git`, `.husky`, `.vscode`, `.werkworker` or `.github\workflows` objects found
+    /// Host-owned objects named like a protected-path entry (`.git`, `.husky`, `.vscode`,
+    /// `.werkworker`, `.github\workflows`, `.idea`, `.npmrc`, ...) found
     /// without the sandbox deny entries (created after the attach, never protected): review them.
     pub unprotected_metadata: Vec<String>,
     /// Parent folders whose metadata-only entry for this attachment was removed.
@@ -3535,13 +3832,23 @@ fn strip_object(file: &File, sids: &SandboxSids) -> Result<(bool, bool)> {
 }
 
 /// Whether an object at this path (relative to the folder) is one the sandbox could have
-/// created to run code with the user's rights later: `.git`, `.husky`, `.vscode`, `.werkworker`
-/// or anything below them, at any depth.
+/// created to run code with the user's rights later: an entry of the protected-path table
+/// (`.git`, `.husky`, `.vscode`, `.werkworker`, `.github\workflows`, `.idea`, `.devcontainer`,
+/// `.npmrc`, `.cargo\config.toml`, ...) or anything below one, at any depth. Files and
+/// multi-component entries are matched as consecutive components, so `.github` alone is not
+/// one, and `.cargo\config.toml` is although `.cargo` is not.
 fn arming_path(relative: &Path) -> bool {
-    relative.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy();
-        ARMING_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
-    })
+    crate::protected_paths::at_or_below_builtin_entry(&relative.to_string_lossy())
+}
+
+/// [`arming_path`] for a link: a link named like the first part of a multi-component entry
+/// (`.github`, `.cargo`) counts too (design 18.1). A junction `.cargo` -> `x` next to a
+/// sandbox-made `x\config.toml` would otherwise be handed over and read by the user's cargo.
+fn arming_link(relative: &Path) -> bool {
+    arming_path(relative)
+        || relative.file_name().is_some_and(|name| {
+            crate::protected_paths::is_first_component_name(&name.to_string_lossy())
+        })
 }
 
 /// The trustees of every DACL entry of one object (tests of the removal).
@@ -3595,8 +3902,14 @@ pub(super) fn emptied_note(path: &str, kind: Emptied) -> String {
         Emptied::Host => format!(
             "{path}: it had permissions only for the sandbox and now has no permission entries, so it cannot be opened (it can still be deleted). You own it: give it the folder's normal permissions (Explorer: Properties > Security > Advanced > Enable inheritance, or run icacls with /reset on that file in a terminal)"
         ),
+        // A file with a table name is protected configuration the sandbox wrote: the way out of
+        // D-impl-134 (delete it, recreate it yourself), never ownership of it (design 19.2).
+        Emptied::Sandbox if scan::sandbox_object_must_be_deleted(path, false) => format!(
+            "{path}: it has no permission entries left, so it cannot be opened, and it is still owned by the sandbox account. It is protected configuration the sandbox wrote, so do not take it over. {} Recreate it yourself if you need it",
+            scan::WAY_OUT
+        ),
         Emptied::Sandbox => format!(
-            "{path}: it has no permission entries left, so it cannot be opened, and it is still owned by the sandbox account: taking ownership needs an elevated terminal (takeown, then icacls with /reset on that file)"
+            "{path}: it has no permission entries left, so it cannot be opened, and it is still owned by the sandbox account: taking ownership needs an elevated terminal (takeown on that file without /r, then icacls with /reset on that file)"
         ),
         Emptied::Link => format!(
             "{path}: a link created by the sandbox; it now has no permission entries. Changing its permissions with Windows tools would act on what it points to, so do not reset it; review it and delete the link if you do not need it"
@@ -4032,7 +4345,7 @@ fn detach_without_journal(
         ));
         // Reviewed before anything is stripped, like a normal detach. Nothing is known about
         // the deny targets without the journal, so every protected-name object is judged.
-        progress("Looking for repository metadata created while attached...");
+        progress("Looking for protected configuration created while attached...");
         let known: Vec<DenyTarget> = Vec::new();
         let mut keep_dirs = std::collections::HashSet::<String>::new();
         match scan::scan_protected_names(
@@ -4046,18 +4359,18 @@ fn detach_without_journal(
             Ok(found) => {
                 for relative in found.unprotected {
                     report.problems.push(format!(
-                        "{relative}: repository metadata created while the folder was attached, never write-protected; review it before using git or the editor here"
+                        "{relative}: protected configuration created while the folder was attached, never write-protected; review it before using git or the editor here"
                     ));
                     report.unprotected_metadata.push(relative);
                 }
                 for relative in found.foreign {
                     report.problems.push(format!(
-                        "{relative}: a link, multi-link file or object of another owner named like repository metadata; review it before using git or the editor here"
+                        "{relative}: a link, multi-link file or object of another owner named like protected configuration; review it before using git or the editor here"
                     ));
                 }
                 for target in found.link_targets {
                     report.problems.push(format!(
-                        "{} is the target of a link named like repository metadata; it is not handed over to you",
+                        "{} is the target of a link named like protected configuration; it is not handed over to you",
                         target.display()
                     ));
                     keep_dirs.insert(norm(&target));
@@ -4067,7 +4380,7 @@ fn detach_without_journal(
                 return Err(WorkerError::new(
                     "detach_failed",
                     format!(
-                        "Repository metadata created while attached could not be checked ({}); nothing was changed, the record was kept",
+                        "Protected configuration created while attached could not be checked ({}); nothing was changed, the record was kept",
                         error.message
                     ),
                 ));
@@ -4111,7 +4424,7 @@ fn detach_without_journal(
         let mut strip_link =
             |path: &Path, file: &File, _: bool, shared: bool, stats: &mut WalkStats| {
                 let relative = path.strip_prefix(&resolved).unwrap_or(path);
-                let keep = arming_path(relative)
+                let keep = arming_link(relative)
                     || path
                         .parent()
                         .is_some_and(|parent| keep_owner_below.borrow().contains(parent));
@@ -4376,10 +4689,10 @@ fn detach_journal(ctx: &Context, journal: &mut AttachJournal) -> Result<DetachRe
                 "The folder is not owned by the user who attached it; nothing was changed",
             ));
         }
-        // Before anything is stripped: host-owned repository metadata that appeared after the
+        // Before anything is stripped: host-owned protected configuration that appeared after the
         // attach and was never write-protected (the launch scan protects it, but only when a
         // run is started) is reported, so the user reviews it before using the folder again.
-        progress("Looking for repository metadata created while attached...");
+        progress("Looking for protected configuration created while attached...");
         // Folders a junction with a protected name leads to are never handed over either:
         // re-owned, the junction would point git or the editor at user-owned content the
         // sandbox wrote.
@@ -4399,25 +4712,25 @@ fn detach_journal(ctx: &Context, journal: &mut AttachJournal) -> Result<DetachRe
             Ok(found) => {
                 for relative in found.unprotected {
                     report.problems.push(format!(
-                        "{relative}: repository metadata created while the folder was attached, never write-protected; review it before using git or the editor here"
+                        "{relative}: protected configuration created while the folder was attached, never write-protected; review it before using git or the editor here"
                     ));
                     report.unprotected_metadata.push(relative);
                 }
                 for relative in found.foreign {
                     report.problems.push(format!(
-                        "{relative}: a link, multi-link file or object of another owner named like repository metadata; review it before using git or the editor here"
+                        "{relative}: a link, multi-link file or object of another owner named like protected configuration; review it before using git or the editor here"
                     ));
                 }
                 for target in found.link_targets {
                     report.problems.push(format!(
-                        "{} is the target of a link named like repository metadata; it is not handed over to you",
+                        "{} is the target of a link named like protected configuration; it is not handed over to you",
                         target.display()
                     ));
                     keep_dirs.insert(norm(&target));
                 }
             }
             Err(error) => report.problems.push(format!(
-                "Repository metadata created while attached could not be checked: {}",
+                "Protected configuration created while attached could not be checked: {}",
                 error.message
             )),
         }
@@ -4475,7 +4788,7 @@ fn detach_journal(ctx: &Context, journal: &mut AttachJournal) -> Result<DetachRe
         let mut strip_link =
             |path: &Path, file: &File, _: bool, shared: bool, stats: &mut WalkStats| {
                 let relative = path.strip_prefix(&resolved).unwrap_or(path);
-                let keep = arming_path(relative)
+                let keep = arming_link(relative)
                     || path
                         .parent()
                         .is_some_and(|parent| keep_owner_below.borrow().contains(parent));
@@ -4511,11 +4824,10 @@ fn detach_journal(ctx: &Context, journal: &mut AttachJournal) -> Result<DetachRe
                     left_owned += 1;
                     if left_notes.len() < MAX_NOTES
                         && (marked
-                            || relative.file_name().is_some_and(|n| {
-                                ARMING_NAMES
-                                    .iter()
-                                    .any(|a| n.to_string_lossy().eq_ignore_ascii_case(a))
-                            }))
+                            || crate::protected_paths::builtin_entry_ending(
+                                &relative.to_string_lossy(),
+                            )
+                            .is_some())
                     {
                         left_notes.push(relative.to_string_lossy().into_owned());
                     }
@@ -4775,16 +5087,17 @@ fn open_below(root: &Path, relative: &str) -> std::result::Result<Option<File>, 
     if normalize_relative(relative).is_err() {
         return Err(drift(format!("Invalid protected path {relative}")));
     }
-    let mut current = root.to_path_buf();
-    for part in relative.split('\\') {
-        current.push(part);
-        match std::fs::symlink_metadata(&current) {
-            Ok(m) if is_link(m.file_attributes()) => {
-                return Err(drift(format!("{relative} is now a link")));
-            }
-            Ok(_) => {}
-            Err(_) => return Ok(None),
+    match link_in_path(root, relative, true) {
+        PathLink::Link => return Err(drift(format!("{relative} is now a link"))),
+        // Fail closed: what cannot be checked cannot be trusted.
+        PathLink::Unchecked => {
+            return Err(drift(format!("{relative} cannot be checked for links")));
         }
+        PathLink::Clear => {}
+    }
+    let current = root.join(relative);
+    if std::fs::symlink_metadata(&current).is_err() {
+        return Ok(None);
     }
     open_object(&current, false)
         .map(Some)
@@ -4800,6 +5113,18 @@ fn check_attachment(
     host: &str,
     guards: &mut Vec<File>,
 ) -> std::result::Result<(PathBuf, Vec<DenyTarget>), Fault> {
+    check_attachment_full(provisioning_root, manifest, entry, host, guards)
+        .map(|(canonical, denied, _)| (canonical, denied))
+}
+
+/// [`check_attachment`] that also returns the attachment's secret names (design 19.9).
+fn check_attachment_full(
+    provisioning_root: &Path,
+    manifest: &ProvisionManifest,
+    entry: &Attachment,
+    host: &str,
+    guards: &mut Vec<File>,
+) -> std::result::Result<(PathBuf, Vec<DenyTarget>, DenyList), Fault> {
     if !valid_id(&entry.id) {
         return Err(drift("Invalid attachment id"));
     }
@@ -4908,6 +5233,7 @@ fn check_attachment(
     super::appcontainer::verify_low_directory(root_file.as_raw_handle())
         .map_err(|_| drift("The folder no longer carries the inheritable Low integrity label"))?;
     if !journal.dirs_delete_denied
+        || !journal.owners_checked
         || ![
             &manifest.user_sid,
             &manifest.appcontainer_sid,
@@ -4956,7 +5282,7 @@ fn check_attachment(
     // that was added means the folder lacks the review R0 protections: not accepted.
     // Same for the delete deny on pre-existing folders (renaming one to `.git` would make
     // user-owned repository metadata the sandbox wrote).
-    if !journal.ancestors_denied || !journal.dirs_delete_denied {
+    if !journal.ancestors_denied || !journal.dirs_delete_denied || !journal.owners_checked {
         return Err(Fault {
             health: AttachmentHealth::Partial,
             message: format!(
@@ -4992,7 +5318,8 @@ fn check_attachment(
         }
     }
     guards.push(root_file);
-    Ok((canonical, journal.deny_targets))
+    let names = DenyList::recorded_names(&journal.secret_patterns, journal.raw_env_secret);
+    Ok((canonical, journal.deny_targets, names))
 }
 
 /// Launch check: the folder is a verified attachment of this provisioning. Returns its
@@ -5056,11 +5383,60 @@ pub fn attachment_admits(manifest_path: &Path, workspace: &Path) -> bool {
 
 pub use scan::Finding;
 
+/// The receipt lines of a check, by kind (design 18.9 D-impl-137, design 19.3 D-impl-141).
+#[derive(Debug, Default)]
+pub(super) struct ScanLines {
+    /// Findings (they block the next start), and a check that could not be recorded.
+    pub findings: Vec<String>,
+    /// Notes on repository folders the sandbox made.
+    pub repository: Vec<String>,
+    /// Report-only notes.
+    pub report_only: Vec<String>,
+}
+
+impl ScanLines {
+    fn extend(&mut self, other: ScanLines) {
+        self.findings.extend(other.findings);
+        self.repository.extend(other.repository);
+        self.report_only.extend(other.report_only);
+    }
+
+    /// All lines: findings, then repository notes, then report-only notes (what a check alone
+    /// reports; tests read it).
+    #[cfg(test)]
+    pub(super) fn into_lines(self) -> Vec<String> {
+        let mut lines = self.findings;
+        lines.extend(self.repository);
+        lines.extend(self.report_only);
+        lines
+    }
+
+    /// The receipt of a launch: the findings of BOTH scans first (the receipt keeps a limited
+    /// number of lines, and a finding must never fall behind a note), then the table-name notes
+    /// of the pre-run scan, then the repository notes and the report-only notes of the
+    /// post-run scan, and the secret lines of the pre-run scan LAST (capped, so they cannot
+    /// push a safe.directory warning out of the receipt).
+    pub(super) fn receipt(
+        self,
+        pre_run_notes: Vec<String>,
+        secret_lines: Vec<String>,
+    ) -> Vec<String> {
+        let mut lines = self.findings;
+        lines.extend(pre_run_notes);
+        lines.extend(self.repository);
+        lines.extend(self.report_only);
+        lines.extend(secret_lines);
+        lines
+    }
+}
+
 /// What the pre-run scan hands to the launch.
 #[derive(Debug, Default)]
 pub(super) struct PreRun {
-    /// Receipt lines.
+    /// Receipt lines of the table names (protected new configuration).
     pub notes: Vec<String>,
+    /// Receipt lines of the secret files (design 19.9), capped; the receipt shows them last.
+    pub secrets: Vec<String>,
     /// The attached folders this launch checked, for the post-run scan.
     pub folders: Vec<ScannedFolder>,
 }
@@ -5210,6 +5586,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The receipt line for a repository folder the sandbox made (`git init`, `cargo new`, a
+/// clone): inert and never blocking, because git refuses it while it belongs to the sandbox
+/// account (design 8, D-impl-133). git's own hint is the danger, so the line says so FIRST: the
+/// receipt cuts long lines at the end, so the path comes last (design 18.9, D-impl-137).
+fn sandbox_git_note(shown: &str) -> String {
+    format!(
+        "never add this repository folder to safe.directory (git suggests that): the sandbox made it and can still change it. Delete it, or clone it yourself: {shown}"
+    )
+}
+
 fn finding_note(root: &Path, finding: &Finding) -> String {
     format!(
         "the sandbox created repository/config metadata that your own git or editor could run: {} ({}, owned by {}) - review it with `ww sandbox review`",
@@ -5229,10 +5615,15 @@ fn compare_and_record(
     id: &str,
     denied: &[DenyTarget],
     baseline: &std::collections::HashMap<String, String>,
-) -> Result<(Vec<String>, std::collections::HashMap<String, String>)> {
-    let (found, report_only, seen) =
+) -> Result<(ScanLines, std::collections::HashMap<String, String>)> {
+    let (found, report_only, sandbox_git, seen) =
         match scan::post_run_scan(root, sids, denied, baseline, scan::ScanLimits::default()) {
-            Ok(result) => (result.findings, result.report_only, result.seen),
+            Ok(result) => (
+                result.findings,
+                result.report_only,
+                result.sandbox_git,
+                result.seen,
+            ),
             // An unfinished check verifies nothing: it blocks like a finding.
             Err(error) => (
                 vec![Finding {
@@ -5246,18 +5637,13 @@ fn compare_and_record(
                     shape: false,
                 }],
                 Vec::new(),
+                Vec::new(),
                 Default::default(),
             ),
         };
-    let mut notes: Vec<String> = report_only
-        .iter()
-        .map(|(path, kind)| {
-            format!(
-                "the sandbox created {} ({kind}, owned by the sandbox account); it does not block further runs, review it before you use it",
-                plain(&finding_full(root, path)).display()
-            )
-        })
-        .collect();
+    // Findings first (they block the next start), then the notes on repository folders the
+    // sandbox made, then the report-only notes: the receipt keeps a limited number of lines.
+    let mut notes = ScanLines::default();
     if !found.is_empty() {
         let mut all = read_findings(provisioning_root, id);
         for finding in &found {
@@ -5269,8 +5655,21 @@ fn compare_and_record(
             }
         }
         write_findings(provisioning_root, id, &all)?;
-        notes.extend(found.iter().map(|f| finding_note(root, f)));
+        notes
+            .findings
+            .extend(found.iter().map(|f| finding_note(root, f)));
     }
+    notes.repository.extend(
+        sandbox_git
+            .iter()
+            .map(|path| sandbox_git_note(&plain(&finding_full(root, path)).display().to_string())),
+    );
+    notes.report_only.extend(report_only.iter().map(|(path, kind)| {
+        let shown = plain(&finding_full(root, path)).display().to_string();
+        format!(
+            "the sandbox created {shown} ({kind}, owned by the sandbox account); it does not block further runs, review it before you use it"
+        )
+    }));
     Ok((notes, seen))
 }
 
@@ -5752,7 +6151,7 @@ pub(super) fn admission_check(
             Err(()) => Some(Default::default()),
         };
         let mut kept = Vec::new();
-        for (id, root, denied) in &folders {
+        for (id, root, denied, _) in &folders {
             if let Some(baseline) = part_of(id) {
                 let (_, seen) =
                     compare_and_record(provisioning_root, root, &sids, id, denied, &baseline)?;
@@ -5808,10 +6207,10 @@ pub(super) fn abandon_pre_run(
     }
 }
 
-type VerifiedFolder = (String, PathBuf, Vec<DenyTarget>);
+type VerifiedFolder = (String, PathBuf, Vec<DenyTarget>, DenyList);
 
 /// Every attached folder of the provisioning, verified like a launch in it: (id, verified
-/// folder, deny targets), and the ids of folders that no longer exist (unplugged, renamed):
+/// folder, deny targets, secret names), and the ids of folders that no longer exist (unplugged, renamed):
 /// nothing there can be checked now, so their pending part is carried on.
 fn verified_folders(
     provisioning_root: &Path,
@@ -5825,8 +6224,9 @@ fn verified_folders(
             continue;
         }
         let mut guards = Vec::new();
-        let (root, denied) = check_attachment(provisioning_root, manifest, entry, host, &mut guards)
-            .map_err(|fault| {
+        let (root, denied, names) =
+            check_attachment_full(provisioning_root, manifest, entry, host, &mut guards).map_err(
+                |fault| {
                 let way_out = if fault.health == AttachmentHealth::JournalPending {
                     "`ww sandbox attach <folder>` completes the interrupted attach, or `ww sandbox detach <folder>` removes it"
                 } else {
@@ -5840,10 +6240,62 @@ fn verified_folders(
                         fault.message
                     ),
                 )
-            })?;
-        folders.push((entry.id.clone(), root, denied));
+            },
+            )?;
+        folders.push((entry.id.clone(), root, denied, names));
     }
     Ok((folders, missing))
+}
+
+/// The receipt lines of the secret files one scan protected, only noted or could not look for
+/// (design 19.9): one line per file or folder, the path shown as data.
+#[derive(Debug, Default)]
+struct SecretLines {
+    /// Folders the secret-only walk did not check.
+    not_checked: Vec<String>,
+    /// Files that stay readable.
+    not_protected: Vec<String>,
+    /// Files that were protected.
+    protected: Vec<String>,
+}
+
+fn secret_receipt(root: &Path, outcome: &scan::ScanOutcome) -> SecretLines {
+    let shown = |relative: &str| {
+        if relative.is_empty() {
+            plain(root).display().to_string()
+        } else {
+            plain(&root.join(relative)).display().to_string()
+        }
+    };
+    let mut lines = SecretLines::default();
+    lines
+        .not_checked
+        .extend(outcome.secrets_unchecked.iter().map(|(relative, why)| {
+            format!(
+                "secret files below this folder were NOT checked ({why}): {}",
+                shown(relative)
+            )
+        }));
+    if let Some((first, left)) = &outcome.secrets_limit {
+        lines.not_checked.push(format!(
+            "secret files were NOT all checked (the check reached its limit); {left} folder(s) left, the first: {}",
+            shown(first)
+        ));
+    }
+    lines.not_protected.extend(
+        outcome.secrets_noted.iter().map(|(relative, why)| {
+            format!("secret file NOT protected ({why}): {}", shown(relative))
+        }),
+    );
+    lines
+        .protected
+        .extend(outcome.secrets_protected.iter().map(|relative| {
+            format!(
+                "protected new secret file (the sandbox can neither read nor change it): {}",
+                shown(relative)
+            )
+        }));
+    lines
 }
 
 /// Records one folder's refusals (and, after sandbox activity, what the scan protected there:
@@ -5885,8 +6337,12 @@ fn record_refusals(
 /// PRE-RUN scan of EVERY attached folder of the provisioning, whatever folder the launch is
 /// for (all launches share the three sandbox SIDs, so a run anywhere can write into any
 /// attached folder): first finishes the post-run check of a run that never did (marker),
-/// refuses while any folder has unreviewed findings, then protects repository metadata the
-/// user created since the last scan and writes one marker with every folder's baseline. A
+/// refuses while any folder has unreviewed findings, then protects configuration (repository
+/// metadata, editor and tool settings) and secret files (design 19.9) the user created since
+/// the last scan and writes one marker with every folder's baseline. A secret file that
+/// cannot be protected (several names, another owner, permissions), and a folder the
+/// secret-only walk could not look into or reach before its budget ran out, are receipt lines
+/// in [`PreRun::secrets`], never a refusal. A
 /// folder that cannot be verified refuses the launch. Must run while the invocation lock is
 /// held, with no tree of this provisioning alive, and before the payload starts. With
 /// `after_activity` a sandbox may have been running since the last scan (a retained session
@@ -5900,6 +6356,14 @@ pub(super) fn pre_run_scan(
 ) -> Result<PreRun> {
     let sids = SandboxSids::from_manifest(manifest);
     let (folders, missing) = verified_folders(provisioning_root, manifest, host)?;
+    // An attachment made inside protected data (before the rule existed, or by moving a
+    // folder) is refused at every start, like a workspace on macOS and Linux (D-impl-76).
+    // The same launch also refuses a folder that holds werkWorker's own folders (a `--store`
+    // inside it): the sandbox could reach them (design 18.5).
+    let hard_dirs = crate::protected_paths::user_hard_dirs();
+    for (_, root, _, _) in &folders {
+        check_launch_root(root, &hard_dirs)?;
+    }
     let parts = read_parts(provisioning_root, manifest);
     // The baseline of a folder and whether a check against it is owed (a run that never
     // finished, or the folder was away since).
@@ -5913,7 +6377,7 @@ pub(super) fn pre_run_scan(
     // A run whose post-run check never completed, or a folder that was away: everything
     // unprotected and new since its baseline (its last known state; all of it when there is
     // none) is a finding, whatever the scan below would otherwise bless.
-    for (id, root, denied) in &folders {
+    for (id, root, denied, _) in &folders {
         if let Some((baseline, true)) = part_of(id) {
             compare_and_record(provisioning_root, root, &sids, id, denied, &baseline)?;
         }
@@ -5932,7 +6396,7 @@ pub(super) fn pre_run_scan(
         .collect();
     write_marker(provisioning_root, manifest, carried.clone(), false)?;
     let mut pending = 0;
-    for (id, root, _) in &folders {
+    for (id, root, _, _) in &folders {
         let all = read_findings(provisioning_root, id);
         let kept = still_there(root, all.clone());
         if kept.len() != all.len() {
@@ -5951,14 +6415,16 @@ pub(super) fn pre_run_scan(
     }
     let (mut notes, mut scanned, mut refused) = (Vec::new(), Vec::new(), Vec::<String>::new());
     let mut refusals = 0;
-    for (id, root, denied) in folders {
-        let outcome = scan::scan_recording(
+    let mut secret_lines = SecretLines::default();
+    for (id, root, denied, names) in folders {
+        let outcome = scan::scan_recording_with(
             &root,
             &sids,
             &denied,
             scan::ScanMode::Protect,
             scan::ScanLimits::default(),
             true,
+            Some(&names),
         )?;
         if !outcome.refusals.is_empty() {
             // Every refusal is recorded as a finding: `ww sandbox review` lists it and
@@ -5977,12 +6443,16 @@ pub(super) fn pre_run_scan(
             let shown = plain(&root.join(relative)).display().to_string();
             if after_activity {
                 format!(
-                    "protected repository metadata created while the sandbox was running; it may contain content the sandbox wrote, review .git\\config and the hooks: {shown}"
+                    "protected configuration created while the sandbox was running; it may contain content the sandbox wrote, review it before using git or your editor (for .git: the config and the hooks): {shown}"
                 )
             } else {
-                format!("protected new repository metadata: {shown}")
+                format!("protected new configuration (repository, editor or tool settings): {shown}")
             }
         }));
+        let found = secret_receipt(&root, &outcome);
+        secret_lines.not_checked.extend(found.not_checked);
+        secret_lines.not_protected.extend(found.not_protected);
+        secret_lines.protected.extend(found.protected);
         scanned.push(ScannedFolder {
             id,
             root,
@@ -6000,6 +6470,14 @@ pub(super) fn pre_run_scan(
         }
         return Err(WorkerError::new("attach_metadata_unsafe", message));
     }
+    // The secret lines travel apart: the receipt puts them LAST (after the findings, the table
+    // notes, the repository notes and the report-only notes), capped, so a tree full of secret
+    // files cannot push a safe.directory warning out of the receipt.
+    let secrets = crate::runtime::attach_notes::cap_secret_lines(
+        secret_lines.not_checked,
+        secret_lines.not_protected,
+        secret_lines.protected,
+    );
     // Open only when something was scanned: a check after the run is then owed.
     let open = !scanned.is_empty();
     let parts: Vec<PendingFolder> = scanned
@@ -6014,12 +6492,13 @@ pub(super) fn pre_run_scan(
     write_marker(provisioning_root, manifest, parts, open)?;
     Ok(PreRun {
         notes,
+        secrets,
         folders: scanned,
     })
 }
 
 /// POST-RUN scan of every folder the pre-run scan checked, after the payload's job drained
-/// and still under the invocation lock: whatever repository metadata, link, gitfile or
+/// and still under the invocation lock: whatever protected configuration, link, gitfile or
 /// bare-repository-shaped folder is neither protected nor in the folder's baseline appeared
 /// during the run and is sandbox-made. Findings are recorded in host-only files (launches are
 /// refused until they are reviewed) and returned as receipt lines. The marker is cleared only
@@ -6029,9 +6508,9 @@ pub(super) fn post_run_scan(
     provisioning_root: &Path,
     manifest: &ProvisionManifest,
     folders: &[ScannedFolder],
-) -> Result<Vec<String>> {
+) -> Result<ScanLines> {
     let sids = SandboxSids::from_manifest(manifest);
-    let (mut notes, mut failed) = (Vec::new(), None);
+    let (mut notes, mut failed) = (ScanLines::default(), None);
     // What each check saw becomes the folder's last known state (and, should the marker grow
     // over its bound, the baseline the pre-run scan took instead).
     let (mut last_known, mut fallback) = (Vec::new(), Vec::new());
@@ -6150,6 +6629,19 @@ pub struct FindingInfo {
     pub owner: String,
 }
 
+impl FindingInfo {
+    /// The id `ww sandbox review` shows for this finding and `--accept-id` takes
+    /// ([`attach_notes::finding_id`](crate::runtime::attach_notes::finding_id) over the folder,
+    /// the path and the kind as listed).
+    pub fn id(&self) -> String {
+        crate::runtime::attach_notes::finding_id(
+            &self.folder.to_string_lossy(),
+            &self.path.to_string_lossy(),
+            &self.kind,
+        )
+    }
+}
+
 fn read_manifest_file(manifest_path: &Path) -> Option<ProvisionManifest> {
     std::fs::read(manifest_path)
         .ok()
@@ -6187,7 +6679,9 @@ pub fn list_findings(manifest_path: &Path) -> Vec<FindingInfo> {
 /// finding stays (the next launch would only refuse again). A path that is gone is simply
 /// cleared. The path may be given as `ww sandbox review` printed it (invisible characters
 /// shown as `?`) when exactly one finding prints like that. Needs no administrator rights.
-/// Returns what was done.
+/// An object with a table name that the SANDBOX owns (outside dependency trees, `.werkworker`
+/// at any depth, any name but a `.git` folder) is never accepted: it can only be deleted
+/// (`review_unresolved`, design 18.2). Returns what was done.
 pub fn accept_finding(manifest_path: &Path, wanted: &Path) -> Result<String> {
     let safe = |text: &str| crate::runtime::attach_notes::sanitize_full(text);
     let not_found = || {
@@ -6235,7 +6729,7 @@ pub fn accept_finding(manifest_path: &Path, wanted: &Path) -> Result<String> {
             return Err(WorkerError::new(
                 "review_ambiguous",
                 safe(&format!(
-                    "{} matches {} unreviewed findings as printed (their names differ only in characters shown as `?`). Nothing was accepted. Delete the objects you do not want, or pass the path with its exact characters",
+                    "{} matches {} unreviewed findings as printed (their names differ only in characters shown as `?`). Nothing was accepted. Delete the objects you do not want, or accept one by its id (`ww sandbox review --accept-id <id>`, the id the listing shows for each of them)",
                     wanted.display(),
                     many.len()
                 )),
@@ -6255,6 +6749,37 @@ pub fn accept_finding(manifest_path: &Path, wanted: &Path) -> Result<String> {
     }
     write_findings(root, &entry.id, &all)?;
     Ok(message)
+}
+
+/// The finding that `ww sandbox review --accept-id <id>` names: exactly one of `findings`.
+/// No match is `review_not_found` (list the findings again); several are `review_ambiguous`.
+pub(super) fn finding_for_id(findings: &[FindingInfo], id: &str) -> Result<PathBuf> {
+    let wanted = id.trim().to_ascii_lowercase();
+    let safe = crate::runtime::attach_notes::sanitize_full(id.trim());
+    let mut hits = findings.iter().filter(|f| f.id() == wanted);
+    match (hits.next(), hits.next()) {
+        (Some(one), None) => Ok(one.path.clone()),
+        (None, _) => Err(WorkerError::new(
+            "review_not_found",
+            format!(
+                "There is no unreviewed finding with id {safe}. List the findings again with `ww sandbox review`: an id changes when the finding does, and one that was reviewed or whose object is gone is no longer listed"
+            ),
+        )),
+        (Some(_), Some(_)) => Err(WorkerError::new(
+            "review_ambiguous",
+            format!(
+                "The id {safe} names more than one unreviewed finding. Nothing was accepted. List the findings again with `ww sandbox review`, and delete the objects you do not want"
+            ),
+        )),
+    }
+}
+
+/// `ww sandbox review --accept-id <id>`: lists the findings again (as the listing did), takes
+/// the one with that id and accepts its path through [`accept_finding`]. The id never contains
+/// a name the sandbox chose, so it is safe to paste (design 19.1).
+pub fn accept_finding_id(manifest_path: &Path, id: &str) -> Result<String> {
+    let path = finding_for_id(&list_findings(manifest_path), id)?;
+    accept_finding(manifest_path, &path)
 }
 
 /// What accepting an existing finding does, mirroring the launch scan for that one object:
@@ -6294,7 +6819,18 @@ fn retry_protection(
         let git_dir = finding_full(&entry.path, via);
         scan::bare_repository_shaped(&git_dir) && !scan::sandbox_owned(&git_dir, &sids)
     });
-    if !DenyList::default().nested_match(&finding.path) && !scan::still_shaped(&full) && !via_live {
+    // A link named like the first part of a multi-component entry (`.cargo`, `.github`) is a
+    // finding of its own (design 18.1): it is judged as a link below, not cleared as "no
+    // metadata".
+    let first_component_link = is_link(metadata.file_attributes())
+        && full.file_name().is_some_and(|name| {
+            crate::protected_paths::is_first_component_name(&name.to_string_lossy())
+        });
+    if !DenyList::default().nested_match(&finding.path)
+        && !first_component_link
+        && !scan::still_shaped(&full)
+        && !via_live
+    {
         return Ok(if finding.shape || finding.via.is_some() {
             " (it no longer looks like repository metadata; nothing was changed)"
         } else {
@@ -6303,19 +6839,17 @@ fn retry_protection(
             " (cleared; nothing was changed: it is not repository metadata itself, and the next launch checks it again)"
         });
     }
-    // Nothing below node_modules is protected; the next launch only records it.
-    let below_modules = Path::new(&finding.path).parent().is_some_and(|parent| {
-        parent
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case("node_modules"))
-    });
+    // Nothing below a dependency tree is protected by name, except `.werkworker` (design 18.4);
+    // the next launch only records the rest.
+    let below_modules = crate::protected_paths::exempt_in_dependency_tree(&finding.path);
     let multi = !metadata.is_dir() && path_link_count(&full).is_some_and(|n| n > 1);
     if is_link(metadata.file_attributes()) || multi {
         if below_modules {
             return Ok("");
         }
         return Err(unresolved(format!(
-            "{shown} is a link (a junction, a symbolic link or a file with several names). Links named like repository metadata are never followed or protected, so the next run would be refused again. Delete the link itself (a junction with `rmdir \"{shown}\"`, which leaves its target alone; a file with `del \"{shown}\"`), then accept again"
+            "{shown} is a link (a junction, a symbolic link or a file with several names). Links named like protected configuration are never followed or protected, so the next run would be refused again. {} Then accept again",
+            scan::link_way_out(is_folder_link(metadata.file_attributes()))
         )));
     }
     let owner = open_object(&full, false)
@@ -6326,8 +6860,23 @@ fn retry_protection(
         .map_or(scan::OwnerClass::Other, |o| scan::owner_class(o, &sids));
     match class {
         scan::OwnerClass::Sandbox => {
+            // A `.git` folder the sandbox owns is inert (git refuses it) and clears. Any other
+            // table name outside dependency trees (`.vscode`, `.npmrc`, a gitfile, ...) can only
+            // be deleted (design 18.2): as owner the sandbox keeps WRITE_DAC and could rewrite
+            // an accepted object in place, so nothing would hold afterwards.
+            if scan::sandbox_object_must_be_deleted(&finding.path, metadata.is_dir()) {
+                return Err(unresolved(format!(
+                    "{shown}: {}",
+                    scan::written_by_sandbox("accept again")
+                )));
+            }
+            // An exempt object below a dependency tree is not judged at all, as in the `Other`
+            // branch; the git sentence only fits a `.git` folder.
+            if below_modules {
+                return Ok("");
+            }
             return Ok(
-                " (it is owned by the sandbox account: your git does not open it, and it was left as it is)",
+                " (it is owned by the sandbox account and was left as it is: git does not open a repository folder the sandbox owns)",
             );
         }
         scan::OwnerClass::Other if below_modules => return Ok(""),
@@ -6335,7 +6884,8 @@ fn retry_protection(
             let Ok(owner) = owner.as_deref() else {
                 // An owner nobody can read is treated as the sandbox's: delete only.
                 return Err(unresolved(format!(
-                    "The owner of {shown} cannot be read, so it is treated as written by the sandbox and werkWorker cannot protect it. Delete it (do not take ownership of it), then accept again"
+                    "The owner of {shown} cannot be read, so it is treated as written by the sandbox and werkWorker cannot protect it. {} Then accept again",
+                    scan::WAY_OUT
                 )));
             };
             let label = scan::owner_label(owner, &sids);
@@ -6391,7 +6941,10 @@ fn accept_next_step(failure: &scan::Unprotectable) -> String {
     if failure.sandbox_owned {
         // Taking these over would hand the user content the sandbox wrote (a config with
         // core.fsmonitor, hooks): the only way out is deleting it.
-        "Some of it is owned by the sandbox account, so the sandbox wrote it: delete it (do not take ownership of it, your git would then run what the sandbox wrote), then accept again".to_owned()
+        format!(
+            "Some of it is owned by the sandbox account, so the sandbox wrote it. {} Then accept again",
+            scan::WAY_OUT
+        )
     } else if failure.links {
         "Delete the links (a junction with `rmdir`, which leaves its target alone; a file with `del`), then accept again".to_owned()
     } else if failure.foreign_owner {
@@ -6403,7 +6956,32 @@ fn accept_next_step(failure: &scan::Unprotectable) -> String {
     }
 }
 
-/// Per attached folder: repository metadata owned by the sandbox account (made by the payload;
+/// Known repository folders (attach targets) are no findings and the scans skip them: the ones
+/// the sandbox owns get the safe.directory warning in doctor and status (design 18.9,
+/// D-impl-137). Only the owner of each target is read; nothing is walked.
+fn known_sandbox_git_notes(
+    canonical: &Path,
+    denied: &[DenyTarget],
+    sids: &SandboxSids,
+) -> Vec<String> {
+    denied
+        .iter()
+        .filter(|target| {
+            target.dir
+                && !crate::protected_paths::inside_dependency_tree(&target.path)
+                && scan::is_git_folder(&target.path, true)
+        })
+        .map(|target| canonical.join(&target.path))
+        .filter(|path| {
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && !is_link(m.file_attributes()))
+                && scan::sandbox_owned(path, sids)
+        })
+        .map(|path| sandbox_git_note(&plain(&path).display().to_string()))
+        .collect()
+}
+
+/// Per attached folder: protected configuration owned by the sandbox account (made by the payload;
 /// inert for git while attached, never handed over at detach), sandbox-made findings not yet
 /// reviewed, or a note that the check could not finish. Read-only, no administrator rights;
 /// folders without anything are left out. Texts are made safe to print.
@@ -6437,6 +7015,11 @@ pub fn sandbox_owned_metadata(manifest_path: &Path) -> Vec<(PathBuf, Vec<String>
         if let Ok((canonical, denied)) =
             check_attachment(root, &manifest, entry, &host, &mut guards)
         {
+            lines.extend(
+                known_sandbox_git_notes(&canonical, &denied, &sids)
+                    .iter()
+                    .map(|note| safe(note)),
+            );
             match scan::scan_protected_names(
                 &canonical,
                 &sids,
@@ -6644,8 +7227,9 @@ pub(super) fn project_metadata_trusted_with(
     let not_yours = |path: &Path, owner: &str| {
         if sandbox.is_some_and(|sids| sids.all().contains(&owner)) {
             format!(
-                "{} is owned by the sandbox account, so it was written by the sandbox: delete it (do not take ownership of it: settings the sandbox wrote can send your API key elsewhere), then set up the project settings again",
-                path.display()
+                "{} is owned by the sandbox account, so it was written by the sandbox, and its settings could send your API key elsewhere. {} Then set up the project settings again",
+                path.display(),
+                scan::WAY_OUT
             )
         } else {
             let label = super::account_label(owner).map_or_else(
@@ -6892,6 +7476,18 @@ pub fn plan_attachment(
         Locations::from_manifest(&manifest, root, None),
         trusted_for(&host),
     );
+    plan_attachment_in(ctx, &manifest, &host, dir, deny, on_progress)
+}
+
+/// [`plan_attachment`] with its context given (tests inject the owner lookup through it).
+fn plan_attachment_in(
+    ctx: Context,
+    manifest: &ProvisionManifest,
+    host: &str,
+    dir: &Path,
+    deny: &DenyList,
+    on_progress: &mut dyn FnMut(u64),
+) -> Result<AttachPlan> {
     let (canonical, _file) = {
         let mut guards = Vec::new();
         let canonical = pin_chain(dir, &mut guards)
@@ -6911,7 +7507,7 @@ pub fn plan_attachment(
         (canonical, file)
     };
     // An attached folder is not walked again: repeating the attach never counts or changes it.
-    let already_attached = recorded_as_attached(&ctx, &manifest, &canonical)?;
+    let already_attached = recorded_as_attached(&ctx, manifest, &canonical)?;
     if !manifest
         .attachments
         .iter()
@@ -6920,11 +7516,22 @@ pub fn plan_attachment(
     {
         refuse_sandbox_entries(&ctx.sids, &_file, &canonical)?;
     }
-    let preflight = if already_attached {
+    let mut preflight = if already_attached {
         Preflight::default()
     } else {
         preflight_tree(&canonical, deny, on_progress)?
     };
+    // The refusal the elevated step would give for an object the sandbox wrote, or a link inside
+    // protected configuration, shows here too (design 18.9, D-impl-137). An owner this step
+    // cannot read without administrator rights is checked again by the elevated step.
+    if !already_attached {
+        let checked = ctx.check_owners(&canonical, &preflight.deny, scan::Unreadable::Defer)?;
+        for shown in checked.unread {
+            preflight.warnings.push(format!(
+                "{shown}: the owner cannot be read here; checked again by the administrator step"
+            ));
+        }
+    }
     // Read-only look at the parents' permissions (no administrator rights needed); a parent it
     // cannot read is listed too, because the elevated step may still need to change it. For an
     // attached folder only the parents whose entry is really missing are listed (its journal

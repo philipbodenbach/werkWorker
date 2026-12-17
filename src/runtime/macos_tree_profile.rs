@@ -6,7 +6,7 @@ use super::{Result, WorkerError};
 use std::path::{Path, PathBuf};
 
 pub(super) const BACKEND: &str = "seatbelt-tree";
-pub(super) const PROFILE_VERSION: u32 = 2;
+pub(super) const PROFILE_VERSION: u32 = 3;
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// CA bundle inside the sandbox (the `/private/etc/ssl` read grant covers it).
 pub(super) const CA_BUNDLE: &str = "/private/etc/ssl/cert.pem";
@@ -23,7 +23,7 @@ pub(super) const TOOLCHAIN_DIR_SLOTS: usize = super::toolchain_dirs::MAX_TOOLCHA
 // process of the same user still succeed (macOS 26.6, found by the boundary test of
 // `tests/macos_process_tree.rs`); with the explicit deny first, only members of the same
 // sandbox answer.
-pub(super) const TREE_PROFILE: &str = r#"(version 1)
+pub(super) const TREE_PROFILE_TEMPLATE: &str = r#"(version 1)
 (deny default)
 (deny mach-task-special-port-get)
 (deny mach-task-special-port-set)
@@ -92,6 +92,13 @@ pub(super) const TREE_PROFILE: &str = r#"(version 1)
     (allow network-outbound (remote tcp (string-append "localhost:" (param "PROXY_PORT")))))
 "#;
 
+/// The profile that runs: the template with its `.werkworker` line replaced by the generated
+/// protection block (design 4.1). Built once; the descriptor hashes this text.
+pub(super) fn tree_profile() -> &'static str {
+    static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROFILE.get_or_init(|| super::macos::protect::generate(TREE_PROFILE_TEMPLATE))
+}
+
 /// Fixed gate text: waits for `go` on fd 3, then runs the payload. Hashed into the descriptor.
 pub(super) const GATE: &str = r#"IFS= read -r g <&3 && [ "$g" = go ] && exec 3<&- && exec -- "$@""#;
 
@@ -117,6 +124,8 @@ pub(super) struct ProfileParams {
     pub(super) writable: bool,
     /// 0 means no network rule.
     pub(super) proxy_port: u16,
+    /// What this launch protects, from the launch scan (see `macos_protect::launch_params`).
+    pub(super) plan: super::launch_scan::LaunchPlan,
 }
 
 fn text(path: &Path, what: &str) -> Result<String> {
@@ -173,7 +182,7 @@ impl ProfileParams {
         let mut out = vec![
             SANDBOX_EXEC.to_owned(),
             "-p".to_owned(),
-            TREE_PROFILE.to_owned(),
+            tree_profile().to_owned(),
         ];
         if self.toolchain_dirs.len() > TOOLCHAIN_DIR_SLOTS {
             return Err(WorkerError::new(
@@ -207,6 +216,12 @@ impl ProfileParams {
             };
             params.push((format!("TOOLCHAIN_DIR_{slot}"), value));
         }
+        // The protection slots of the plan of this launch; a launch without findings and
+        // secrets leaves them empty.
+        params.extend(super::macos::protect::launch_params(
+            &self.plan,
+            &self.workspace,
+        )?);
         for (key, value) in params {
             out.push("-D".to_owned());
             out.push(format!("{key}={value}"));
@@ -215,6 +230,27 @@ impl ProfileParams {
         out.extend(gate_argv(payload));
         Ok(out)
     }
+}
+
+/// The payload environment as the tree descriptor shows it, built by [`environment`] itself
+/// with placeholders for the run's private temp, toolchain, developer directory, SDK, proxy
+/// token and port, so the descriptor cannot drift from the code (design 13.5 M7). `network` is
+/// `None` for an offline run, else whether cargo goes online.
+pub(super) fn environment_entries(network: Option<bool>) -> Vec<String> {
+    let placeholder = |name: &str| PathBuf::from(format!("<{name}>"));
+    let mut entries = environment(
+        &placeholder("private-temp"),
+        &placeholder("toolchain"),
+        &placeholder("developer-dir"),
+        &placeholder("sdk-root"),
+        network.map(|cargo| ("<proxy-token>", 0, cargo)),
+    )
+    .unwrap_or_default();
+    for entry in &mut entries {
+        *entry = entry.replace("127.0.0.1:0", "127.0.0.1:<proxy-port>");
+    }
+    entries.extend(super::payload_env::descriptor_entries());
+    entries
 }
 
 /// `.../X.app/Contents/Developer` -> `.../X.app/Contents`; any other directory is its own root
@@ -343,12 +379,17 @@ pub(super) mod test_support {
 mod tests {
     #[test]
     fn tree_profile_denies_werkworker_writes_after_the_workspace_grant() {
-        let allow = TREE_PROFILE
+        let profile = tree_profile();
+        let allow = profile
             .find("(allow file-write* (subpath (param \"WORKSPACE\")))")
             .unwrap();
-        let deny = TREE_PROFILE
-            .find("(deny file-write* (subpath (string-append (param \"WORKSPACE\") \"/.werkworker\")))")
-            .expect("tree profile must protect .werkworker");
+        let deny = profile
+            .find("; Protected-path block")
+            .expect("tree profile must hold the protection block");
+        assert!(
+            !profile.contains("(subpath (string-append (param \"WORKSPACE\") \"/.werkworker\"))"),
+            "the template line must be replaced"
+        );
         assert!(
             deny > allow,
             "the deny must follow the allow (last match wins)"
@@ -373,6 +414,7 @@ mod tests {
             toolchain_dirs: Vec::new(),
             writable: true,
             proxy_port,
+            plan: Default::default(),
         }
     }
 
@@ -521,14 +563,14 @@ mod tests {
         p.toolchain_dirs = vec![PathBuf::from("/opt/a"), PathBuf::from("/opt/b")];
         let argv = p.sandbox_exec_argv(&["x".into()]).unwrap();
         // The profile text is the same constant for every list; the values are only -D.
-        assert_eq!(argv[2], TREE_PROFILE);
+        assert_eq!(argv[2], tree_profile());
         for (slot, value) in [(0, "/opt/a"), (1, "/opt/b"), (2, ""), (15, "")] {
             assert!(
                 argv.contains(&format!("TOOLCHAIN_DIR_{slot}={value}")),
                 "{slot}"
             );
         }
-        assert!(!TREE_PROFILE.contains("/opt/a"));
+        assert!(!tree_profile().contains("/opt/a"));
         for bad in [
             "/",
             "rel",
@@ -676,6 +718,104 @@ mod tests {
         assert!(bad.sandbox_exec_argv(&["x".into()]).is_err());
     }
 
+    /// Pinned digest of the generated tree profile. A change here changes the approval hash
+    /// of every user: bump `PROFILE_VERSION` with it.
+    const GOLDEN_TREE_PROFILE_SHA256: &str =
+        "e321c1e6b193fbf3162a566ab2b6407679d3bc34a721d2de673881c3e2320a1f";
+
+    #[test]
+    fn golden_generated_tree_profile() {
+        let text = tree_profile();
+        assert_eq!(
+            crate::runtime::hash(text.as_bytes()),
+            GOLDEN_TREE_PROFILE_SHA256,
+            "generated tree profile changed; full text:\n{text}"
+        );
+        // Only the `.werkworker` line differs from the template.
+        let line =
+            "(deny file-write* (subpath (string-append (param \"WORKSPACE\") \"/.werkworker\")))\n";
+        let (before, after) = TREE_PROFILE_TEMPLATE.split_once(line).unwrap();
+        assert_eq!(
+            text,
+            format!("{before}{}{after}", super::super::macos::protect::block())
+        );
+    }
+
+    #[test]
+    fn descriptor_environment_names_the_payload_entries() {
+        let entries = environment_entries(None);
+        for wanted in [
+            "GIT_CONFIG_COUNT=4",
+            "GIT_CONFIG_VALUE_3=<workspace>",
+            "GIT_OPTIONAL_LOCKS=0",
+            "HUSKY=0",
+        ] {
+            assert!(entries.iter().any(|e| e == wanted), "{wanted}");
+        }
+    }
+
+    #[test]
+    fn descriptor_environment_lists_everything_the_payload_gets() {
+        // Offline: the cargo switch is part of the list.
+        let offline = environment_entries(None);
+        assert!(
+            offline.contains(&"CARGO_NET_OFFLINE=true".to_owned()),
+            "{offline:?}"
+        );
+        assert!(offline.contains(&"CARGO_HOME=<private-temp>/cargo-home".to_owned()));
+        // With the proxy every variable `environment` sets is named, secrets as placeholders.
+        for cargo in [false, true] {
+            let listed = environment_entries(Some(cargo));
+            let real = environment(
+                Path::new("<private-temp>"),
+                Path::new("<toolchain>"),
+                Path::new("<developer-dir>"),
+                Path::new("<sdk-root>"),
+                Some(("<proxy-token>", 0, cargo)),
+            )
+            .unwrap();
+            for line in &real {
+                let shown = line.replace("127.0.0.1:0", "127.0.0.1:<proxy-port>");
+                assert!(listed.contains(&shown), "{shown} is missing: {listed:?}");
+            }
+            for name in ["HTTPS_PROXY", "SSL_CERT_FILE", "GIT_CEILING_DIRECTORIES"] {
+                assert!(
+                    listed.iter().any(|l| l.starts_with(&format!("{name}="))),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                listed.iter().any(|l| l.starts_with("CARGO_HTTP_PROXY=")),
+                cargo
+            );
+            assert!(
+                !listed.iter().any(|l| l.contains("secret")),
+                "no real token: {listed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn argv_carries_every_protection_slot_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = params(dir.path(), 0);
+        let argv = p.sandbox_exec_argv(&["x".into()]).unwrap();
+        let escaped = super::super::macos::protect::escape(p.workspace.to_str().unwrap()).unwrap();
+        assert!(
+            argv.contains(&format!("WORKSPACE_RE={escaped}")),
+            "{argv:?}"
+        );
+        for (prefix, count) in [
+            ("SECRETS_RE_", 16),
+            ("PROTECTED_RE_", 4),
+            ("ANCESTORS_RE_", 8),
+        ] {
+            for slot in 0..count {
+                assert!(argv.contains(&format!("{prefix}{slot}=")), "{prefix}{slot}");
+            }
+        }
+    }
+
     #[test]
     fn profile_text_has_no_forbidden_grants() {
         for forbidden in [
@@ -686,9 +826,9 @@ mod tests {
             "network-bind",
             "network-inbound",
         ] {
-            assert!(!TREE_PROFILE.contains(forbidden), "{forbidden}");
+            assert!(!tree_profile().contains(forbidden), "{forbidden}");
         }
-        assert_eq!(PROFILE_VERSION, 2);
+        assert_eq!(PROFILE_VERSION, 3);
         assert_eq!(BACKEND, "seatbelt-tree");
     }
 

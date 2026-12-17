@@ -1,4 +1,6 @@
 //! Multi-model delegation through one authenticated Werk origin. No live model.
+#[path = "support/platform.rs"]
+mod platform;
 mod support;
 use serde_json::{Value, json};
 use std::sync::{
@@ -209,7 +211,9 @@ async fn automatic_review_uses_subagent_model_with_existing_limits_and_permissio
         .await
         .unwrap();
     let root = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let engine = WorkerEngine::builder(Arc::new(provider))
+        .sandbox(store.sandbox())
         .build()
         .await
         .unwrap();

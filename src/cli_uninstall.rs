@@ -498,6 +498,98 @@ fn schedule_delete(_files: &[PathBuf], _dirs: &[PathBuf]) -> Result<String> {
     ))
 }
 
+/// macOS and Linux: after the data purge the review store goes too (a purge never clears
+/// it). The dry run lists the open findings; while a sandboxed command is running (a locked
+/// run file) nothing is removed and the failure joins the others.
+#[cfg(unix)]
+fn review_store_step(loc: &Locations, dry: bool, failures: &mut Vec<String>) {
+    use werk_worker::runtime::{review_guard::Settings, review_ops, review_render};
+    let Some(dir) = loc.review_store_dir() else {
+        return;
+    };
+    let verb = if dry { "Would remove" } else { "Removed" };
+    match review_ops::remove_store(&Settings::at(&dir), dry) {
+        Ok(removal) => {
+            for leftover in &removal.leftovers {
+                println!(
+                    "{verb} {} (review store folder an interrupted uninstall left)",
+                    leftover.display()
+                );
+            }
+            if !removal.existed {
+                return;
+            }
+            for file in &removal.damaged {
+                println!(
+                    "Damaged review store (no lock file): {}",
+                    review_render::escape_display(file)
+                );
+            }
+            for finding in &removal.findings {
+                match finding.earlier {
+                    // Not at its path with its identity: relative paths, never full ones.
+                    Some(root) => println!(
+                        "Open finding in the earlier folder {} ({}:{}): {}",
+                        review_render::escape_display(&finding.workspace),
+                        root.dev,
+                        root.ino,
+                        review_render::escape_display(&finding.path)
+                    ),
+                    None => println!(
+                        "Open finding {}",
+                        review_render::display_full(&finding.workspace, &finding.path)
+                    ),
+                }
+            }
+            for run in &removal.runs {
+                println!(
+                    "Run file {} ({}{})",
+                    run.name,
+                    run.state,
+                    run.workspace
+                        .as_deref()
+                        .map(|w| format!(" in {}", review_render::escape_display(w)))
+                        .unwrap_or_default()
+                );
+            }
+            for claim in &removal.claims {
+                println!("Claim file {claim}");
+            }
+            for temp in &removal.temps {
+                println!(
+                    "Interrupted write {} (removed by the next launch)",
+                    review_render::escape_display(temp)
+                );
+            }
+            for unknown in &removal.unknown {
+                println!(
+                    "Unknown file {} (not a file of the review store)",
+                    review_render::escape_display(unknown)
+                );
+            }
+            for (workspace, count) in &removal.acknowledged {
+                println!(
+                    "Record with only acknowledged keys in {} ({count})",
+                    review_render::escape_display(workspace)
+                );
+            }
+            for (workspace, count) in &removal.kept {
+                println!(
+                    "Record with only owned entries in {} ({count})",
+                    review_render::escape_display(workspace)
+                );
+            }
+            println!("{verb} {} (review store)", dir.display());
+        }
+        Err(error) if dry => println!(
+            "Would not remove {} (review store): {}",
+            dir.display(),
+            error.message
+        ),
+        Err(error) => failures.push(error.message),
+    }
+}
+
 fn confirm(args: &UninstallArgs, plan: &Plan) -> Result<bool> {
     if args.yes || args.dry_run {
         return Ok(true);
@@ -575,6 +667,8 @@ async fn execute(
         if report.entries.is_empty() {
             println!("No stored data found.");
         }
+        #[cfg(unix)]
+        review_store_step(loc, dry, &mut failures);
     } else {
         println!("Stored data kept (--keep-data); `ww data list` shows where it is.");
     }

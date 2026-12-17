@@ -88,7 +88,7 @@ use std::{
 };
 
 /// Largest accepted job description.
-const MAX_JOB_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_JOB_BYTES: usize = 1024 * 1024;
 /// The host must deliver the whole job description within this time.
 const JOB_DEADLINE: Duration = Duration::from_secs(5);
 const TICK_MS: i32 = 10;
@@ -1506,10 +1506,14 @@ mod tests {
 
     #[test]
     fn exec_wait_distinguishes_eof_report_and_silence() {
-        // EOF without bytes: exec succeeded.
+        // EOF without bytes: exec succeeded. The wait is generous on purpose: on macOS
+        // `pipe` has no CLOEXEC variant, so between `pipe` and `F_DUPFD_CLOEXEC` a concurrent
+        // `Command::spawn` in another test thread (the real sandbox tests) can inherit the
+        // write end, and EOF then arrives only when that child exits. The silence case below
+        // keeps its short wait: it is meant to time out.
         let (read, write) = pipe_pair();
         unsafe { libc::close(write) };
-        assert_eq!(wait_exec(read, 1000), Exec::Started);
+        assert_eq!(wait_exec(read, 15_000), Exec::Started);
         unsafe { libc::close(read) };
 
         // A five-byte report is a setup failure with that stage and detail.

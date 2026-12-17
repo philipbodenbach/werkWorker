@@ -85,7 +85,10 @@ impl Sandbox {
                     "temporary_resources":"private /tmp", "descendants":"PID namespace teardown",
                     "host_exit_cleanup":true, "inode_bound_workspace":true,
                     "seccomp":linux_seccomp::descriptor(),
-                    "resource_scope":"per-process rlimits; UID process ceiling, not aggregate cgroup quotas"
+                    "start_gate":{"kind":"sh-script", "sha256":hash(linux_tree::GATE_SCRIPT)},
+                    "resource_scope":"per-process rlimits; UID process ceiling, not aggregate cgroup quotas",
+                    "protected_paths":crate::protected_paths::POLICY_VERSION,
+                    "environment":linux_environment_entries()
                 })
             }
         };
@@ -250,7 +253,11 @@ impl Sandbox {
         let process = self.linux_probe(&path).await;
         #[cfg(target_os = "macos")]
         let process = async {
-            let workspace = Workspace::open(&path).await?;
+            // The probe workspace and its private review store sit side by side in the scratch
+            // folder and go away together; the probe runs through the guarded launch path.
+            let ws = path.join("ws");
+            std::fs::create_dir(&ws)?;
+            let workspace = Workspace::open(&ws).await?;
             let descriptor = self.execution_description(&workspace, false).await?;
             // The tree profile is probed with `cargo --version` through the full launch.
             let probe: Vec<String> = match &self.native.macos_process_tree {
@@ -263,9 +270,11 @@ impl Sandbox {
                 ],
                 None => vec!["/usr/bin/true".into()],
             };
-            let result = self
-                .run(&workspace, false, &probe, ".", CancellationToken::new())
-                .await?;
+            let result = super::review_guard::with_private_store(
+                path.join("store"),
+                self.run(&workspace, false, &probe, ".", CancellationToken::new()),
+            )
+            .await?;
             if result.exit_code != Some(0) || result.timed_out || result.cancelled {
                 return Err(WorkerError::new(
                     "sandbox_probe_failed",
@@ -416,16 +425,72 @@ impl Drop for ProbeDir {
 }
 
 /// `remove_dir_all` removes a symlink or junction as a link and does not enter its target.
+///
+/// NotFound counts as success only for the folder itself. After an apparent success the path
+/// is checked once more: a folder that still exists (an entry made by a write that was still
+/// running) is reported as "not empty", which the callers retry.
 fn remove_probe_tree(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
+    match remove_attempt(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::DirectoryNotEmpty,
+            "the probe folder still exists after its removal",
+        )),
+    }
+}
+
+#[cfg(not(test))]
+fn remove_attempt(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(path)
+}
+
+// Test seam: a thread-local number of removal attempts that fail with ENOTEMPTY without
+// removing anything, as a write that is still running makes them fail.
+#[cfg(test)]
+thread_local! {
+    static INJECTED_NOT_EMPTY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // Attempts that return `Ok(())` without removing anything (the "still exists after
+    // success" case).
+    static INJECTED_NO_OP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn remove_attempt(path: &Path) -> std::io::Result<()> {
+    let injected = INJECTED_NOT_EMPTY.with(|count| {
+        let left = count.get();
+        count.set(left.saturating_sub(1));
+        left > 0
+    });
+    if injected {
+        return Err(std::io::Error::from(std::io::ErrorKind::DirectoryNotEmpty));
+    }
+    let no_op = INJECTED_NO_OP.with(|count| {
+        let left = count.get();
+        count.set(left.saturating_sub(1));
+        left > 0
+    });
+    if no_op {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(path)
 }
 
 fn transient_removal_error(error: &std::io::Error) -> bool {
     // Windows: 5 access denied and 32 sharing violation while a handle closes.
-    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+    // Unix: ENOTEMPTY (a write that was still running made an entry after the listing) and
+    // EBUSY (a mount point or a file that is still being released).
+    (cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32)))
+        || (cfg!(unix)
+            && matches!(
+                error.kind(),
+                std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::ResourceBusy
+            ))
 }
 
 #[cfg(test)]
@@ -469,6 +534,46 @@ mod probe_dir_tests {
         // The folder is created on the first poll; then the future is dropped mid-flight.
         let _ = tokio::time::timeout(Duration::from_millis(1), future).await;
         assert_eq!(leftovers(base.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_retries_a_removal_that_fails_with_not_empty() {
+        let base = tempfile::tempdir().unwrap();
+        let probe = ProbeDir::create(base.path()).unwrap();
+        std::fs::write(probe.path.join("late"), b"x").unwrap();
+        INJECTED_NOT_EMPTY.with(|count| count.set(2));
+        drop(probe);
+        INJECTED_NOT_EMPTY.with(|count| count.set(0));
+        assert_eq!(leftovers(base.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_retries_a_removal_that_fails_with_not_empty() {
+        let base = tempfile::tempdir().unwrap();
+        let mut probe = ProbeDir::create(base.path()).unwrap();
+        std::fs::write(probe.path.join("late"), b"x").unwrap();
+        INJECTED_NOT_EMPTY.with(|count| count.set(2));
+        let result = probe.remove().await;
+        INJECTED_NOT_EMPTY.with(|count| count.set(0));
+        result.unwrap();
+        assert_eq!(leftovers(base.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_still_exists_is_not_a_success() {
+        let base = tempfile::tempdir().unwrap();
+        let probe = ProbeDir::create(base.path()).unwrap();
+        // The attempt reports success without removing: the check after it must turn that into
+        // the transient kind, and the folder is still there; only a real removal ends it.
+        INJECTED_NO_OP.with(|count| count.set(1));
+        let error = remove_probe_tree(&probe.path).unwrap_err();
+        assert!(transient_removal_error(&error), "{error}");
+        assert!(probe.path.exists());
+        remove_probe_tree(&probe.path).unwrap();
+        assert!(!probe.path.exists());
     }
 
     #[tokio::test]

@@ -100,7 +100,7 @@ ww data purge --kind all --all --include-config
 | `lpac-profiles` | Windows: AppContainer profile folders `werkWorker.v*` in `%LOCALAPPDATA%\Packages`, with the workspace when a saved session identifies it. Listed only. | `ww sandbox remove-workspace-profiles <workspace>` |
 | `windows-tree` | Windows process-tree provisioning read from `native-sandbox.json`: manifest, runtime root, workspace and size. Listed only. | `ww sandbox remove` |
 | `attachments` | Windows: existing project folders attached with `ww sandbox attach`, read from the provisioning manifest and verified against the real folder and its journal. State `attached`, `partial` (a protection is missing), `drift` (the folder no longer matches) or `journal pending` (an attach or detach was interrupted). Listed only: removing an attachment means detaching it, which restores the folder's original permissions and removes the parent-folder (ancestor) entries it added; the folder and its files are never deleted. | `ww sandbox detach <folder>` |
-| `review-findings` | Windows: repository/config metadata in attached folders that a sandboxed run created, or that a launch could not protect (`findings-<id>.json` in the provisioning folder), not reviewed yet. Every launch waits while one is pending. | `ww sandbox review` (and `--accept <path>`); `ww data purge` refuses and points there |
+| `review-findings` | The review store of the [protected-path policy](security.md#post-run-check-and-review). **macOS and Linux:** `<state home>/werk-worker/sandbox-review` (`$XDG_STATE_HOME` or `~/.local/state`), listed read-only. One entry per finding of the post-run check, with its id, and the other things the store holds (see below). **Windows:** repository/config metadata in attached folders that a sandboxed run created, or that a launch could not protect (`findings-<id>.json` in the provisioning folder), not reviewed yet. Every launch waits while one is pending. | `ww sandbox review` (and `--accept-id <id>`; `--accept <path>` also works, for scripts); `ww data purge` never clears a finding and points there. `ww uninstall` removes the macOS and Linux store |
 | `sandbox-cargo-cache` | Windows: the sandbox's offline cargo cache `{private temp}\cargo`, filled by `ww sandbox fetch`; one entry holding its contents. Purging empties the folder without deprovisioning; it is refused while a sandbox run (or a fetch) is active, and `--kind all` skips it then. | `ww data purge --kind sandbox-cargo-cache --all` |
 | `sandbox-workspace` | Windows: the default workspace `%USERPROFILE%\werkworker-workspace` that `ww sandbox remove` kept while no sandbox is set up (the next `ww sandbox setup` refuses an existing folder). Listed only when it holds files (they are yours: delete it yourself or use `--workspace`); an empty folder is purged by `ww data purge --kind sandbox-workspace --all` (explicit kind only, `--kind all` skips it). | `ww data purge --kind sandbox-workspace --all` |
 | `fetch-work` | Windows: leftover `ww-fetch-*` work folders of `ww sandbox fetch` in `%LOCALAPPDATA%\werkWorker\fetch` (manifest copies and staged downloads; removed automatically after 24 hours). Purging is refused while a sandbox run is active. | `ww data purge --kind fetch-work --all` |
@@ -186,6 +186,41 @@ identity, the original security descriptor, what was added, the protected paths,
   behind with `ww sandbox remove --keep-unrestorable-attachments`; a clone of the drive with
   the same volume serial number can make a folder look present or moved, so check the
   message before you act on it.
+- **Findings files.** A run in an attached folder can leave findings: repository or configuration metadata (any name of the [protected-path table](security.md#the-protected-path-table)) that the sandbox made, or that a start could not protect. They are kept in the host-only file `findings-<id>.json` in the provisioning folder, one per attached folder. `ww data list --kind review-findings` shows them (state `unreviewed`, with the owner of the object). `ww data purge` never clears one. `ww sandbox review --accept-id <id>` (or `--accept <path>`) retries the protection of one object. An object that the sandbox owns can only be deleted ([Windows](security.md#commands-in-the-sandbox)). `ww sandbox detach <folder>` lists findings that were never reviewed and then deletes the file. A pending marker `scan-pending.json` in the same folder holds the baseline of the check after the run; `detach` removes only its own folder's part of it.
+
+### The review store (macOS and Linux)
+
+`ww data list --kind review-findings` reads the review store without changing it. A missing store is listed as absent; nothing is created. The `state` column says what each entry is (`src/cli_data.rs:1374-1650`):
+
+| State | What it is | What clears it |
+| --- | --- | --- |
+| `unreviewed` | A finding of the post-run check in a workspace. The detail names the kind, the class, the time, the number of owned records in that workspace and the finding's id (12 hex characters). It blocks further runs in that workspace until reviewed. | `ww sandbox review --accept-id <id>` after you looked at it (`--accept <path>` also works, for scripts) |
+| `earlier folder` | A finding of a folder that is no longer at its recorded path with its identity. Paths are shown relative to that folder. | `ww sandbox review --accept-id <id>` only |
+| `kept` | A record that holds only owned entries: secret files that the sandbox made inside dependency trees, kept so that it cannot change them. No open finding. | Stays; `ww uninstall` removes it with the store |
+| `acknowledged` | A record that holds only acknowledged earlier folders (pointers that were accepted). No open finding. | Stays; `ww uninstall` removes it with the store |
+| `unreadable record` | A record file that cannot be read. Its findings are unknown, and it blocks its workspace until reviewed. | `ww sandbox review --accept-id <id>` removes it |
+| `orphan run` | An interrupted run, or a check that is pending. The detail gives the pending check id. | `ww sandbox review` runs the check again; an id can be dropped with `--accept-id <id>` under the rules in [Post-run check and review](security.md#post-run-check-and-review) |
+| `broken run` | A run file that cannot be read, so its check cannot complete. | `ww sandbox review --accept-id <id>` drops it |
+| `live run`, `claimed run` | A sandboxed command is running now, or a werkWorker process is checking the run file. | Ends by itself |
+| `claim file` | Shows that a run file is being checked. Stale when nobody holds it. | Removed by the next launch or `ww uninstall` |
+| `interrupted write` | A temporary file of an interrupted write. | Removed by the next launch |
+| `unknown file` | A file in the store folder that is not a store file. | Stays until `ww uninstall` removes the store folder |
+| `damaged review store (no lock file)` | The folder holds files but no lock file, so its findings cannot be trusted. | `ww sandbox review` repairs it |
+| `leftover` | A folder `.sandbox-review.removing-<id>` next to the store, which an interrupted `ww uninstall` renamed. | `ww uninstall` |
+| `unusable` | The store could not be read; the detail gives the reason. | Fix what the message names |
+
+`ww data purge` never clears any of these. `ww sandbox remove` leaves the store.
+
+`ww uninstall` removes the store after the other stored data (`src/cli_uninstall.rs:501-585`). The dry run (`ww uninstall --dry-run`) lists first, and removes nothing:
+
+- leftover removal folders;
+- a damaged store, with its file names;
+- every open finding, as `Open finding <path>` (in an earlier folder: with the folder and its identity, and the relative path);
+- every run file with its state, every claim file, every interrupted write and every unknown file;
+- records that hold only acknowledged keys or only owned entries;
+- the store folder itself.
+
+The real run prints the same lines with "Removed". While a sandboxed command is running (a locked run file) or a run is being checked, nothing is removed and the uninstall reports the failure (`sandbox_busy`); in the dry run it says "Would not remove" and gives the reason. Under the hood the store folder is first renamed to `.sandbox-review.removing-<id>` under the store lock and then deleted; if the process stops in between, the leftover is listed and removed by the next `ww uninstall` (`src/runtime/review_ops.rs:965-976`).
 
 ### Network option of the process sandbox
 

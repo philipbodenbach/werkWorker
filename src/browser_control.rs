@@ -324,13 +324,8 @@ impl Tool for BrowserTool {
                 "Browser action cancelled before dispatch",
             ));
         }
-        if let Some(path) = args["workspace_path"].as_str()
-            && json!(hash(ctx.workspace.read(path, 4 * 1024 * 1024).await?)) != args["entry_sha256"]
-        {
-            return Err(error(
-                "write_conflict",
-                "Workspace browser entry changed since preparation; open the current file again",
-            ));
+        if let Some(path) = args["workspace_path"].as_str() {
+            check_workspace_entry(&ctx.workspace, path, &args["entry_sha256"]).await?;
         }
         let settings: crate::browser_policy::BrowserSettings = args
             .get("_browser_settings")
@@ -1356,6 +1351,23 @@ async fn broker(
     Ok(json!({"status":status,"headers":headers,"body":STANDARD.encode(body)}))
 }
 
+/// The workspace page of a browser session still has the hash it had at preparation. A
+/// protected file is refused, never hashed (D-impl-151).
+async fn check_workspace_entry(
+    workspace: &crate::runtime::Workspace,
+    path: &str,
+    expected: &Value,
+) -> Result<()> {
+    let bytes = crate::protected_paths::read_unprotected(workspace, path, 4 * 1024 * 1024).await?;
+    if &json!(hash(bytes)) != expected {
+        return Err(error(
+            "write_conflict",
+            "Workspace browser entry changed since preparation; open the current file again",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod host_panel_tests {
     use super::*;
@@ -1521,5 +1533,37 @@ mod host_panel_tests {
             .unwrap_err();
             assert_eq!(result.code, "browser_control_denied");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod protected_entry_tests {
+    use super::*;
+    use crate::protected_paths::read_fixture::*;
+
+    #[tokio::test]
+    async fn the_session_entry_check_refuses_protected_names_and_compares_free_ones() {
+        let (_dir, workspace) = workspace().await;
+        let current = json!(hash(b"<p>hi</p>"));
+        for path in PROTECTED {
+            let error = check_workspace_entry(&workspace, path, &current)
+                .await
+                .unwrap_err();
+            assert_refused(&error, path);
+        }
+        check_workspace_entry(&workspace, "page.html", &current)
+            .await
+            .unwrap();
+        let error = check_workspace_entry(&workspace, "page.html", &json!("0"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "write_conflict");
+        check_workspace_entry(
+            &workspace,
+            ".git/HEAD",
+            &json!(hash(b"ref: refs/heads/main\n")),
+        )
+        .await
+        .unwrap();
     }
 }

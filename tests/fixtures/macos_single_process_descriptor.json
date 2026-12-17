@@ -2,14 +2,25 @@
   "api_status": "sandbox-exec-is-deprecated; native-probes-required",
   "backend": "seatbelt-single-process",
   "cleanup": "single-child-supervisor-reaps-before-completion",
-  "configuration_version": 9,
+  "configuration_version": 10,
   "contract_version": 2,
   "cwd_namespace": "native-host-path",
   "environment": [
     "PATH=/usr/bin:/bin",
     "HOME=<private-temp>",
     "TMPDIR=<private-temp>",
-    "LANG=C.UTF-8"
+    "LANG=C.UTF-8",
+    "GIT_CONFIG_COUNT=4",
+    "GIT_CONFIG_KEY_0=credential.helper",
+    "GIT_CONFIG_VALUE_0=",
+    "GIT_CONFIG_KEY_1=core.hooksPath",
+    "GIT_CONFIG_VALUE_1=/dev/null",
+    "GIT_CONFIG_KEY_2=core.fsmonitor",
+    "GIT_CONFIG_VALUE_2=false",
+    "GIT_CONFIG_KEY_3=safe.directory",
+    "GIT_CONFIG_VALUE_3=<workspace>",
+    "GIT_OPTIONAL_LOCKS=0",
+    "HUSKY=0"
   ],
   "fixed_limits": {
     "core_bytes": 0,
@@ -50,7 +61,8 @@
     ]
   },
   "persistent_workspace_identity": false,
-  "profile_sha256": "a3ec2e04b3478a0c3845cd6b275282e38511880601e62124987609afcfc963dd",
+  "profile_sha256": "91aba13f6affa9dc4a8609c511f43b881d8f0f2557b2ad930a88654da5c9e1db",
+  "protected_paths": 1,
   "readonly_runtime": [
     "/System/Library",
     "/usr/lib",

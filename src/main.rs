@@ -21,6 +21,9 @@ mod cli_sandbox_linux;
 mod cli_sandbox_macos;
 #[path = "cli_sandbox_net.rs"]
 mod cli_sandbox_net;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "cli_sandbox_review.rs"]
+mod cli_sandbox_review;
 #[path = "cli_sandbox_setup.rs"]
 mod cli_sandbox_setup;
 #[path = "cli_sandbox_tui.rs"]
@@ -261,7 +264,7 @@ enum DoctorCommand {
     Attach(cli_sandbox_setup::AttachArgs),
     /// Windows: restore an attached project folder's original permissions (one administrator prompt).
     Detach(cli_sandbox_setup::DetachArgs),
-    /// Windows: list repository/config metadata that a sandboxed run created in an attached folder (blocks further runs until reviewed); `--accept <path>` marks one as reviewed.
+    /// List the protected files, folders and links that a sandboxed run created or that a launch could not protect (blocks further runs in that folder until reviewed); `--accept-id <id>` or `--accept <path>` marks one as reviewed. Windows, macOS and Linux.
     Review(cli_sandbox_setup::ReviewArgs),
     /// Windows: load the project's dependencies into the sandbox's offline cargo cache (runs `cargo fetch --locked` outside the sandbox; copies only manifests; no project code runs).
     Fetch(cli_sandbox_fetch::FetchArgs),

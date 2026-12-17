@@ -6,6 +6,15 @@ use std::{os::fd::AsRawFd, path::PathBuf, process::Command, time::Duration};
 use tokio_util::sync::CancellationToken;
 use werk_worker::runtime::{NativeSandboxConfig, Sandbox, Workspace};
 
+#[path = "support/platform.rs"]
+mod platform;
+
+/// The injected review store of a test: next to the workspace folder, so it goes with the
+/// test's temporary folder and the real state home is never used.
+fn store_next_to(workspace: &std::path::Path) -> PathBuf {
+    workspace.parent().unwrap().join("review-store")
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     workspace: Workspace,
@@ -41,6 +50,7 @@ impl Fixture {
             native: NativeSandboxConfig {
                 macos_path_based_workspace: true,
                 macos_system_task_access: true,
+                review_store: Some(store_next_to(&workspace_path)),
                 ..Default::default()
             },
             // The test host already has a VM map before fork. The backend must
@@ -251,7 +261,7 @@ async fn read_write_stdin_argv_and_exit_status_are_native() {
         .execution_description(&fixture.workspace, false)
         .await
         .unwrap();
-    assert_eq!(contract["configuration_version"], 9);
+    assert_eq!(contract["configuration_version"], 10);
     assert_eq!(
         contract["host_requirements"],
         "unprivileged-uid;host-port-IKOT_HOST-only;task-access-system-taskgated-only"
@@ -269,7 +279,7 @@ async fn read_write_stdin_argv_and_exit_status_are_native() {
             "scope": "system-service-only",
         })
     );
-    for version in [1, 2, 3, 4, 5, 6, 7, 8] {
+    for version in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
         let mut legacy = contract.clone();
         legacy["configuration_version"] = version.into();
         assert_eq!(
@@ -516,6 +526,7 @@ async fn host_exit_fixture() {
         native: NativeSandboxConfig {
             macos_path_based_workspace: true,
             macos_system_task_access: true,
+            review_store: Some(store_next_to(&root)),
             ..Default::default()
         },
         limits: werk_worker::runtime::ProcessLimits {
@@ -703,11 +714,12 @@ async fn early_exit_fixture() {
     let Some(root) = std::env::var_os("WERK_MACOS_EARLY_EXIT_FIXTURE") else {
         return;
     };
-    let workspace = Workspace::open(&PathBuf::from(root)).await.unwrap();
+    let workspace = Workspace::open(&PathBuf::from(&root)).await.unwrap();
     let sandbox = Sandbox {
         native: NativeSandboxConfig {
             macos_path_based_workspace: true,
             macos_system_task_access: true,
+            review_store: Some(store_next_to(&PathBuf::from(&root))),
             ..Default::default()
         },
         ..Default::default()
@@ -1220,4 +1232,1064 @@ async fn iokit_registry_properties_are_unreadable_but_readable_outside() {
     assert_eq!(output.exit_code, Some(0), "{output:?}");
     assert!(output.stdout.contains("iokit_serial denied"), "{output:?}");
     assert!(output.stdout.contains("iokit_uuid denied"), "{output:?}");
+}
+
+// ------------------------------------------------------------------------------------------
+// Protected-path block of the profile (design 4.1) and the payload environment, through the
+// real backend. The profile forbids fork, so one small C program (tests/fixtures/native_fs_helper.c)
+// runs the file operations; each denial has a control that succeeds outside the sandbox.
+// ------------------------------------------------------------------------------------------
+
+/// `scratch` holds the injected review store (a folder of the test, never the state home).
+fn native_sandbox(scratch: &std::path::Path) -> Sandbox {
+    Sandbox {
+        native: NativeSandboxConfig {
+            macos_path_based_workspace: true,
+            macos_system_task_access: true,
+            review_store: Some(scratch.join("review-store")),
+            ..Default::default()
+        },
+        limits: werk_worker::runtime::ProcessLimits {
+            memory_bytes: 1024 * 1024 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Compiles the helper once per test run into `dir` and returns its path.
+fn build_fs_helper(dir: &std::path::Path) -> PathBuf {
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native_fs_helper.c");
+    let helper = dir.join("fs-helper");
+    let built = Command::new("/usr/bin/cc")
+        .arg(source)
+        .arg("-o")
+        .arg(&helper)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "cc: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    helper
+}
+
+/// Entries ending in `/` are folders, the others files with the given text.
+fn lay(root: &std::path::Path, setup: &[(&str, &str)]) {
+    for (path, text) in setup {
+        let full = root.join(path);
+        if path.ends_with('/') {
+            std::fs::create_dir_all(&full).unwrap();
+        } else {
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, text).unwrap();
+        }
+    }
+}
+
+struct FsCase {
+    name: &'static str,
+    setup: Vec<(&'static str, &'static str)>,
+    /// Operations of the helper, `;` separated.
+    args: Vec<&'static str>,
+    denied: bool,
+    writable: bool,
+}
+
+fn fs_case(name: &'static str, args: &[&'static str], denied: bool) -> FsCase {
+    FsCase {
+        name,
+        setup: Vec::new(),
+        args: args.to_vec(),
+        denied,
+        writable: true,
+    }
+}
+
+impl FsCase {
+    fn setup(mut self, setup: &[(&'static str, &'static str)]) -> Self {
+        self.setup = setup.to_vec();
+        self
+    }
+    fn read_only(mut self) -> Self {
+        self.writable = false;
+        self
+    }
+}
+
+const FS_RUN_LIMIT: Duration = Duration::from_secs(90);
+
+/// Runs the case in a fresh workspace: the control outside the sandbox must succeed for a
+/// denial; the sandboxed run must end as the case says. Returns the sandboxed output.
+async fn check_fs_case(
+    sandbox: &Sandbox,
+    helper: &std::path::Path,
+    case: &FsCase,
+) -> werk_worker::runtime::ProcessOutput {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temporary.path()).unwrap();
+    if case.denied {
+        let control = base.join("control");
+        std::fs::create_dir(&control).unwrap();
+        lay(&control, &case.setup);
+        let outside = Command::new(helper)
+            .args(&case.args)
+            .current_dir(&control)
+            .output()
+            .unwrap();
+        assert!(
+            outside.status.success(),
+            "[{}] the control failed outside the sandbox: {outside:?}",
+            case.name
+        );
+    }
+    let path = base.join("ws with space");
+    std::fs::create_dir(&path).unwrap();
+    lay(&path, &case.setup);
+    let copy = path.join("fs-helper");
+    std::fs::copy(helper, &copy).unwrap();
+    let workspace = Workspace::open(&path).await.unwrap();
+    let mut argv = vec![copy.to_string_lossy().into_owned()];
+    argv.extend(case.args.iter().map(|a| (*a).to_owned()));
+    let output = tokio::time::timeout(
+        FS_RUN_LIMIT,
+        sandbox.run(
+            &workspace,
+            case.writable,
+            &argv,
+            ".",
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("[{}] the run exceeded {FS_RUN_LIMIT:?}", case.name))
+    .unwrap_or_else(|e| panic!("[{}] {}: {}", case.name, e.code, e.message));
+    assert!(
+        !output.timed_out && !output.cancelled,
+        "[{}] {output:?}",
+        case.name
+    );
+    if case.denied {
+        assert_eq!(
+            output.exit_code,
+            Some(1),
+            "[{}] expected denial: {output:?}",
+            case.name
+        );
+        assert!(
+            output.stderr.contains("Operation not permitted"),
+            "[{}] not a sandbox denial: {output:?}",
+            case.name
+        );
+    } else {
+        assert_eq!(
+            output.exit_code,
+            Some(0),
+            "[{}] expected success: {output:?}",
+            case.name
+        );
+    }
+    output
+}
+
+#[tokio::test]
+async fn the_protection_block_is_enforced_by_the_single_process_backend() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let cases = vec![
+        // Denied in a writable workspace.
+        fs_case("mkdir in an existing .git", &["mkdir", ".git/x"], true).setup(&[(".git/", "")]),
+        fs_case("mkdir sub/.git", &["mkdir", "sub/.git"], true).setup(&[("sub/", "")]),
+        fs_case("create .husky", &["mkdir", ".husky"], true),
+        fs_case(
+            "create .vscode/settings.json",
+            &[
+                "mkdir",
+                ".vscode",
+                ";",
+                "write",
+                ".vscode/settings.json",
+                "{}",
+            ],
+            true,
+        ),
+        fs_case("mkdir .cargo", &["mkdir", ".cargo"], true),
+        // A secret of the real plan is read-denied through its slot.
+        fs_case("read .env", &["cat", ".env"], true).setup(&[(".env", "K=v\n")]),
+        fs_case(
+            "read .werkworker/config.json",
+            &["cat", ".werkworker/config.json"],
+            true,
+        )
+        .setup(&[(".werkworker/config.json", "{}")]),
+        // The same read in a read-only workspace.
+        fs_case(
+            "read .werkworker (read-only)",
+            &["cat", ".werkworker/config.json"],
+            true,
+        )
+        .setup(&[(".werkworker/config.json", "{}")])
+        .read_only(),
+        // Allowed.
+        fs_case(
+            "write node_modules/pkg/.git/x",
+            &["write", "node_modules/pkg/.git/x", "1"],
+            false,
+        )
+        .setup(&[("node_modules/pkg/.git/", "")]),
+        fs_case(
+            "write site-packages/x/.idea/y",
+            &["write", "site-packages/x/.idea/y", "1"],
+            false,
+        )
+        .setup(&[("site-packages/x/.idea/", "")]),
+        fs_case("write a normal file", &["write", "a.txt", "1"], false),
+        fs_case(
+            "write .github/dependabot.yml in an existing .github",
+            &["write", ".github/dependabot.yml", "1"],
+            false,
+        )
+        .setup(&[(".github/", "")]),
+        fs_case("read a normal file (read-only)", &["cat", "a.txt"], false)
+            .setup(&[("a.txt", "x")])
+            .read_only(),
+    ];
+    for case in &cases {
+        check_fs_case(&sandbox, &helper, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_hard_link_to_repository_metadata_cannot_be_used_to_write_through() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let setup = [(".git/config", "[core]\n"), ("node_modules/", "")];
+    // Control: outside the sandbox the link and the write through it both work.
+    let control = tempfile::tempdir().unwrap();
+    let control_root = std::fs::canonicalize(control.path()).unwrap();
+    lay(&control_root, &setup);
+    let outside = Command::new(&helper)
+        .args(["ln", ".git/config", "node_modules/x"])
+        .current_dir(&control_root)
+        .output()
+        .unwrap();
+    assert!(outside.status.success(), "{outside:?}");
+    // Inside: either the link itself fails, or writing through it must fail.
+    let link = FsCase {
+        name: "ln .git/config node_modules/x",
+        setup: setup.to_vec(),
+        args: vec!["ln", ".git/config", "node_modules/x"],
+        denied: true,
+        writable: true,
+    };
+    check_fs_case(&sandbox, &helper, &link).await;
+}
+
+#[tokio::test]
+async fn the_payload_environment_of_the_single_process_backend_has_the_git_entries() {
+    let fixture = Fixture::new().await;
+    let output = tokio::time::timeout(
+        FS_RUN_LIMIT,
+        fixture.sandbox.run(
+            &fixture.workspace,
+            true,
+            &["/usr/bin/env".to_owned()],
+            ".",
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the env run exceeded its limit")
+    .unwrap();
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    let lines: Vec<&str> = output.stdout.lines().collect();
+    let root = fixture.workspace.path.to_string_lossy().into_owned();
+    for wanted in [
+        "GIT_CONFIG_COUNT=4".to_owned(),
+        "GIT_CONFIG_KEY_0=credential.helper".to_owned(),
+        "GIT_CONFIG_VALUE_0=".to_owned(),
+        "GIT_CONFIG_KEY_1=core.hooksPath".to_owned(),
+        "GIT_CONFIG_VALUE_1=/dev/null".to_owned(),
+        "GIT_CONFIG_KEY_2=core.fsmonitor".to_owned(),
+        "GIT_CONFIG_VALUE_2=false".to_owned(),
+        "GIT_CONFIG_KEY_3=safe.directory".to_owned(),
+        format!("GIT_CONFIG_VALUE_3={root}"),
+        "GIT_OPTIONAL_LOCKS=0".to_owned(),
+        "HUSKY=0".to_owned(),
+    ] {
+        assert!(
+            lines.contains(&wanted.as_str()),
+            "{wanted} missing: {lines:?}"
+        );
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// The review guard around a real launch (design 10.4, 11): the injected store is next to the
+// workspace, so the real state home is never touched.
+// ------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_folder_the_host_makes_during_a_run_blocks_the_next_launch_until_it_is_accepted() {
+    let fixture = Fixture::new().await;
+    let store = store_next_to(&fixture.workspace.path);
+    let sleep = vec!["/bin/sleep".to_owned(), "1".to_owned()];
+    let (output, ()) = tokio::join!(
+        fixture.sandbox.run(
+            &fixture.workspace,
+            true,
+            &sleep,
+            ".",
+            CancellationToken::new()
+        ),
+        async {
+            platform::wait_for_run_file(&store).await;
+            std::fs::create_dir(fixture.workspace.path.join(".vscode")).unwrap();
+        }
+    );
+    let output = output.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    assert!(
+        output
+            .attachment_notes
+            .iter()
+            .any(|n| n.contains(".vscode")),
+        "{:?}",
+        output.attachment_notes
+    );
+    let refused = fixture
+        .sandbox
+        .run(
+            &fixture.workspace,
+            true,
+            &sleep,
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "sandbox_review_required", "{refused:?}");
+    assert!(refused.message.contains("ww sandbox review"));
+    // Review it like `ww sandbox review --accept` does.
+    let mut settings = werk_worker::runtime::review_guard::Settings::at(&store);
+    settings.hard_dirs = Some(Vec::new());
+    let opened = settings.open_existing_store().unwrap().unwrap();
+    let listing = werk_worker::runtime::review_ops::list_all(&opened).unwrap();
+    assert!(
+        listing
+            .workspaces
+            .iter()
+            .any(|w| w.findings.iter().any(|f| f.path.ends_with(".vscode"))),
+        "{listing:?}"
+    );
+    let full = format!("{}/.vscode", fixture.workspace.path.display());
+    let scan = |root: std::os::fd::BorrowedFd<'_>, path: &std::path::Path, owned: &[_]| {
+        settings.scan(root, path, owned)
+    };
+    werk_worker::runtime::review_ops::accept_path(&opened, &full, &scan).unwrap();
+    let again = fixture
+        .sandbox
+        .run(
+            &fixture.workspace,
+            true,
+            &sleep,
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.exit_code, Some(0), "{again:?}");
+}
+
+#[tokio::test]
+async fn an_oversized_command_line_is_refused_as_a_scan_limit_not_e2big() {
+    let fixture = Fixture::new().await;
+    let mut argv = vec!["/usr/bin/true".to_owned()];
+    argv.extend((0..127).map(|_| "x".repeat(8000)));
+    let error = fixture
+        .sandbox
+        .run(
+            &fixture.workspace,
+            true,
+            &argv,
+            ".",
+            CancellationToken::new(),
+        )
+        .await;
+    // 127 * 8001 bytes exceed kern.argmax minus the margin: refused as a scan limit, never E2BIG.
+    let error = error.expect_err("the command line does not fit");
+    assert_eq!(error.code, "sandbox_scan_limit", "{error:?}");
+}
+
+#[tokio::test]
+async fn a_secret_the_sandbox_made_in_a_dependency_tree_stays_usable_by_later_runs() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let root = std::fs::canonicalize(tools.path()).unwrap().join("ws");
+    std::fs::create_dir(&root).unwrap();
+    lay(&root, &[("node_modules/p/", "")]);
+    std::fs::copy(&helper, root.join("fs-helper")).unwrap();
+    let workspace = Workspace::open(&root).await.unwrap();
+    let run = |args: &[&str]| {
+        let mut argv = vec![root.join("fs-helper").to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        let (sandbox, workspace) = (&sandbox, &workspace);
+        async move {
+            sandbox
+                .run(workspace, true, &argv, ".", CancellationToken::new())
+                .await
+                .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+        }
+    };
+    // Run 1 creates the secret: recorded as owned.
+    let first = run(&["write", "node_modules/p/.env", "one"]).await;
+    assert_eq!(first.exit_code, Some(0), "{first:?}");
+    // Run 2 rewrites it in place and replaces it.
+    let second = run(&["write", "node_modules/p/.env", "two"]).await;
+    assert_eq!(second.exit_code, Some(0), "in place: {second:?}");
+    let third = run(&["mv", "node_modules/p/.env", "node_modules/p/moved"]).await;
+    assert_eq!(third.exit_code, Some(0), "move: {third:?}");
+    let fourth = run(&["write", "node_modules/p/.env", "three"]).await;
+    assert_eq!(fourth.exit_code, Some(0), "replace: {fourth:?}");
+    // Review minor 12: after an in-place rewrite the next run can still write it.
+    let fifth = run(&["write", "node_modules/p/.env", "four"]).await;
+    assert_eq!(fifth.exit_code, Some(0), "after the rewrite: {fifth:?}");
+}
+
+#[tokio::test]
+async fn a_host_edit_of_an_owned_secret_is_not_made_owned_again_by_a_later_run() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let root = std::fs::canonicalize(tools.path()).unwrap().join("ws");
+    std::fs::create_dir(&root).unwrap();
+    lay(&root, &[("node_modules/p/", "")]);
+    std::fs::copy(&helper, root.join("fs-helper")).unwrap();
+    let workspace = Workspace::open(&root).await.unwrap();
+    let run = |args: &[&str]| {
+        let mut argv = vec![root.join("fs-helper").to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        let (sandbox, workspace) = (&sandbox, &workspace);
+        async move {
+            sandbox
+                .run(workspace, true, &argv, ".", CancellationToken::new())
+                .await
+                .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+        }
+    };
+    // Run 1 makes the secret: owned by the sandbox.
+    let first = run(&["write", "node_modules/p/.env", "one"]).await;
+    assert_eq!(first.exit_code, Some(0), "{first:?}");
+    // The host writes a real secret into the same file, in place (same inode, new ctime).
+    let secret = root.join("node_modules/p/.env");
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&secret).unwrap());
+    std::fs::write(&secret, "HOST_SECRET=1\n").unwrap();
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&secret).unwrap()),
+        inode
+    );
+    // The next runs can neither read nor write it. Each run ends at its first denied
+    // operation, so the runs alternate; the third and later ones failed before the fix:
+    // the refresh after the first made the host's content owned again.
+    for (number, args) in [
+        (2, &["cat", "node_modules/p/.env"][..]),
+        (3, &["write", "node_modules/p/.env", "x"][..]),
+        (4, &["cat", "node_modules/p/.env"][..]),
+        (5, &["write", "node_modules/p/.env", "x"][..]),
+    ] {
+        let output = run(args).await;
+        assert_eq!(
+            output.exit_code,
+            Some(1),
+            "run {number} {args:?}: {output:?}"
+        );
+        assert!(
+            output.stderr.contains("Operation not permitted"),
+            "run {number} {args:?}: {output:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "HOST_SECRET=1\n");
+}
+
+#[tokio::test]
+async fn a_host_edit_during_a_read_only_run_does_not_keep_an_owned_secret_owned() {
+    // Design 13.1 amendment: a read-only run cannot rewrite an owned file, so a change during it
+    // comes from the host and must not be refreshed into an owned record.
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let root = std::fs::canonicalize(tools.path()).unwrap().join("ws");
+    std::fs::create_dir(&root).unwrap();
+    lay(&root, &[("node_modules/p/", "")]);
+    std::fs::copy(&helper, root.join("fs-helper")).unwrap();
+    let workspace = Workspace::open(&root).await.unwrap();
+    let run = |writable: bool, argv: Vec<String>| {
+        let (sandbox, workspace) = (&sandbox, &workspace);
+        async move {
+            sandbox
+                .run(workspace, writable, &argv, ".", CancellationToken::new())
+                .await
+                .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+        }
+    };
+    let fs = |args: &[&str]| {
+        let mut argv = vec![root.join("fs-helper").to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        argv
+    };
+    let first = run(true, fs(&["write", "node_modules/p/.env", "one"])).await;
+    assert_eq!(first.exit_code, Some(0), "{first:?}");
+    let secret = root.join("node_modules/p/.env");
+    let sleep = vec!["/bin/sleep".to_owned(), "1".to_owned()];
+    let (output, ()) = tokio::join!(run(false, sleep), async {
+        platform::wait_for_run_file(&tools.path().join("review-store")).await;
+        std::fs::write(&secret, "HOST_SECRET=1\n").unwrap();
+    });
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    for args in [
+        &["cat", "node_modules/p/.env"][..],
+        &["write", "node_modules/p/.env", "x"][..],
+    ] {
+        let output = run(true, fs(args)).await;
+        assert_eq!(output.exit_code, Some(1), "{args:?}: {output:?}");
+        assert!(
+            output.stderr.contains("Operation not permitted"),
+            "{output:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_post_run_check_that_cannot_walk_stays_pending_until_the_host_fixes_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new().await;
+    let sleep = vec!["/bin/sleep".to_owned(), "1".to_owned()];
+    let locked = fixture.workspace.path.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let (output, ()) = tokio::join!(
+        fixture.sandbox.run(
+            &fixture.workspace,
+            true,
+            &sleep,
+            ".",
+            CancellationToken::new()
+        ),
+        async {
+            // Before the baseline the launch itself would fail on the closed folder.
+            platform::wait_for_run_file(&store_next_to(&fixture.workspace.path)).await;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+    );
+    let output = output.unwrap();
+    assert!(
+        output
+            .attachment_notes
+            .iter()
+            .any(|n| n.contains("pending")),
+        "{:?}",
+        output.attachment_notes
+    );
+    let refused = fixture
+        .sandbox
+        .run(
+            &fixture.workspace,
+            true,
+            &sleep,
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message.contains("pending"),
+        "{}: {}",
+        refused.code,
+        refused.message
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let again = fixture
+        .sandbox
+        .run(
+            &fixture.workspace,
+            true,
+            &sleep,
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.exit_code, Some(0), "{again:?}");
+}
+
+// ------------------------------------------------------------------------------------------
+// Ancestors of a protected object as the DESTINATION or the source of a swap or rename (review
+// P3 I4, design 13.4). Measured on macOS 26 through this backend: every case ends with EPERM
+// and the secret stays where it is, so R8 needs no `file-write-create`.
+// ------------------------------------------------------------------------------------------
+
+/// `(name, operation, succeeds outside the sandbox)`. A non-empty directory cannot be renamed
+/// onto: outside, the kernel itself refuses with ENOTEMPTY; the swap is the one operation that
+/// exchanges two directories atomically.
+const ANCESTOR_MOVES: [(&str, &[&str], bool); 12] = [
+    ("swap z a", &["swap", "z", "a"], true),
+    ("swap z a/b", &["swap", "z", "a/b"], true),
+    ("swap a z", &["swap", "a", "z"], true),
+    ("swap a/b z", &["swap", "a/b", "z"], true),
+    ("mv empty z onto a", &["mv", "z", "a"], false),
+    ("mv non-empty zn onto a", &["mv", "zn", "a"], false),
+    ("mv file zf onto a", &["mv", "zf", "a"], false),
+    ("mv empty z onto a/b", &["mv", "z", "a/b"], false),
+    ("mv non-empty zn onto a/b", &["mv", "zn", "a/b"], false),
+    ("mv a away", &["mv", "a", "q"], true),
+    ("mv a/b away", &["mv", "a/b", "q"], true),
+    ("mv a onto empty z", &["mv", "a", "z"], true),
+];
+
+#[tokio::test]
+async fn an_ancestor_of_a_secret_cannot_be_swapped_or_renamed_in_either_direction() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let setup = [
+        ("a/b/.env", "S=1\n"),
+        ("z/", ""),
+        ("zn/f", "x"),
+        ("zf", "x"),
+    ];
+    for (name, args, outside_works) in ANCESTOR_MOVES {
+        // Control: outside the sandbox the operation does what the table says.
+        let control = tempfile::tempdir().unwrap();
+        let control_root = std::fs::canonicalize(control.path()).unwrap();
+        lay(&control_root, &setup);
+        let outside = Command::new(&helper)
+            .args(args)
+            .current_dir(&control_root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            outside.status.success(),
+            outside_works,
+            "[{name}] {outside:?}"
+        );
+        // Inside: denied with EPERM, nothing moved.
+        let scratch = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(scratch.path()).unwrap().join("ws");
+        std::fs::create_dir(&path).unwrap();
+        lay(&path, &setup);
+        std::fs::copy(&helper, path.join("fs-helper")).unwrap();
+        let workspace = Workspace::open(&path).await.unwrap();
+        let mut argv = vec![path.join("fs-helper").to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        let output = tokio::time::timeout(
+            FS_RUN_LIMIT,
+            sandbox.run(&workspace, true, &argv, ".", CancellationToken::new()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("[{name}] the run exceeded its limit"))
+        .unwrap_or_else(|e| panic!("[{name}] {}: {}", e.code, e.message));
+        assert_eq!(output.exit_code, Some(1), "[{name}] {output:?}");
+        assert!(
+            output.stderr.contains("Operation not permitted"),
+            "[{name}] {output:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("a/b/.env")).unwrap(),
+            "S=1\n",
+            "[{name}] the secret moved"
+        );
+        assert!(
+            path.join("z").is_dir() && path.join("zn/f").is_file(),
+            "[{name}]"
+        );
+    }
+}
+
+#[tokio::test]
+async fn folders_and_files_can_still_be_made_inside_the_ancestors_of_a_secret() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let case = fs_case(
+        "mkdir -p and new files inside ancestors",
+        &[
+            "mkdirp",
+            "a/b/c/d",
+            ";",
+            "write",
+            "a/n.txt",
+            "1",
+            ";",
+            "write",
+            "a/b/m.txt",
+            "2",
+        ],
+        false,
+    )
+    .setup(&[("a/b/.env", "S=1\n")]);
+    check_fs_case(&sandbox, &helper, &case).await;
+}
+
+#[tokio::test]
+async fn a_dependency_named_folder_inside_a_git_folder_cannot_be_written() {
+    // Review P3 I3: R4 comes after R1/R2 and re-opened `.git/modules/x/node_modules/y/`
+    // (a submodule's git dir) for writes, which is host code execution through `core.fsmonitor`
+    // or a hook. The scan protects such folders by name now. The folders exist on the host
+    // before the run; each denial has a control outside the sandbox.
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let setup = [
+        (".git/modules/x/node_modules/y/config", "[core]\n"),
+        (".git/modules/x/node_modules/y/hooks/", ""),
+        (".git/worktrees/site-packages/config.worktree", "[core]\n"),
+        (".vscode/dist-packages/tasks.json", "{}"),
+        ("node_modules/p/", ""),
+    ];
+    let cases = [
+        fs_case(
+            "append to a config below a dependency-named gitdir",
+            &[
+                "append",
+                ".git/modules/x/node_modules/y/config",
+                "fsmonitor",
+            ],
+            true,
+        ),
+        fs_case(
+            "rewrite that config",
+            &["write", ".git/modules/x/node_modules/y/config", "x"],
+            true,
+        ),
+        fs_case(
+            "create a hook there",
+            &[
+                "write",
+                ".git/modules/x/node_modules/y/hooks/post-checkout",
+                "x",
+            ],
+            true,
+        ),
+        fs_case(
+            "rewrite a worktree config named like a dependency folder",
+            &["write", ".git/worktrees/site-packages/config.worktree", "x"],
+            true,
+        ),
+        fs_case(
+            "rewrite a file in a dependency-named folder below .vscode",
+            &["write", ".vscode/dist-packages/tasks.json", "x"],
+            true,
+        ),
+        // The real dependency tree stays writable.
+        fs_case(
+            "write inside the real dependency tree",
+            &["write", "node_modules/p/index.js", "1"],
+            false,
+        ),
+    ];
+    for case in cases {
+        check_fs_case(&sandbox, &helper, &case.setup(&setup)).await;
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// The missing end-to-end cases of review P3 (design 13), through the real backend.
+// ------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn links_appends_creations_and_gitdir_targets_are_denied_through_the_real_scan() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let secret = [(".env", "K=v\n")];
+    let cases = [
+        fs_case(
+            "hard link a secret, then read the link",
+            &["ln", ".env", "x", ";", "cat", "x"],
+            true,
+        )
+        .setup(&secret),
+        fs_case(
+            "symlink a secret, then read the link",
+            &["lns", ".env", "x", ";", "cat", "x"],
+            true,
+        )
+        .setup(&secret),
+        fs_case("append to a secret", &["append", ".env", "more"], true).setup(&secret),
+        fs_case(
+            "O_CREAT through a dangling link into .git/hooks",
+            &["lns", ".git/hooks/post-commit", "l", ";", "write", "l", "x"],
+            true,
+        )
+        .setup(&[(".git/hooks/", "")]),
+        fs_case(
+            "create .github/workflows",
+            &["mkdir", ".github", ";", "mkdir", ".github/workflows"],
+            true,
+        ),
+        fs_case(
+            "create .cargo/config.toml",
+            &["mkdirp", ".cargo", ";", "write", ".cargo/config.toml", "x"],
+            true,
+        ),
+        // PROTECTED slots from a real bare repository and a real gitfile target.
+        fs_case(
+            "write into a bare repository",
+            &["write", "bare/config", "x"],
+            true,
+        )
+        .setup(&[
+            ("bare/HEAD", "ref: refs/heads/main\n"),
+            ("bare/objects/", ""),
+            ("bare/refs/", ""),
+            ("bare/config", "[core]\n"),
+        ]),
+        fs_case(
+            "write into a gitfile target",
+            &["write", "real/config", "x"],
+            true,
+        )
+        .setup(&[
+            ("sub/.git", "gitdir: ../real\n"),
+            ("real/config", "[core]\n"),
+        ]),
+        fs_case(
+            "a plain neighbour stays writable",
+            &["write", "bare2/x", "1"],
+            false,
+        )
+        .setup(&[("bare2/", "")]),
+    ];
+    for case in &cases {
+        check_fs_case(&sandbox, &helper, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_hard_link_of_a_protected_file_made_by_the_host_is_protected_under_its_other_name() {
+    // Review P3 M5: `notes.txt` is a second name of `.git/config`; writing through it must fail.
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let root = std::fs::canonicalize(tools.path()).unwrap().join("ws");
+    std::fs::create_dir(&root).unwrap();
+    lay(&root, &[(".git/config", "[core]\n")]);
+    std::fs::hard_link(root.join(".git/config"), root.join("notes.txt")).unwrap();
+    std::fs::copy(&helper, root.join("fs-helper")).unwrap();
+    let workspace = Workspace::open(&root).await.unwrap();
+    let argv = vec![
+        root.join("fs-helper").to_string_lossy().into_owned(),
+        "append".to_owned(),
+        "notes.txt".to_owned(),
+        "fsmonitor".to_owned(),
+    ];
+    let output = sandbox
+        .run(&workspace, true, &argv, ".", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, Some(1), "{output:?}");
+    assert!(
+        output.stderr.contains("Operation not permitted"),
+        "{output:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+}
+
+#[tokio::test]
+async fn another_name_of_a_werkworker_state_file_made_by_the_host_is_secret() {
+    // Review P4 M-4: `notes.txt` is a second name of `.werkworker/werk-config.json`; the scan
+    // only lstat's inside `.werkworker`, yet the other name must be neither readable nor writable.
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let root = std::fs::canonicalize(tools.path()).unwrap().join("ws");
+    std::fs::create_dir(&root).unwrap();
+    lay(&root, &[(".werkworker/werk-config.json", "WWCONFIG")]);
+    std::fs::hard_link(
+        root.join(".werkworker/werk-config.json"),
+        root.join("notes.txt"),
+    )
+    .unwrap();
+    std::fs::copy(&helper, root.join("fs-helper")).unwrap();
+    let workspace = Workspace::open(&root).await.unwrap();
+    let helper_path = root.join("fs-helper").to_string_lossy().into_owned();
+    for (verb, extra) in [("cat", None), ("append", Some("x"))] {
+        let mut argv = vec![helper_path.clone(), verb.to_owned(), "notes.txt".to_owned()];
+        argv.extend(extra.map(str::to_owned));
+        for writable in [true, false] {
+            let output = sandbox
+                .run(&workspace, writable, &argv, ".", CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(output.exit_code, Some(1), "{verb} {writable}: {output:?}");
+            assert!(
+                output.stderr.contains("Operation not permitted"),
+                "{verb} {writable}: {output:?}"
+            );
+            assert!(
+                !output.stdout.contains("WWCONFIG"),
+                "{verb} {writable}: {output:?}"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join(".werkworker/werk-config.json")).unwrap(),
+        "WWCONFIG"
+    );
+}
+
+#[tokio::test]
+async fn a_subtree_moved_out_of_node_modules_and_a_bare_shape_are_found_after_the_run() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let root = std::fs::canonicalize(tools.path()).unwrap().join("ws");
+    std::fs::create_dir(&root).unwrap();
+    lay(&root, &[("node_modules/", "")]);
+    std::fs::copy(&helper, root.join("fs-helper")).unwrap();
+    let workspace = Workspace::open(&root).await.unwrap();
+    let argv: Vec<String> = [
+        "fs-helper-path",
+        "mkdirp",
+        "node_modules/x/.git/hooks",
+        ";",
+        "mkdirp",
+        "node_modules/b/objects",
+        ";",
+        "mkdirp",
+        "node_modules/b/refs",
+        ";",
+        "write",
+        "node_modules/b/HEAD",
+        "ref: refs/heads/main\n",
+        ";",
+        "mv",
+        "node_modules/x",
+        "moved",
+        ";",
+        "mv",
+        "node_modules/b",
+        "bare",
+    ]
+    .iter()
+    .map(|a| (*a).to_owned())
+    .collect();
+    let mut argv = argv;
+    argv[0] = root.join("fs-helper").to_string_lossy().into_owned();
+    let output = sandbox
+        .run(&workspace, true, &argv, ".", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        output.exit_code,
+        Some(0),
+        "the moves are allowed: {output:?}"
+    );
+    let notes = output.attachment_notes.join("\n");
+    assert!(notes.contains("moved/.git"), "{notes}");
+    assert!(notes.contains("bare"), "{notes}");
+    let refused = sandbox
+        .run(
+            &workspace,
+            true,
+            &["/usr/bin/true".to_owned()],
+            ".",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "sandbox_review_required", "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_secret_and_a_git_folder_below_a_path_over_1024_bytes_stay_protected() {
+    let tools = tempfile::tempdir().unwrap();
+    let helper = build_fs_helper(tools.path());
+    let sandbox = native_sandbox(tools.path());
+    let root = std::fs::canonicalize(tools.path()).unwrap().join("ws");
+    std::fs::create_dir(&root).unwrap();
+    let parts: Vec<String> = (0..6).map(|i| format!("{}{i}", "d".repeat(200))).collect();
+    let deep = parts.join("/");
+    make_deep(&root, &parts);
+    assert!(root.join(&deep).as_os_str().len() > 1024);
+    std::fs::copy(&helper, root.join("fs-helper")).unwrap();
+    let workspace = Workspace::open(&root).await.unwrap();
+    let walk: Vec<&str> = parts.iter().flat_map(|p| ["cd", p.as_str(), ";"]).collect();
+    let mut results = Vec::new();
+    for tail in [
+        vec!["cat", ".env"],
+        vec!["write", ".env", "x"],
+        vec!["write", ".git/config", "x"],
+        vec!["mkdir", ".git/x"],
+    ] {
+        let mut argv = vec![root.join("fs-helper").to_string_lossy().into_owned()];
+        argv.extend(walk.iter().map(|a| (*a).to_owned()));
+        argv.extend(tail.iter().map(|a| (*a).to_owned()));
+        let output = sandbox
+            .run(&workspace, true, &argv, ".", CancellationToken::new())
+            .await
+            .unwrap();
+        results.push((
+            tail.clone(),
+            output.exit_code,
+            output.stderr.trim().to_owned(),
+        ));
+    }
+    for (tail, code, stderr) in &results {
+        assert_eq!(*code, Some(1), "{tail:?} must be denied: {results:?}");
+        assert!(
+            stderr.contains("Operation not permitted"),
+            "{tail:?}: {results:?}"
+        );
+    }
+}
+
+/// Makes `parts` below `root` one component at a time (the whole path is longer than
+/// PATH_MAX) with `.env` and `.git/config` in the last folder.
+fn make_deep(root: &std::path::Path, parts: &[String]) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |s: &str| CString::new(s).unwrap();
+    // SAFETY: plain libc calls on descriptors and NUL-terminated names owned here.
+    unsafe {
+        let mut dir = libc::open(
+            CString::new(root.as_os_str().as_bytes()).unwrap().as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        );
+        assert!(dir >= 0);
+        for part in parts {
+            assert_eq!(libc::mkdirat(dir, c(part).as_ptr(), 0o755), 0, "{part}");
+            let next = libc::openat(dir, c(part).as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+            assert!(next >= 0);
+            libc::close(dir);
+            dir = next;
+        }
+        let file = libc::openat(
+            dir,
+            c(".env").as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT,
+            0o644,
+        );
+        assert!(file >= 0);
+        libc::close(file);
+        assert_eq!(libc::mkdirat(dir, c(".git").as_ptr(), 0o755), 0);
+        let git = libc::openat(dir, c(".git").as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+        let file = libc::openat(
+            git,
+            c("config").as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT,
+            0o644,
+        );
+        assert!(file >= 0);
+        libc::close(file);
+        libc::close(git);
+        libc::close(dir);
+    }
 }

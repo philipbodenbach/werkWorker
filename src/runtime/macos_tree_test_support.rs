@@ -224,6 +224,7 @@ impl TestJob {
             toolchain_dirs: Vec::new(),
             writable: true,
             proxy_port: 0,
+            plan: Default::default(),
         };
         let mut argv = params
             .sandbox_exec_argv(&options.payload)
@@ -608,6 +609,7 @@ impl StrandedJob {
             toolchain_dirs: Vec::new(),
             writable: false,
             proxy_port: 0,
+            plan: Default::default(),
         };
         let spawned = (|| {
             dir.record_workspace(&record)

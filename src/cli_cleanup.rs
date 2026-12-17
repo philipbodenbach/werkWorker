@@ -432,17 +432,7 @@ fn user_home() -> Result<PathBuf> {
         .ok_or_else(|| WorkerError::new("cleanup_home", "User home directory is not configured"))
 }
 
-pub(crate) fn state_home() -> Result<PathBuf> {
-    if cfg!(windows) {
-        env_path("LOCALAPPDATA")
-            .ok_or_else(|| WorkerError::new("cleanup_home", "LOCALAPPDATA is not configured"))
-    } else {
-        match env_path("XDG_STATE_HOME") {
-            Some(path) => Ok(path),
-            None => Ok(user_home()?.join(".local/state")),
-        }
-    }
-}
+pub(crate) use crate::protected_paths::state_home;
 
 fn add(root: &Path, suffix: &str, kind: Kind, out: &mut Vec<Candidate>) -> Result<()> {
     if !root.is_absolute() {

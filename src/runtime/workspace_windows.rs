@@ -625,7 +625,13 @@ impl Opened {
     }
 }
 
-pub(super) fn read(root: &File, path: &str, max: usize) -> Result<Vec<u8>> {
+/// `_several_names_ok` is unused: this function already refuses every file with several names.
+pub(super) fn read(
+    root: &File,
+    path: &str,
+    max: usize,
+    _several_names_ok: bool,
+) -> Result<Vec<u8>> {
     let opened = Opened::open(root, path, Some(false))?;
     let metadata = opened.file.metadata()?;
     let info: FILE_STANDARD_INFO = information(&opened.file, FileStandardInfo)?;
@@ -749,7 +755,7 @@ pub(super) fn write(root: &File, path: &str, bytes: &[u8], expected: Option<&str
         .ok_or_else(denied)?;
     validate_component(name)?;
     let directory = Opened::open(root, parent.to_str().ok_or_else(denied)?, Some(true))?;
-    match (expected, read(&directory.file, name, 1_048_576)) {
+    match (expected, read(&directory.file, name, 1_048_576, true)) {
         (Some(expected), Ok(content)) if hash(&content) == expected => {}
         (None, Err(error)) if error.code == "not_found" => {}
         // Same model-facing guidance as the Linux backend for an existing target.

@@ -127,6 +127,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 /// The home directory of the effective user from the account database (not the environment).
+#[cfg(unix)]
 fn account_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut buffer = vec![0u8; 16 * 1024];
@@ -150,6 +151,12 @@ fn account_home() -> Option<PathBuf> {
     let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
     let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
     path.is_absolute().then_some(path)
+}
+
+/// Without an account database to ask (the toolchain folders are a macOS setting): no home.
+#[cfg(not(unix))]
+fn account_home() -> Option<PathBuf> {
+    None
 }
 
 /// Validate `dirs` against the production policy; the home directories come from `$HOME` and
@@ -409,6 +416,7 @@ mod tests {
         assert!(message.contains("not below an allowed"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_out_of_the_allowed_root_is_resolved_and_refused() {
         let t = tree();
@@ -533,6 +541,7 @@ mod tests {
         assert!(validate_in(&[], None).unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_or_relative_home_still_has_the_account_home() {
         // $HOME is not the only source: the account database always supplies one.
@@ -542,6 +551,7 @@ mod tests {
         assert!(validate_with_roots(&dir, &roots(&t), Some(Path::new("relative"))).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_utf8_paths_are_refused() {
         use std::os::unix::ffi::OsStringExt;

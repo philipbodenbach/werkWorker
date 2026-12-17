@@ -71,6 +71,11 @@ impl NetRun {
     pub fn port(&self) -> Option<u16> {
         self.handle.port()
     }
+    /// The run's proxy token (the password of the payload's proxy URL): the network run
+    /// redacts it from the output of the payload.
+    pub fn token(&self) -> &str {
+        self.handle.token()
+    }
     /// Keeps the proxy running (and the range held) while the returned value lives.
     pub fn keepalive(&self) -> RunKeep {
         self.handle.keepalive()

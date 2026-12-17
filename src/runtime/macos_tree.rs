@@ -33,7 +33,7 @@
 use super::{
     LiveOutput, MacosProcessTreeConfig, NetworkObservation, ProcessObservations, ProcessOutput,
     Sandbox, Workspace, drain_redacted,
-    macos::{self, MachSetupError},
+    macos::{self, MachSetupError, review},
     macos_tree_membership::{self as membership, JobDir, WorkspaceId},
     macos_tree_profile::{self as profile, ProfileParams},
     macos_tree_spawn::{SpawnedHelper, spawn_helper},
@@ -562,7 +562,12 @@ pub(super) fn description(
     let mut description = json!({
         "backend": BACKEND, "version": profile::PROFILE_VERSION,
         "launcher": LAUNCHER, "launcher_sha256": validated.launcher_sha256,
-        "profile_sha256": super::hash(profile::TREE_PROFILE.as_bytes()),
+        "profile_sha256": super::hash(profile::tree_profile().as_bytes()),
+        "protected_paths": crate::protected_paths::POLICY_VERSION,
+        "environment": profile::environment_entries(match network_plan(sandbox) {
+            Network::Proxy { cargo, .. } => Some(cargo),
+            Network::Offline(_) => None,
+        }),
         "gate_sha256": super::hash(profile::GATE.as_bytes()),
         "supervisor": validated.helper, "supervisor_sha256": validated.helper_sha256,
         "toolchain": validated.toolchain,
@@ -639,6 +644,7 @@ fn build_launch(
     root: &File,
     cwd: &File,
     network: Option<(&str, u16, bool)>,
+    plan: &super::launch_scan::LaunchPlan,
 ) -> Result<Launch> {
     let params = ProfileParams {
         workspace: root_path.to_owned(),
@@ -649,15 +655,26 @@ fn build_launch(
         toolchain_dirs: validated.toolchain_dirs.clone(),
         writable,
         proxy_port: network.map_or(0, |(_, port, _)| port),
+        plan: plan.clone(),
     };
     let sandbox_exec_argv = params.sandbox_exec_argv(argv)?;
-    let environment = profile::environment(
+    let mut environment = profile::environment(
         &job.private,
         &validated.toolchain,
         &validated.developer_dir,
         &validated.sdk_root,
         network,
     )?;
+    environment.extend(
+        super::payload_env::pairs(&text(root_path)?)
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
+    // The whole sandbox-exec command line (profile text and every `-D` included) and the
+    // environment must fit into `kern.argmax`: a plan that does not is refused, not left to
+    // fail with E2BIG.
+    macos::protect::check_payload_size(argv, &environment)?;
+    macos::protect::check_full_size(&sandbox_exec_argv, &environment)?;
     Ok(Launch {
         description: JobDescription {
             host_pid: std::process::id() as i32,
@@ -943,6 +960,12 @@ struct Cleanup {
     /// How long `retain` retries, and the pause between tries.
     retry_for: Duration,
     retry_step: Duration,
+    /// The post-run check of the run: it runs once the cleanup is confirmed, wherever that
+    /// happens (design 13.2). Forgotten with the cleanup, so an unconfirmed one keeps the run
+    /// file locked for the life of the process.
+    review: Option<Arc<review::ReviewSlot>>,
+    /// The slot whose check ran in this cleanup (its report is not collected yet).
+    reported: Option<Arc<review::ReviewSlot>>,
 }
 
 impl Cleanup {
@@ -959,12 +982,25 @@ impl Cleanup {
             limit: TEARDOWN_LIMIT,
             retry_for: RETRY_FOR,
             retry_step: Duration::from_secs(1),
+            review: None,
+            reported: None,
         }
     }
 
     /// Reap the helper and tear the job down. On success the directories are removed and the
     /// lease released; otherwise both stay in `self`.
     fn run(&mut self, helper_wait: Duration) -> bool {
+        let confirmed = self.confirm(helper_wait);
+        if confirmed && let Some(review) = self.review.take() {
+            // Cleanup is confirmed: nothing of the run can write any more. The check runs now,
+            // and its report waits for the launch (or goes to the log of a retained cleanup).
+            review.finish_blocking();
+            self.reported = Some(review);
+        }
+        confirmed
+    }
+
+    fn confirm(&mut self, helper_wait: Duration) -> bool {
         if let Some(pid) = self.helper.take() {
             reap(pid, helper_wait);
         }
@@ -1018,10 +1054,20 @@ impl Cleanup {
         );
     }
 
+    /// A check that ran in a background thread has no launch to report to: the log gets it.
+    fn log_report(&self) {
+        if let Some(report) = self.reported.as_ref().and_then(|slot| slot.take_report()) {
+            for note in report.notes {
+                eprintln!("werk-worker: post-run check of a macOS tree run: {note}");
+            }
+        }
+    }
+
     fn retry(mut self) {
         let deadline = Instant::now() + self.retry_for;
         while Instant::now() < deadline {
             if self.run(Duration::ZERO) {
+                self.log_report();
                 return;
             }
             std::thread::sleep(self.retry_step);
@@ -1133,7 +1179,9 @@ impl Drop for JobGuard {
 }
 
 fn reap_and_retain(mut cleanup: Cleanup) {
-    if !cleanup.run(helper_exit_wait()) {
+    if cleanup.run(helper_exit_wait()) {
+        cleanup.log_report();
+    } else {
         cleanup.retain();
     }
 }
@@ -1295,6 +1343,36 @@ async fn create_job_with(create: fn() -> Result<JobDir>) -> Result<JobDir> {
         .map_err(|_| unavailable("Job directory worker failed"))?
 }
 
+/// The job description the helper reads may hold [`MAX_JOB_BYTES`]; JSON escaping makes it
+/// larger than the raw command line (design 13.5 M4). The message names the cause.
+fn job_size_error(total: usize, paths: usize) -> Option<WorkerError> {
+    let limit = super::macos_tree_supervisor::MAX_JOB_BYTES;
+    if total <= limit {
+        return None;
+    }
+    let own = total.saturating_sub(paths);
+    let cause = if own > limit {
+        "the command's own arguments and environment, which JSON escaping makes longer \
+         (control characters, quotes and backslashes), are too large; use fewer or shorter \
+         arguments"
+            .to_owned()
+    } else {
+        "the workspace has too many protected paths".to_owned()
+    };
+    Some(WorkerError::new(
+        "sandbox_scan_limit",
+        format!(
+            "The job description for the sandbox helper needs {total} bytes, more than the \
+             {limit} bytes it may hold: {cause}"
+        ),
+    ))
+}
+
+fn check_job_size(total: usize, params: &[(String, String)]) -> Result<()> {
+    let paths = serde_json::to_vec(params).map_or(0, |bytes| bytes.len());
+    job_size_error(total, paths).map_or(Ok(()), Err)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     sandbox: &Sandbox,
@@ -1345,6 +1423,49 @@ pub(super) async fn run(
             .await
             .map_err(|_| unavailable("Workspace check worker failed"))??;
     }
+    // The review guard after the liveness check: findings or a pending check refuse the launch
+    // here, before any job directory exists. From here on every path ends in the post-run
+    // check, which may block up to the lock wait of the review store; a cancellation therefore
+    // waits for it as well (the run is already over by then).
+    let reviewed = review::begin(sandbox, &workspace.root, &root_path, writable).await?;
+    let result = run_launched(
+        sandbox,
+        workspace,
+        writable,
+        argv,
+        cancel,
+        live,
+        stdin,
+        lease,
+        &validated,
+        &directory,
+        &root_path,
+        &cwd_path,
+        &workspace_id,
+        &reviewed,
+    )
+    .await;
+    reviewed.conclude(result).await
+}
+
+/// The launch proper: everything after the review guard began.
+#[allow(clippy::too_many_arguments)]
+async fn run_launched(
+    sandbox: &Sandbox,
+    workspace: &Workspace,
+    writable: bool,
+    argv: &[String],
+    cancel: CancellationToken,
+    live: Option<Arc<LiveOutput>>,
+    stdin: Option<&str>,
+    lease: Option<Arc<crate::parallel::WorkspaceLease>>,
+    validated: &Validated,
+    directory: &workspace_macos::Opened,
+    root_path: &Path,
+    cwd_path: &Path,
+    workspace_id: &WorkspaceId,
+    reviewed: &review::Reviewed,
+) -> Result<ProcessOutput> {
     let job = create_job().await?;
     let mut guard = JobGuard {
         cleanup: Some(Cleanup::new(job, lease.map(|lease| lease as Lease))),
@@ -1358,7 +1479,7 @@ pub(super) async fn run(
         .job
         .as_ref()
         .unwrap()
-        .record_workspace(&workspace_id)?;
+        .record_workspace(workspace_id)?;
 
     // The helper copy: host-only, hashed after the copy, and exactly this file is started.
     let helper_copy = {
@@ -1437,23 +1558,32 @@ pub(super) async fn run(
 
     let launch = build_launch(
         sandbox,
-        &validated,
+        validated,
         guard.cleanup().job.as_ref().unwrap(),
         writable,
         argv,
-        &root_path,
-        &cwd_path,
+        root_path,
+        cwd_path,
         &workspace.root,
         &directory.file,
         token
             .as_deref()
             .zip(network)
             .map(|(token, (port, cargo))| (token, port, cargo)),
+        &reviewed.plan,
     )?;
     let job_bytes = serde_json::to_vec(&launch.description)
         .map_err(|_| unavailable("Cannot encode the job description"))?;
+    if let Err(error) = check_job_size(job_bytes.len(), &reviewed.params) {
+        // Nothing started: remove the job directories before returning.
+        guard.settle().await;
+        return Err(error);
+    }
     directory.validate()?;
     guard.cleanup().job.as_ref().unwrap().verify_identity()?;
+    // From the spawn on, the post-run check belongs to the cleanup: it runs when the teardown
+    // is confirmed (design 13.2).
+    guard.cleanup().review = Some(reviewed.hand_over());
     let mut helper: SpawnedHelper = spawn_helper(
         &helper_copy,
         &launch.helper_args,
@@ -1465,6 +1595,16 @@ pub(super) async fn run(
     guard.cleanup().helper = Some(helper.pid);
     guard.control = helper.control.take();
     let helper_pid = helper.pid;
+    // The helper's stamp goes into the run file: while the helper lives, the run is live for
+    // every other process, even when this one is gone. A record that cannot be made ends the
+    // run through the normal teardown below.
+    let mut admission_error: Option<WorkerError> = None;
+    if let Some(stamp) = super::review_store::ProcStamp::of(helper_pid)
+        && let Err(error) = reviewed.record_processes(vec![stamp]).await
+    {
+        guard.stop();
+        admission_error = Some(error);
+    }
     let mut job_pipe = helper.job.take().expect("job pipe");
     let write_job = tokio::task::spawn_blocking(move || job_pipe.write_all(&job_bytes));
     let mut events = report_events_flagged(helper.report, guard.cleanup().helper_removed.clone());
@@ -1506,7 +1646,6 @@ pub(super) async fn run(
     // Admission: the helper reports `ready`, the host checks the gate process, then opens it.
     let deadline = tokio::time::Instant::now() + admission_timeout();
     let mut cancelled = false;
-    let mut admission_error: Option<WorkerError> = None;
     let mut done: Option<Value> = None;
     if !matches!(write_job.await, Ok(Ok(()))) {
         admission_error = Some(unavailable("Cannot deliver the job to the helper"));
@@ -1957,7 +2096,11 @@ mod tests {
             assert!(!described[key].is_null(), "{key} missing");
         }
         assert_eq!(described["backend"], "seatbelt-tree");
-        assert_eq!(described["version"], 2);
+        assert_eq!(described["version"], 3);
+        assert_eq!(
+            described["protected_paths"],
+            crate::protected_paths::POLICY_VERSION
+        );
         assert_eq!(described["network"], false);
         assert!(described["network_proxy"].is_null());
         assert_eq!(
@@ -1973,7 +2116,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after["backend"], "seatbelt-single-process");
-        assert_eq!(after["configuration_version"], 9);
+        assert_eq!(after["configuration_version"], 10);
         for (key, value) in before.as_object().unwrap() {
             // The shared contract rewrites `network` from the proxy facts.
             if key == "network" {
@@ -2099,6 +2242,7 @@ mod tests {
             toolchain_dirs: Vec::new(),
             writable: false,
             proxy_port: 0,
+            plan: Default::default(),
         };
         let argv = params
             .sandbox_exec_argv(&["/bin/sleep".to_owned(), "30".to_owned()])
@@ -2215,6 +2359,7 @@ mod tests {
             &root,
             &root,
             Some((token.as_str(), 4242, true)),
+            &crate::runtime::launch_scan::LaunchPlan::default(),
         )
         .unwrap();
         let _ = job.remove();
@@ -2513,6 +2658,88 @@ mod tests {
         assert!(job.root.exists());
         job.remove().unwrap();
         *lock(&JOB_BASE) = None;
+    }
+
+    fn run_files(store: &Path) -> usize {
+        std::fs::read_dir(store)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().contains(".run-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Review P3 I2: the post-run check runs only once the cleanup is confirmed. While a
+    /// survivor can still write, the run file stays (locked) and nothing is walked; the check
+    /// runs in the retry that confirms, and then sees what the survivor wrote.
+    #[tokio::test]
+    async fn the_post_run_check_waits_for_a_confirmed_cleanup() {
+        use crate::runtime::review_guard::{self, Settings};
+        use std::os::fd::AsFd;
+        let lease = Arc::new(());
+        let fake = Fake {
+            members: Arc::new(Mutex::new(vec![(4245, 1)])),
+            member: Arc::new(true.into()),
+            id: Arc::new(1.into()),
+            ..Default::default()
+        };
+        let members = fake.members.clone();
+        let (mut cleanup, _base) = cleanup_with(fake, &lease);
+        cleanup.retry_for = Duration::from_secs(30);
+        let work = base();
+        let root = std::fs::canonicalize(work.path()).unwrap().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        let store = root.parent().unwrap().join("store");
+        let mut settings = Settings::at(&store);
+        settings.hard_dirs = Some(Vec::new());
+        let handle = File::open(&root).unwrap();
+        let (_plan, guard) =
+            review_guard::begin(settings.clone(), handle.as_fd(), root.clone(), true, false)
+                .await
+                .unwrap();
+        let reviewed = review::Reviewed::with_slot(review::ReviewSlot::new(guard));
+        cleanup.review = Some(reviewed.hand_over());
+        assert_eq!(run_files(&store), 1);
+        // Unconfirmed: nothing walked, the run file stays, and the check has not run.
+        assert!(!cleanup.run(Duration::ZERO));
+        assert_eq!(run_files(&store), 1, "the run file went before the cleanup");
+        // The survivor writes something only a post-run walk can find.
+        std::fs::create_dir(root.join(".vscode")).unwrap();
+        cleanup.retain();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(run_files(&store), 1, "the check ran before confirmation");
+        lock(&members).clear();
+        let until = Instant::now() + Duration::from_secs(10);
+        while run_files(&store) > 0 {
+            assert!(Instant::now() < until, "the check never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let opened = settings.open_existing_store().unwrap().unwrap();
+        let listing = crate::runtime::review_ops::list_all(&opened).unwrap();
+        assert!(
+            listing
+                .workspaces
+                .iter()
+                .any(|w| w.findings.iter().any(|f| f.path.ends_with(".vscode"))),
+            "{listing:?}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_job_is_named_by_its_cause() {
+        let limit = crate::runtime::macos_tree_supervisor::MAX_JOB_BYTES;
+        assert!(job_size_error(limit, 10).is_none());
+        let own = job_size_error(limit + 100, 10).unwrap();
+        assert_eq!(own.code, "sandbox_scan_limit");
+        assert!(own.message.contains("arguments"), "{}", own.message);
+        let paths = job_size_error(limit + 1, limit / 2).unwrap();
+        assert!(
+            paths.message.contains("protected paths"),
+            "{}",
+            paths.message
+        );
     }
 
     #[test]

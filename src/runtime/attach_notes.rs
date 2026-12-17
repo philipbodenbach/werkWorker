@@ -51,6 +51,94 @@ pub fn sanitize_full(line: &str) -> String {
         .collect()
 }
 
+/// The stable id of a Windows review finding (design 19.1): 12 hex characters of sha256 over the
+/// attached folder, the finding's path (both as `ww sandbox review` lists them) and its kind,
+/// each part followed by a NUL between them. It is computed from exactly what `list_findings`
+/// returns, so the listing and `--accept-id` agree. The user passes the id, never the name.
+pub fn finding_id(folder: &str, path: &str, kind: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (i, part) in [folder, path, kind].iter().enumerate() {
+        if i > 0 {
+            hash.update([0u8]);
+        }
+        hash.update(part.as_bytes());
+    }
+    hash.finalize()
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Whether a shown path holds a character that a shell can run as code or expand (`$` `` ` ``
+/// `'` `"` `%` `!` `;` `&` `|` `(` `)` `<` `>`, and the typographic quotes that PowerShell also
+/// treats as quotes: U+2018, U+2019, U+201A and U+201B as single quotes, U+201C, U+201D and
+/// U+201E as double quotes). The sandbox chooses names, so a listing warns about such a name
+/// and never asks the user to paste it into a command line (design 19.1).
+pub fn has_shell_active_chars(shown: &str) -> bool {
+    shown.chars().any(|c| {
+        matches!(
+            c,
+            '$' | '`'
+                | '\''
+                | '"'
+                | '%'
+                | '!'
+                | ';'
+                | '&'
+                | '|'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{201a}'
+                | '\u{201b}'
+                | '\u{201c}'
+                | '\u{201d}'
+                | '\u{201e}'
+        )
+    })
+}
+
+/// The extra line under a listed finding whose name holds shell-active characters.
+pub const SHELL_ACTIVE_WARNING: &str = "this name holds characters that a shell can run as code: accept it by its id and never paste it into a command line";
+
+/// The most secret file lines (design 19.9) one receipt shows before it summarises.
+pub const MAX_SECRET_LINES: usize = 10;
+
+/// The secret file lines of a receipt (design 19.9), capped. Order: the files that were NOT
+/// checked, then those NOT protected, then the protected ones. At most [`MAX_SECRET_LINES`]
+/// lines are kept; the rest becomes ONE summary line, `... and <n> more secret file notes
+/// (<p> protected, <q> NOT protected or NOT checked)`, counting what was left out. A tree full
+/// of secret-looking files therefore stays short, and the receipt keeps room for the lines
+/// before it.
+pub fn cap_secret_lines(
+    not_checked: Vec<String>,
+    not_protected: Vec<String>,
+    protected: Vec<String>,
+) -> Vec<String> {
+    let risky = not_checked.len() + not_protected.len();
+    let mut lines: Vec<String> = not_checked
+        .into_iter()
+        .chain(not_protected)
+        .chain(protected)
+        .collect();
+    if lines.len() <= MAX_SECRET_LINES {
+        return lines;
+    }
+    let left_out = lines.len() - MAX_SECRET_LINES;
+    let left_risky = risky.saturating_sub(MAX_SECRET_LINES);
+    lines.truncate(MAX_SECRET_LINES);
+    lines.push(format!(
+        "... and {left_out} more secret file notes ({} protected, {left_risky} NOT protected or NOT checked)",
+        left_out - left_risky
+    ));
+    lines
+}
+
 /// Stores the sanitised lines and returns an opaque id; `None` when there is nothing to keep.
 pub fn stash(lines: &[String]) -> Option<String> {
     if lines.is_empty() {
@@ -104,6 +192,53 @@ mod tests {
     }
 
     #[test]
+    fn a_finding_id_is_twelve_hex_characters_of_the_nul_separated_parts() {
+        use sha2::{Digest, Sha256};
+        let id = finding_id(r"C:\p", r"C:\p\sub\.git", "gitfile");
+        assert_eq!(id, "afb3dbb9eba3");
+        let expected: String = Sha256::digest(b"C:\\p\0C:\\p\\sub\\.git\0gitfile")
+            .iter()
+            .take(6)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(id, expected);
+        // Every part counts, and the separator keeps the parts apart.
+        assert_ne!(id, finding_id(r"C:\q", r"C:\p\sub\.git", "gitfile"));
+        assert_ne!(id, finding_id(r"C:\p", r"C:\p\sub\.gitx", "gitfile"));
+        assert_ne!(id, finding_id(r"C:\p", r"C:\p\sub\.git", "link"));
+        assert_ne!(finding_id("ab", "c", "d"), finding_id("a", "bc", "d"));
+    }
+
+    #[test]
+    fn shell_active_characters_are_found_one_by_one() {
+        for c in "$`'\"%!;&|()<>".chars() {
+            assert!(has_shell_active_chars(&format!("C:\\p\\a{c}b")), "{c}");
+        }
+        // PowerShell also treats the typographic quotes as quotes: U+2018 to U+201B as single
+        // quotes and U+201C to U+201E as double quotes.
+        for c in [
+            '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}', '\u{201d}', '\u{201e}',
+        ] {
+            assert!(
+                has_shell_active_chars(&format!("C:\\p\\a{c}b")),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        for plain in [
+            r"C:\p\sub\.git",
+            "a b-c_d.e,f=g+h@i[j]{k}#~^",
+            "caf\u{e9}",
+            // Their neighbours are not quotes.
+            "a\u{2017}b",
+            "a\u{201f}b",
+            "a\u{2010}b",
+        ] {
+            assert!(!has_shell_active_chars(plain), "{plain}");
+        }
+    }
+
+    #[test]
     fn invisible_and_tag_characters_are_replaced_when_printed() {
         let invisible = [
             '\u{2060}',
@@ -133,5 +268,49 @@ mod tests {
             "a\u{00e9}b",
             "ordinary letters stay"
         );
+    }
+
+    fn lines(prefix: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix} {i}")).collect()
+    }
+
+    #[test]
+    fn secret_lines_up_to_the_cap_are_kept_in_order() {
+        let out = cap_secret_lines(lines("unchecked", 1), lines("open", 2), lines("done", 7));
+        assert_eq!(out.len(), 10);
+        assert_eq!(out[0], "unchecked 0");
+        assert_eq!(out[1], "open 0");
+        assert_eq!(out[3], "done 0");
+        assert!(!out.iter().any(|l| l.starts_with("...")));
+    }
+
+    #[test]
+    fn secret_lines_beyond_the_cap_become_one_summary_and_risky_lines_come_first() {
+        let out = cap_secret_lines(lines("unchecked", 2), lines("open", 3), lines("done", 20));
+        assert_eq!(out.len(), 11, "{out:?}");
+        assert_eq!(&out[..2], &lines("unchecked", 2)[..]);
+        assert_eq!(&out[2..5], &lines("open", 3)[..]);
+        assert_eq!(out[5], "done 0");
+        assert_eq!(out[9], "done 4");
+        assert_eq!(
+            out[10],
+            "... and 15 more secret file notes (15 protected, 0 NOT protected or NOT checked)"
+        );
+    }
+
+    #[test]
+    fn the_summary_counts_the_risky_lines_that_were_left_out() {
+        let out = cap_secret_lines(lines("unchecked", 4), lines("open", 12), lines("done", 3));
+        assert_eq!(out.len(), 11);
+        assert_eq!(
+            out[10],
+            "... and 9 more secret file notes (3 protected, 6 NOT protected or NOT checked)"
+        );
+        assert!(out[..10].iter().all(|l| !l.starts_with("done")));
+    }
+
+    #[test]
+    fn no_secret_lines_give_no_lines() {
+        assert!(cap_secret_lines(vec![], vec![], vec![]).is_empty());
     }
 }

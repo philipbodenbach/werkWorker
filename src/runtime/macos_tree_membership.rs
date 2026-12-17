@@ -706,6 +706,7 @@ mod tests {
                 toolchain_dirs: Vec::new(),
                 writable: false,
                 proxy_port: 0,
+                plan: Default::default(),
             };
             let argv = params.sandbox_exec_argv(&payload(&dir)).unwrap();
             let stderr = base.path().join("stderr.txt");

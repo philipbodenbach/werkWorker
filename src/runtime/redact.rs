@@ -81,6 +81,77 @@ impl Redactor {
     }
 }
 
+/// The redactor of a network run's proxy token: the token itself and the Basic credentials a
+/// client builds from it (`base64("run:<token>")`). The same secrets as `run_redactor` of the
+/// macOS and Linux paths, which lives in `runtime.rs` for those two systems only. A run with
+/// no token passes everything through. Used by the Windows tree backend, one redactor per
+/// stream.
+#[cfg(any(windows, test))]
+pub(crate) fn proxy_token_redactor(token: Option<&str>) -> Option<Redactor> {
+    use base64::Engine as _;
+    let token = token.filter(|token| !token.is_empty())?;
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("run:{token}"));
+    Some(Redactor::new(&[token.as_bytes(), basic.as_bytes()]))
+}
+
+/// The bytes of one output stream, kept up to a size limit, with the secrets replaced BEFORE
+/// the limit applies. One value per stream lives across every read of the stream (the
+/// redactor withholds a possible secret prefix until the next read shows whether it
+/// continues), and [`finish`](Self::finish) must run once the stream has ended, before the
+/// bytes are used.
+#[cfg(any(windows, test))]
+pub(crate) struct RedactedCapture {
+    pub(crate) bytes: Vec<u8>,
+    limit: usize,
+    pub(crate) truncated: bool,
+    redactor: Option<Redactor>,
+}
+
+#[cfg(any(windows, test))]
+impl RedactedCapture {
+    /// No redaction.
+    pub(crate) fn new(limit: usize) -> Self {
+        Self::with_redactor(limit, None)
+    }
+
+    pub(crate) fn with_redactor(limit: usize, redactor: Option<Redactor>) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            truncated: false,
+            redactor,
+        }
+    }
+
+    /// Takes one read. Returns what is safe to show now, after the replacement and before the
+    /// size limit (the live output keeps its own ring buffer).
+    pub(crate) fn append(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let data = match &mut self.redactor {
+            Some(redactor) => redactor.push(chunk),
+            None => chunk.to_vec(),
+        };
+        self.keep(&data);
+        data
+    }
+
+    /// Ends the stream: what the redactor still withheld is emitted (or replaced). Returns it
+    /// for the live output. Safe to call again; later calls return nothing.
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
+        let data = match &mut self.redactor {
+            Some(redactor) => redactor.finish(),
+            None => Vec::new(),
+        };
+        self.keep(&data);
+        data
+    }
+
+    fn keep(&mut self, data: &[u8]) {
+        let keep = data.len().min(self.limit.saturating_sub(self.bytes.len()));
+        self.bytes.extend_from_slice(&data[..keep]);
+        self.truncated |= keep < data.len();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +256,86 @@ mod tests {
     #[test]
     fn single_byte_secret() {
         assert_eq!(run(b"x", &[b"axb", b"x"]), b"a<redacted>b<redacted>");
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn capture_of(token: Option<&str>, limit: usize, reads: &[&[u8]]) -> RedactedCapture {
+        let mut capture = RedactedCapture::with_redactor(limit, proxy_token_redactor(token));
+        for read in reads {
+            capture.append(read);
+        }
+        capture.finish();
+        capture
+    }
+
+    #[test]
+    fn a_token_split_across_reads_is_redacted_at_every_cut() {
+        let text = format!("before {TOKEN} after");
+        for cut in 0..=text.len() {
+            let (a, b) = text.as_bytes().split_at(cut);
+            let capture = capture_of(Some(TOKEN), 1 << 20, &[a, b]);
+            assert_eq!(capture.bytes, b"before <redacted> after", "cut {cut}");
+            assert!(!capture.truncated);
+        }
+    }
+
+    #[test]
+    fn a_token_split_over_three_reads_and_the_basic_form_are_redacted() {
+        use base64::Engine as _;
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("run:{TOKEN}"));
+        let text = format!("A {TOKEN} B Proxy-Authorization: Basic {basic} C");
+        let bytes = text.as_bytes();
+        let capture = capture_of(
+            Some(TOKEN),
+            1 << 20,
+            &[&bytes[..10], &bytes[10..40], &bytes[40..]],
+        );
+        assert_eq!(
+            capture.bytes,
+            b"A <redacted> B Proxy-Authorization: Basic <redacted> C"
+        );
+    }
+
+    #[test]
+    fn the_end_of_the_stream_flushes_before_the_bytes_are_used() {
+        // Without `finish` the withheld tail would be missing; with it a long token prefix is
+        // replaced and a short, harmless tail is emitted.
+        let mut capture =
+            RedactedCapture::with_redactor(1 << 20, proxy_token_redactor(Some(TOKEN)));
+        let half = &TOKEN.as_bytes()[..20];
+        let mut shown = capture.append(b"x ");
+        shown.extend(capture.append(half));
+        assert_eq!(capture.bytes, b"x ", "the possible token start is withheld");
+        shown.extend(capture.finish());
+        assert_eq!(capture.bytes, b"x <redacted>");
+        assert_eq!(shown, b"x <redacted>");
+        assert!(capture.finish().is_empty());
+        let short = capture_of(Some(TOKEN), 1 << 20, &[b"x ", &TOKEN.as_bytes()[..3]]);
+        assert_eq!(short.bytes, b"x 012");
+    }
+
+    #[test]
+    fn the_limit_applies_after_the_replacement() {
+        // A token cut by the limit would no longer be recognisable: the replacement runs first.
+        let text = format!("12345 {TOKEN} tail");
+        let capture = capture_of(Some(TOKEN), 8, &[text.as_bytes()]);
+        assert_eq!(capture.bytes, b"12345 <r");
+        assert!(capture.truncated);
+        assert!(!String::from_utf8_lossy(&capture.bytes).contains("0123"));
+    }
+
+    #[test]
+    fn no_token_passes_everything_through_up_to_the_limit() {
+        for token in [None, Some("")] {
+            let capture = capture_of(token, 5, &[b"abc", b"def"]);
+            assert_eq!(capture.bytes, b"abcde");
+            assert!(capture.truncated);
+            // No token, no Basic form either: `base64("run:")` is ordinary text then.
+            let capture = capture_of(token, 100, &[b"a cnVu", b"Og== b"]);
+            assert_eq!(capture.bytes, b"a cnVuOg== b");
+        }
+        let plain = RedactedCapture::new(100);
+        assert!(plain.bytes.is_empty() && !plain.truncated);
     }
 }

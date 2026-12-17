@@ -328,14 +328,20 @@ pub(crate) async fn capture(
         .collect();
     let mut result = BTreeMap::new();
     for name in names {
-        let observation = match workspace.read(&name, 1_048_576).await {
-            Ok(bytes) => json!({"status":"present","sha256":hash(bytes)}),
-            Err(e) if e.code == "not_found" => json!({"status":"missing"}),
-            Err(_) => json!({"status":"unverified"}),
-        };
+        let observation = observe(workspace, &name).await;
         result.insert(name, observation);
     }
     result
+}
+
+/// One observed file. A protected file (werkWorker state, a secret, a file with several names)
+/// is `unverified`, never hashed: the hash would reach the model (D-impl-151).
+async fn observe(workspace: &Workspace, name: &str) -> Value {
+    match crate::protected_paths::read_unprotected(workspace, name, 1_048_576).await {
+        Ok(bytes) => json!({"status":"present","sha256":hash(bytes)}),
+        Err(e) if e.code == "not_found" => json!({"status":"missing"}),
+        Err(_) => json!({"status":"unverified"}),
+    }
 }
 
 pub(crate) fn changes(before: &BTreeMap<String, Value>, after: BTreeMap<String, Value>) -> Value {
@@ -424,6 +430,33 @@ mod browser_tests {
         assert!(
             !crate::harness::is_feedback_echo(&data, &data.runs[0], &request, &checkpoint).unwrap(),
             "A harness source label alone does not establish ownership"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod protected_observation_tests {
+    use super::*;
+    use crate::protected_paths::read_fixture::*;
+
+    #[tokio::test]
+    async fn protected_names_are_unverified_never_hashed_and_free_ones_are_present() {
+        let (_dir, workspace) = workspace().await;
+        for path in PROTECTED {
+            assert_eq!(
+                observe(&workspace, path).await,
+                json!({"status":"unverified"}),
+                "{path}"
+            );
+        }
+        for path in FREE {
+            let seen = observe(&workspace, path).await;
+            assert_eq!(seen["status"], "present", "{path}");
+            assert!(seen["sha256"].is_string(), "{path}");
+        }
+        assert_eq!(
+            observe(&workspace, "missing.html").await,
+            json!({"status":"missing"})
         );
     }
 }

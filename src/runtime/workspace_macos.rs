@@ -267,11 +267,16 @@ pub(super) fn real_relative(root: &File, base: &Path, path: &str) -> Result<Opti
     Ok(Some(relative.to_string_lossy().into_owned()))
 }
 
-pub(super) fn read(root: &File, path: &str, max: usize) -> Result<Vec<u8>> {
+/// `several_names_ok` false refuses a regular file whose OPENED descriptor reports more than
+/// one name (design 19.6): another name of it may be a protected file.
+pub(super) fn read(root: &File, path: &str, max: usize, several_names_ok: bool) -> Result<Vec<u8>> {
     let opened = Opened::open(root, path, false)?;
     let metadata = opened.file.metadata()?;
     if !metadata.is_file() || metadata.len() > max as u64 {
         return Err(WorkerError::new("file_limit", "Not a bounded regular file"));
+    }
+    if !several_names_ok && metadata.nlink() > 1 {
+        return Err(crate::protected_paths::several_names_error());
     }
     let mut data = Vec::new();
     (&opened.file).take(max as u64 + 1).read_to_end(&mut data)?;
@@ -392,7 +397,9 @@ pub(super) fn write(root: &File, path: &str, bytes: &[u8], expected: Option<&str
         .and_then(|n| n.to_str())
         .ok_or_else(denied)?;
     let directory = Opened::open(root, parent.to_str().ok_or_else(denied)?, true)?;
-    let existing = read(&directory.file, name, 1_048_576);
+    // Replacing a file with several names is fine: the rename below gives the name a new file
+    // and never writes through the other names, so the old content is only compared, not shown.
+    let existing = read(&directory.file, name, 1_048_576, true);
     match (expected, existing) {
         (Some(expected), Ok(bytes)) if hash(&bytes) == expected => {}
         (None, Err(error)) if error.code == "not_found" => {}

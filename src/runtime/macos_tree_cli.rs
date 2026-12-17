@@ -437,6 +437,25 @@ pub fn orphan_blocker(path: &Path) -> Option<String> {
     })
 }
 
+/// The liveness check of the launch (`ensure_workspace_free`) for a workspace named by its
+/// canonical path and root identity, with the job directories below `base`: `Err` while
+/// processes of an earlier run may still touch it (or cannot be ruled out).
+pub fn workspace_free_in(base: &Path, path: &str, dev: u64, ino: u64) -> Result<()> {
+    membership::ensure_workspace_free_in(
+        base,
+        &membership::WorkspaceId {
+            path: path.to_owned(),
+            dev,
+            ino,
+        },
+    )
+}
+
+/// [`workspace_free_in`] for the user temp directory (what a launch checks).
+pub fn workspace_free(path: &str, dev: u64, ino: u64) -> Result<()> {
+    workspace_free_in(&membership::user_temp_dir()?, path, dev, ino)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,5 +680,11 @@ mod tests {
             assert_eq!(error.code, "invalid_arguments", "{name}");
             assert!(path.join("keep").exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn workspace_free_is_ok_without_job_directories() {
+        let dir = base();
+        assert!(workspace_free_in(dir.path(), "/w", 1, 2).is_ok());
     }
 }

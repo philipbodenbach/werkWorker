@@ -393,7 +393,10 @@ pub(crate) async fn verification_files(
             let path = normalized_path(path.as_str().ok_or_else(|| {
                 WorkerError::new("invalid_verification", "Verification paths must be strings")
             })?)?;
-            files.insert(path.clone(), hash(workspace.read(&path, 1_048_576).await?));
+            files.insert(
+                path.clone(),
+                hash(crate::protected_paths::read_unprotected(workspace, &path, 1_048_576).await?),
+            );
         }
     }
     Ok(files)
@@ -720,5 +723,30 @@ mod tests {
             verification_rejection(&json!({"argv":["node","game.js"]}), &json!({"exit_code":0}))
                 .is_none()
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod protected_verification_tests {
+    use super::*;
+    use crate::protected_paths::read_fixture::*;
+
+    #[tokio::test]
+    async fn verification_files_refuse_protected_names_and_hash_free_ones() {
+        let (_dir, workspace) = workspace().await;
+        for path in PROTECTED {
+            let error = verification_files(&json!({"verification":{"paths":[path]}}), &workspace)
+                .await
+                .unwrap_err();
+            assert_refused(&error, path);
+        }
+        let files = verification_files(
+            &json!({"verification":{"paths":["page.html", ".git/HEAD"]}}),
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files["page.html"], hash(b"<p>hi</p>"));
     }
 }

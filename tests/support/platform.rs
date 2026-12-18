@@ -31,6 +31,8 @@ pub struct TestWorkspace {
     done: Arc<AtomicBool>,
     #[cfg(windows)]
     native: Arc<Mutex<Option<werk_worker::runtime::Workspace>>>,
+    /// The review store of every sandboxed launch of this test (design 16.4).
+    store: PrivateStore,
     // Declared last: profiles must be removed before the directory is deleted.
     _root: tempfile::TempDir,
 }
@@ -118,11 +120,27 @@ impl TestWorkspace {
             done,
             #[cfg(windows)]
             native,
+            store: PrivateStore::new(),
             _root: root,
         }
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// This test's private review store.
+    pub fn store(&self) -> &PrivateStore {
+        &self.store
+    }
+
+    /// The default sandbox with this test's private review store injected (design 16.4).
+    pub fn sandbox(&self) -> werk_worker::runtime::Sandbox {
+        self.store.sandbox()
+    }
+
+    /// `sandbox` with this test's private review store injected; every other setting is kept.
+    pub fn inject(&self, sandbox: werk_worker::runtime::Sandbox) -> werk_worker::runtime::Sandbox {
+        self.store.inject(sandbox)
     }
 }
 
@@ -131,6 +149,68 @@ impl Drop for TestWorkspace {
         self.done.store(true, Ordering::Release);
         #[cfg(windows)]
         remove_profiles(&self.native);
+    }
+}
+
+/// Whether the review store at `store` holds a run file (`<key>.run-<id>.json`).
+fn holds_run_file(store: &Path) -> bool {
+    std::fs::read_dir(store).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.contains(".run-") && name.ends_with(".json")
+        })
+    })
+}
+
+/// Waits until the review store of the test holds a run file: the guard of the running launch
+/// has taken its baseline of the workspace (the run file is created after the scan; read-only
+/// and writable runs alike, on both backends). A host action that must come DURING a run waits
+/// for this instead of a fixed delay: the first launch of a process can spend a second
+/// hashing the launcher and the toolchain before it takes the baseline, and a change made
+/// earlier would simply be part of that baseline. Polls every 10 ms, for at most 30 s.
+pub async fn wait_for_run_file(store: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !holds_run_file(store) {
+        assert!(
+            Instant::now() < deadline,
+            "the launch never took its baseline: no run file appeared in {store:?} within 30 s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A review store folder private to one test (design 15.5): the review guard of every sandboxed
+/// launch of the test uses it instead of the state home of the user, so no test shares or
+/// leaves findings, and a developer's own store is never touched. It lives in its own
+/// temporary folder, outside every workspace, and goes away with the value.
+pub struct PrivateStore {
+    dir: tempfile::TempDir,
+}
+
+impl PrivateStore {
+    pub fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// The store folder (created by the first launch).
+    pub fn path(&self) -> PathBuf {
+        self.dir.path().join("store")
+    }
+
+    /// `sandbox` with this store injected; every other setting is kept.
+    pub fn inject(
+        &self,
+        mut sandbox: werk_worker::runtime::Sandbox,
+    ) -> werk_worker::runtime::Sandbox {
+        sandbox.native.review_store = Some(self.path());
+        sandbox
+    }
+
+    /// The default sandbox with this store injected.
+    pub fn sandbox(&self) -> werk_worker::runtime::Sandbox {
+        self.inject(werk_worker::runtime::Sandbox::default())
     }
 }
 

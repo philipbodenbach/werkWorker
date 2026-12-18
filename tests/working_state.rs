@@ -10,6 +10,9 @@ use werk_worker::{
     *,
 };
 
+#[path = "support/platform.rs"]
+mod platform;
+
 fn call(name: &str, arguments: Value) -> ScriptedTurn {
     ScriptedTurn::calls(
         "",
@@ -42,9 +45,11 @@ async fn sandbox() -> bool {
 async fn fixture(
     turns: Vec<ScriptedTurn>,
     dir: &std::path::Path,
+    store: &platform::PrivateStore,
 ) -> (WorkerEngine, SessionHandle, Arc<ScriptedProvider>) {
     let provider = Arc::new(ScriptedProvider::new(turns));
     let engine = WorkerEngine::builder(provider.clone())
+        .sandbox(store.sandbox())
         .build()
         .await
         .unwrap();
@@ -93,6 +98,7 @@ async fn missing_observation_survives_compaction_resume_and_output_truncation() 
         return;
     }
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working").unwrap();
     let (engine, session, provider) = fixture(
         vec![
@@ -102,6 +108,7 @@ async fn missing_observation_survives_compaction_resume_and_output_truncation() 
             call("files.list", json!({"path":"."})),
         ],
         dir.path(),
+        &store,
     )
     .await;
     let run = session
@@ -166,6 +173,7 @@ async fn failed_edit_cannot_be_bypassed_by_shell_deletion_and_recovers_to_verifi
         return;
     }
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working").unwrap();
     let (engine, session, provider) = fixture(
         vec![
@@ -186,7 +194,7 @@ async fn failed_edit_cannot_be_bypassed_by_shell_deletion_and_recovers_to_verifi
             ),
             ScriptedTurn::text("Verified"),
         ],
-        dir.path(),
+        dir.path(), &store,
     )
     .await;
     let run = session
@@ -227,6 +235,7 @@ async fn path_aliases_version_checks_and_noop_writes_do_not_reset_read_loop() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working").unwrap();
     let (engine, session, provider) = fixture(
         vec![
@@ -244,7 +253,7 @@ async fn path_aliases_version_checks_and_noop_writes_do_not_reset_read_loop() {
             })),
             ScriptedTurn::text("Verified existing content"),
         ],
-        dir.path(),
+        dir.path(), &store,
     )
     .await;
     let run = session
@@ -296,6 +305,7 @@ async fn path_aliases_version_checks_and_noop_writes_do_not_reset_read_loop() {
 #[tokio::test]
 async fn oversized_edits_keep_stable_limits_until_a_complete_repair_succeeds() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working").unwrap();
     let (engine, session, provider) = fixture(
         vec![
@@ -308,6 +318,7 @@ async fn oversized_edits_keep_stable_limits_until_a_complete_repair_succeeds() {
             read("game.txt"),
         ],
         dir.path(),
+        &store,
     )
     .await;
     let run = session
@@ -353,6 +364,7 @@ async fn oversized_edits_keep_stable_limits_until_a_complete_repair_succeeds() {
 #[tokio::test]
 async fn rejected_edit_does_not_shrink_limits_for_same_or_other_files() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working").unwrap();
     let other = format!("unique{}", "y".repeat(3000));
     let (engine, session, provider) = fixture(
@@ -363,7 +375,7 @@ async fn rejected_edit_does_not_shrink_limits_for_same_or_other_files() {
             call("files.edit", json!({"path":"./other.txt","expected_hash":hash(&other),"old":"unique","new":"n".repeat(1500)})),
             call("files.edit", json!({"path":"game.txt","expected_hash":hash("z".repeat(2500)),"old":"z".repeat(2500),"new":"repaired"})),
             read("game.txt"),
-        ], dir.path(),
+        ], dir.path(), &store,
     ).await;
     let run = session
         .submit(
@@ -428,6 +440,7 @@ async fn rejected_edit_does_not_shrink_limits_for_same_or_other_files() {
 #[tokio::test]
 async fn invalid_anchor_size_does_not_shrink_new_content_budget() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working").unwrap();
     let (engine, session, provider) = fixture(
         vec![
@@ -436,6 +449,7 @@ async fn invalid_anchor_size_does_not_shrink_new_content_budget() {
             read("game.txt"),
         ],
         dir.path(),
+        &store,
     )
     .await;
     let run = session
@@ -474,6 +488,7 @@ async fn invalid_anchor_size_does_not_shrink_new_content_budget() {
 #[tokio::test]
 async fn progressively_smaller_valid_edits_do_not_chase_a_shrinking_limit() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let mut expected = "<slot>".to_owned();
     std::fs::write(dir.path().join("game.txt"), &expected).unwrap();
     let mut turns = vec![call(
@@ -488,7 +503,7 @@ async fn progressively_smaller_valid_edits_do_not_chase_a_shrinking_limit() {
         ));
         expected = expected.replacen("<slot>", &new, 1);
     }
-    let (engine, session, provider) = fixture(turns, dir.path()).await;
+    let (engine, session, provider) = fixture(turns, dir.path(), &store).await;
     let run = session
         .submit(
             "Repair",
@@ -529,8 +544,10 @@ async fn progressively_smaller_valid_edits_do_not_chase_a_shrinking_limit() {
 #[tokio::test]
 async fn legacy_shrinking_receipts_do_not_advertise_obsolete_limits() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working").unwrap();
-    let (engine, session, _) = fixture(vec![edit("working", &"x".repeat(5000))], dir.path()).await;
+    let (engine, session, _) =
+        fixture(vec![edit("working", &"x".repeat(5000))], dir.path(), &store).await;
     let run = session
         .submit(
             "Repair",
@@ -614,6 +631,7 @@ async fn saved_size_rejection_replay() {
         .find(|candidate| json!(hash(candidate)) == edit.call.arguments["expected_hash"])
         .expect("saved read must reconstruct the hash-bound file exactly");
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.html"), &base).unwrap();
     let expected = base.replacen(
         edit.call.arguments["old"].as_str().unwrap(),
@@ -626,6 +644,7 @@ async fn saved_size_rejection_replay() {
             call("files.edit", edit.call.arguments.clone()),
         ],
         dir.path(),
+        &store,
     )
     .await;
     let run = session
@@ -663,11 +682,12 @@ async fn saved_size_rejection_replay() {
 #[tokio::test]
 async fn changing_bad_arguments_does_not_allow_unlimited_failed_repairs() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working").unwrap();
     let turns = (0..10)
         .map(|n| edit(&format!("invented-{n}"), "replacement"))
         .collect();
-    let (engine, session, _) = fixture(turns, dir.path()).await;
+    let (engine, session, _) = fixture(turns, dir.path(), &store).await;
     let run = session
         .submit("Repair", "start", Limits::continuous(), None)
         .await
@@ -750,6 +770,7 @@ async fn consolidation_verifies_remaining_files_without_recreating_deleted_sourc
         return;
     }
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let (engine, session, _) = fixture(vec![
         call("files.write", json!({"path":"old.txt","content":"working"})),
         call("files.write", json!({"path":"game.txt","content":"consolidated"})),
@@ -757,7 +778,7 @@ async fn consolidation_verifies_remaining_files_without_recreating_deleted_sourc
         call("process.run", json!({"argv":["sh","-c","test ! -e old.txt && test \"$(cat game.txt)\" = consolidated"],
             "verification":{"kind":"behavior","criteria":["Consolidated output works and obsolete source is gone"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Verified consolidated output"),
-    ], dir.path()).await;
+    ], dir.path(), &store).await;
     let run = session
         .submit(
             "Consolidate into game.txt",

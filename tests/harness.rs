@@ -967,6 +967,7 @@ async fn active_owned_job_polling_does_not_require_workspace_writes() {
     let dir = platform::workspace().await;
     let engine = WorkerEngine::builder(Arc::new(PollingProvider))
         .harness(HarnessConfig::minimal())
+        .sandbox(dir.sandbox())
         .build()
         .await
         .unwrap();

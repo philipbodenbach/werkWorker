@@ -13,6 +13,9 @@ use werk_worker::{
     *,
 };
 
+#[path = "support/platform.rs"]
+mod platform;
+
 fn call(name: &str, arguments: Value) -> ScriptedTurn {
     ScriptedTurn::calls(
         "",
@@ -711,6 +714,8 @@ fn request_mode_never_bypasses_hard_denies_paths_or_read_only_workers() {
 struct ProcessApprovalWorkspace {
     workspace: werk_worker::runtime::Workspace,
     probe: String,
+    /// The review store of every sandboxed launch of the test (design 16.4).
+    store: platform::PrivateStore,
     _root: tempfile::TempDir,
 }
 
@@ -737,6 +742,7 @@ impl ProcessApprovalWorkspace {
         let fixture = Self {
             workspace,
             probe,
+            store: platform::PrivateStore::new(),
             _root: root,
         };
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -800,7 +806,7 @@ async fn remembered_process_approval_binds_commands_and_survives_session_restart
                     .await
                     .unwrap(),
             ))
-            .sandbox(sandbox.clone())
+            .sandbox(fixture.store.inject(sandbox.clone()))
             .harness(werk_worker::harness::HarnessConfig {
                 coding_checks: false,
                 ..Default::default()
@@ -931,7 +937,7 @@ async fn explicit_process_approval_runs_in_the_real_workspace_sandbox() {
         ScriptedTurn::text("done"),
     ]));
     let engine = WorkerEngine::builder(provider)
-        .sandbox(sandbox)
+        .sandbox(fixture.store.inject(sandbox))
         .harness(werk_worker::harness::HarnessConfig {
             coding_checks: false,
             ..Default::default()

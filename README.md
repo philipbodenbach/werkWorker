@@ -91,7 +91,9 @@ runs multiprocess tools such as Cargo after explicit administrator provisioning;
 Linux has an opt-in [process-tree profile](docs/linux-process-tree.md) (a per-job
 systemd user scope with cgroup v2 limits and a read-only Rust toolchain);
 macOS has an opt-in Seatbelt single-process mode that requires explicit acceptance
-of path-based workspaces and an authenticated system task-access port exception.
+of path-based workspaces and an authenticated system task-access port exception, and an opt-in
+[process-tree profile](docs/macos-process-tree.md) (`ww sandbox setup`: a Seatbelt boundary that
+every descendant inherits, with a rustup toolchain and Xcode or the Command Line Tools; process budget per user, not per job).
 macOS currently supports fresh live sessions; restoring sessions and saving
 workspace permissions requires a durable identity that this backend cannot yet provide.
 `sandbox doctor` reports file, process and browser capabilities separately.

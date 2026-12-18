@@ -3,6 +3,15 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use werk_worker::{policy::*, runtime::*, skills::Skill, tools::*};
 
+/// The review store of the guard is private to the test (design 15.5): a folder in its own
+/// temporary directory, outside the workspace, never the user's state home.
+fn private_store(dir: &TempDir) -> NativeSandboxConfig {
+    NativeSandboxConfig {
+        review_store: Some(dir.path().join("store")),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn filesystem_traversal_symlinks_and_special_files_are_denied() {
     let temp = TempDir::new().unwrap();
@@ -211,8 +220,11 @@ fn public_network_filter_covers_metadata_private_mapped_and_transition_ranges() 
 #[tokio::test]
 async fn missing_sandbox_fails_closed() {
     let temp = TempDir::new().unwrap();
+    // The review guard runs before the launcher is looked up: it gets its own store.
+    let store = TempDir::new().unwrap();
     let sandbox = Sandbox {
         bubblewrap: "/nonexistent/werk-bwrap".into(),
+        native: private_store(&store),
         ..Default::default()
     };
     let workspace = Workspace::open(temp.path()).await.unwrap();
@@ -247,6 +259,9 @@ async fn missing_sandbox_fails_closed() {
 /// mock passed off as a real sandbox. REQUIRE_SANDBOX makes absence fatal.
 #[tokio::test]
 async fn real_sandbox_host_sentinel_network_limits_and_descendant_cleanup() {
+    let store = TempDir::new().unwrap();
+    // Every field of `Sandbox` is set on Linux; the other platforms have more.
+    #[allow(clippy::needless_update)]
     let sandbox = Sandbox {
         bubblewrap: std::env::var_os("WERK_WORKER_BWRAP")
             .map(Into::into)
@@ -256,6 +271,7 @@ async fn real_sandbox_host_sentinel_network_limits_and_descendant_cleanup() {
             cpu_seconds: 2,
             ..Default::default()
         },
+        native: private_store(&store),
         ..Default::default()
     };
     if cfg!(windows) {
@@ -376,10 +392,12 @@ async fn default_profile_applies_the_seccomp_filter() {
         eprintln!("SKIP bubblewrap seccomp filter on Windows");
         return;
     }
+    let store = TempDir::new().unwrap();
     let sandbox = Sandbox {
         bubblewrap: std::env::var_os("WERK_WORKER_BWRAP")
             .map(Into::into)
             .unwrap_or_else(|| "/usr/bin/bwrap".into()),
+        native: private_store(&store),
         ..Default::default()
     };
     if let Err(error) = sandbox.require_process_backend().await {

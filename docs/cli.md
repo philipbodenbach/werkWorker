@@ -28,6 +28,8 @@ Commands:
   help       Print this message or the help of the given subcommand(s)
 
 Options:
+      --plain
+          Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
       --setup
           Open the interactive connection setup, even with an explicit configuration
       --store <STORE>
@@ -75,6 +77,7 @@ Arguments:
   <INPUT>
 
 Options:
+      --plain              Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
       --profile <PROFILE>  [default: general-readonly]
       --demo
   -h, --help               Print help
@@ -91,6 +94,7 @@ Arguments:
   [INPUT]
 
 Options:
+      --plain              Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
       --profile <PROFILE>  [default: general-readonly]
       --demo
       --session <SESSION>  Open a saved conversation; optionally resume a specific interrupted run
@@ -101,20 +105,21 @@ Options:
 ## resume
 
 ```text
-Usage: ww resume <SESSION_ID> <RUN_ID>
+Usage: ww resume [OPTIONS] <SESSION_ID> <RUN_ID>
 
 Arguments:
   <SESSION_ID>
   <RUN_ID>
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## sessions
 
 ```text
-Usage: ww sessions <COMMAND>
+Usage: ww sessions [OPTIONS] <COMMAND>
 
 Commands:
   list
@@ -126,13 +131,14 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## skills
 
 ```text
-Usage: ww skills <COMMAND>
+Usage: ww skills [OPTIONS] <COMMAND>
 
 Commands:
   list
@@ -140,13 +146,14 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## profiles
 
 ```text
-Usage: ww profiles <COMMAND>
+Usage: ww profiles [OPTIONS] <COMMAND>
 
 Commands:
   list
@@ -154,29 +161,33 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## sandbox
 
 ```text
-Usage: ww sandbox <COMMAND>
+Usage: ww sandbox [OPTIONS] <COMMAND>
 
 Commands:
   doctor                     Check the process sandbox. Prints a short summary; exits with status 3 when process tools are unavailable. `--json` prints the full machine-readable report (exit 0)
   create-workspace           Create a NEW dedicated Windows AppContainer workspace (never adopt an existing directory)
   remove-workspace-profiles  Remove dedicated Windows AppContainer profile storage after all workspace engines have closed; also restores the workspace ACL and integrity label that `create-workspace` set when they are unchanged
   list                       List LPAC AppContainer profiles and the process-tree provisioning (read-only)
-  setup                      Windows: guided one-time setup of the process sandbox (one administrator prompt); Linux: select the process-tree profile
-  remove                     Windows or Linux: remove the process sandbox set up by `ww sandbox setup`
-  status                     Windows or Linux: show whether the process sandbox is set up and usable (read-only)
+  setup                      Windows: guided one-time setup of the process sandbox (one administrator prompt); Linux and macOS: select the process-tree profile
+  remove                     Windows, Linux or macOS: remove the process sandbox set up by `ww sandbox setup`
+  status                     Windows, Linux or macOS: show whether the process sandbox is set up and usable (read-only)
   attach                     Windows: use an existing project folder as a sandbox workspace (adds permissions; one administrator prompt)
   detach                     Windows: restore an attached project folder's original permissions (one administrator prompt)
+  review                     List the protected files, folders and links that a sandboxed run created or that a launch could not protect (blocks further runs in that folder until reviewed); `--accept-id <id>` or `--accept <path>` marks one as reviewed. Windows, macOS and Linux
   fetch                      Windows: load the project's dependencies into the sandbox's offline cargo cache (runs `cargo fetch --locked` outside the sandbox; copies only manifests; no project code runs)
+  net                        Approve, list or revoke the exact hosts the sandbox's local proxy may reach (git, pip)
   help                       Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ### sandbox setup, remove and status (Windows)
@@ -249,6 +260,7 @@ and `ww sandbox net revoke <host>` withdraws one. Approvals are saved next to th
 permissions (`workspace-access/net-v2-*.json`, written atomically and re-read for every tool
 call, so a `revoke` in another terminal applies at once), appear in `ww data list` as their own kind
 `network-grants` and are removed with `ww data purge --kind network-grants --all` (use `--dry-run` first).
+On macOS `ww sandbox net allow`, `list` and `revoke` refuse with `workspace_identity_unavailable` (there is no durable folder identity, so no saved approvals); a macOS run gets approved hosts only from the session's policy (`net.proxy` grants).
 `ww sandbox net presets` lists suggested groups that are never active on their own:
 `rust` (index.crates.io, static.crates.io, crates.io), `python` (pypi.org, files.pythonhosted.org) and
 `github` (github.com, codeload.github.com, objects.githubusercontent.com). `ww sandbox net allow --preset <name>
@@ -337,8 +349,8 @@ partial, drift or journal pending; `ww data purge` never touches them. After eve
 folder is checked again; repository or editor metadata the sandbox made (a gitfile, a bare
 repository, a link named `.git`) blocks further runs until you look at it: `ww sandbox review`
 lists it (so does metadata a launch could not protect, for example an object of another
-owner) and `ww sandbox review --accept <path>` retries the protection and clears one, or
-names what is still in the way and what to do. `ww sandbox remove`
+owner) and `ww sandbox review --accept-id <id>` retries the protection and clears one, or
+names what is still in the way and what to do (`--accept <path>` also works, for scripts). `ww sandbox remove`
 detaches every attached folder first and stops if one cannot be detached, unless
 `--keep-unrestorable-attachments` is given (the report then names it). See
 [Attaching an existing project folder](windows-process-tree-provisioning.md#attaching-an-existing-project-folder).
@@ -377,6 +389,58 @@ check. Job scopes are transient, so nothing else is persisted. Hosts approved wi
 tree-profile run network only through the run's host proxy; the default Linux profile has no
 network. Details: [Linux process-tree profile](linux-process-tree.md).
 
+### sandbox setup, remove and status (macOS)
+
+```text
+ww sandbox setup  [--toolchain DIR] [--developer-dir DIR] [--toolchain-dir DIR]... [--yes] [--dry-run [--json]]
+ww sandbox remove [--yes] [--dry-run] [--json]
+ww sandbox status [--json]
+```
+
+On macOS these commands manage the opt-in process-tree profile (backend `seatbelt-tree`: a
+per-job helper, a Seatbelt profile that every descendant inherits and a fingerprint of the job's
+processes). It needs a rustup toolchain (a Homebrew Rust does not work) and a developer directory
+with a macOS SDK (Xcode or the Command Line Tools). The only persisted state is the host file
+`$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/werkworker/native-sandbox.json`):
+the entry `macos_process_tree` (`toolchain`, `developer_dir`) and the two top-level acceptances
+`macos_path_based_workspace` and `macos_system_task_access`, which setup writes together with it.
+
+`setup` runs the same checks as every launch, so a profile that would not start is never saved.
+`--toolchain` names the toolchain directory; without it the rustup default toolchain is proposed
+(read from `$RUSTUP_HOME` or `~/.rustup`; rustup is not run). `--developer-dir` names the developer
+directory; without it the output of `xcode-select -p` is used (only read, `xcode-select -s` is never
+run). `--toolchain-dir DIR` (repeatable, at most 16, for Homebrew `--toolchain-dir /opt/homebrew/bin` and the other subdirectories, not the whole prefix: `var` and `etc` hold service data) additionally
+grants read and exec of that directory inside the tree profile, saved as `macos_toolchain_dirs`. Only directories
+below `/opt`, `/usr/local`, `/nix`, `/Applications`, `/Library/Developer` or `/Library/Java` are accepted (never
+anything in the home directory); it replaces
+the saved list, `status` shows it, `remove` clears it. It widens what a job can read and run, so it is never
+implied; the validation and its limits are in [macOS process-tree profile](macos-process-tree.md#toolchain-directories-homebrew-and-others).
+Setup always needs `--yes` to write; without it the plan is printed and the command stops with
+`invalid_arguments`. `--dry-run` prints the plan and writes nothing, `--dry-run --json` prints it as
+JSON. After saving, setup runs the doctor probe as a self-check; if that fails the profile stays saved,
+the output says `Self-check failed` and the exit status is still 0. If the file has no process limits,
+setup saves coding limits (300 s, 8 GiB for the whole tree, 600 s CPU, 128 processes); saved limits are
+kept untouched, and they apply on macOS only to runs of the tree profile. If `~/.config/werkworker`
+is yours and writable by group or others, setup removes those bits and says so; a folder that is not
+yours is never changed.
+
+`status` is read-only: profile selected or not, host file and its problems, toolchain, developer
+directory, both acceptances, validation, availability of the job membership check, and orphaned
+job directories with the processes that still match their fingerprint. `remove` deletes the entry and
+sets both acceptances back to false (removing them from the file), removes saved process limits only
+when they are exactly the ones setup wrote, deletes the file and its folder when nothing else remains,
+and, after confirmation (`--yes` skips the question; `--dry-run` shows the plan), ends the processes
+that still match an orphaned job's fingerprint and deletes those directories by literal path. An
+entry that cannot be removed does not stop the others; the command then ends with `cleanup_blocked`
+and can be run again. `ww sandbox doctor` runs `cargo --version` through the full tree launch.
+`ww sandbox list` and `ww data list` show the file as `host-config`.
+
+`ww tmp list` and `ww tmp purge` also list and remove orphaned process-tree job directories
+(`<user temp dir>/werk_tree/<id>` with its `.private` sibling) under the usual age rule
+(`--older-than-hours`); a directory whose lock a live job holds is never listed, and one that still
+has a process matching its fingerprint is blocked, not deleted. Details:
+[macOS process-tree profile](macos-process-tree.md).
+
 ### sandbox doctor
 
 `ww sandbox doctor` prints a short summary: active profile, what programs may
@@ -408,13 +472,24 @@ After each process tool result, `ww run` prints one stderr line such as
 the effective boundary, for example `Runs as sandbox account - no network - max
 64 processes - 8 GiB - 10 min`.
 
+### sandbox review
+
+```text
+ww sandbox review
+ww sandbox review --accept-id <ID>
+ww sandbox review --accept <PATH>
+```
+
+`ww sandbox review` lists what the check after a sandboxed run found and what blocks the next start with `sandbox_review_required` (macOS and Linux) or `attach_findings_pending` (Windows). Each finding has an id of 12 hex characters, on every platform. The listing leads with the id: `--accept-id <ID>` accepts exactly one finding by its id. Use it by preference, because an id holds no name that the sandbox chose. `--accept <PATH>` accepts one finding by its path as listed. It is the second way, for scripts or for a path you type yourself. Never paste a listed path into a command line: the sandbox chose these names, and a shell can run parts of a name as code. A finding whose name holds such characters gets a warning line under it. On macOS and Linux the command first settles interrupted runs, and `--accept-id` can also drop one pending check. That drop exists on macOS and Linux only. A finding whose cause is still there cannot be accepted (`review_unresolved`); the message says how to fix it. On Windows an object with a table name that the sandbox owns can only be deleted. See [Post-run check and review](security.md#post-run-check-and-review) and, for Windows, [Protected configuration that the sandbox wrote](windows-process-tree-provisioning.md#protected-configuration-that-the-sandbox-wrote).
+
 ## rpc
 
 ```text
-Usage: ww rpc
+Usage: ww rpc [OPTIONS]
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## tmp
@@ -422,7 +497,7 @@ Options:
 ```text
 Inspect and remove old WerkWorker temporary files
 
-Usage: ww tmp <COMMAND>
+Usage: ww tmp [OPTIONS] <COMMAND>
 
 Commands:
   list   List owned WerkWorker entries in the system temporary directory
@@ -431,7 +506,8 @@ Commands:
   help   Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## tmp list
@@ -444,6 +520,8 @@ Usage: ww tmp list [OPTIONS]
 Options:
       --json
 
+      --plain
+          Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
       --older-than-hours <OLDER_THAN_HOURS>
           Entries modified more recently remain protected (including descendants) [default: 24]
   -h, --help
@@ -461,11 +539,18 @@ Arguments:
   [ID]  Exact ID printed by list; paths and wildcards are not accepted
 
 Options:
-      --all                                  Select all eligible entries in the requested scope
-      --dry-run                              Show what would be removed without deleting anything
+      --all
+          Select all eligible entries in the requested scope
+      --plain
+          Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+      --dry-run
+          Show what would be removed without deleting anything
       --json
-      --older-than-hours <OLDER_THAN_HOURS>  [default: 24]
-  -h, --help                                 Print help
+
+      --older-than-hours <OLDER_THAN_HOURS>
+          [default: 24]
+  -h, --help
+          Print help
 ```
 
 ## cache
@@ -473,7 +558,7 @@ Options:
 ```text
 Inspect and remove build files, backups and explicitly selected shared caches
 
-Usage: ww cache <COMMAND>
+Usage: ww cache [OPTIONS] <COMMAND>
 
 Commands:
   list   List target directories in --workspace and saved program backups
@@ -481,7 +566,8 @@ Commands:
   help   Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## cache list
@@ -493,6 +579,7 @@ Usage: ww cache list [OPTIONS]
 
 Options:
       --kind <KIND>  Restrict entries to build, backup or shared storage [possible values: build, backup, shared]
+      --plain        Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
       --shared       Include shared package/GPU caches used by other projects (no model weights)
       --json
   -h, --help         Print help
@@ -510,6 +597,7 @@ Arguments:
 
 Options:
       --all          Select all eligible entries in the requested scope
+      --plain        Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
       --dry-run      Show what would be removed without deleting anything
       --json
       --kind <KIND>  Restrict entries to build, backup or shared storage [possible values: build, backup, shared]
@@ -519,10 +607,22 @@ Options:
 
 ## data
 
+`ww data list --kind stray` and `ww data purge --kind stray` also look for
+`.werk-<uuid>.tmp` staging files that an interrupted workspace write or `werk.fetch_output`
+download left in the workspaces of stored sessions (younger than 10 minutes: protected);
+`--dry-run` shows what a purge would remove. This search is opt-in: it runs only when the kind
+`stray` is requested explicitly. Plain `ww data list`, `ww data purge --kind all --all` and `ww uninstall`
+never enter a workspace and show only the settings-save `.tmp` files of the configuration
+folder. Finding them walks the workspace folders of the
+stored sessions (depth 12, no links, no `.git`, `node_modules`, `target`; at most 50,000 entries
+per workspace and 200,000 in total; reaching either limit makes the listing say it stopped). That can be slow on large
+trees, and on macOS reading a protected folder (Documents, Desktop, Downloads, removable
+volumes) can show a system permission prompt.
+
 ```text
 List and remove everything werkWorker stores: sessions, artifacts, settings, tools
 
-Usage: ww data <COMMAND>
+Usage: ww data [OPTIONS] <COMMAND>
 
 Commands:
   list   Read-only inventory of everything werkWorker stores: location, size, count, age and state
@@ -530,7 +630,8 @@ Commands:
   help   Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## data list
@@ -544,23 +645,27 @@ Options:
       --json
           Machine-readable output
 
+      --plain
+          Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+
       --kind <KIND>
           Show the individual entries (with their IDs) of this kind
 
           Possible values:
-          - store:              Session database with its -wal/-shm files and owner lock
-          - artifacts:          Stored tool outputs beside the session store
-          - config:             The saved connection settings (config.json)
-          - connections:        Remembered connection per workspace
-          - access:             Saved workspace permissions
-          - stray:              Leftover *.tmp files of failed settings saves
-          - tools:              Per-user browser runtime and bubblewrap
-          - host-config:        Saved sandbox host configuration (native-sandbox.json)
-          - observe-key:        Metrics exporter key
+          - store:               Session database with its -wal/-shm files and owner lock
+          - artifacts:           Stored tool outputs beside the session store
+          - config:              The saved connection settings (config.json)
+          - connections:         Remembered connection per workspace
+          - access:              Saved workspace permissions
+          - network-grants:      Hosts approved for the sandbox's local proxy (`ww sandbox net allow`)
+          - stray:               Leftover *.tmp files of failed settings saves; selected by name (`--kind stray`), also interrupted writes in the workspaces of stored sessions
+          - tools:               Per-user browser runtime and bubblewrap
+          - host-config:         Saved sandbox host configuration (native-sandbox.json)
+          - observe-key:         Metrics exporter key
           - lpac-profiles:       Windows LPAC AppContainer profiles
           - windows-tree:        Windows process-tree provisioning
           - attachments:         Existing project folders attached to the Windows process-tree provisioning
-          - review-findings:     Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet (clear with `ww sandbox review`)
+          - review-findings:     Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet
           - sandbox-cargo-cache: The offline cargo cache of the Windows process-tree sandbox (filled by `ww sandbox fetch`)
           - fetch-work:          Leftover work folders of `ww sandbox fetch` (`%LOCALAPPDATA%\werkWorker\fetch`)
           - sandbox-workspace:   The default sandbox workspace folder that `ww sandbox remove` kept (`%USERPROFILE%\werkworker-workspace`) while no sandbox is set up
@@ -588,25 +693,29 @@ Options:
           Which data to remove (`all` covers every removable kind)
 
           Possible values:
-          - store:              Session database with its -wal/-shm files and owner lock
-          - artifacts:          Stored tool outputs beside the session store
-          - config:             The saved connection settings (config.json)
-          - connections:        Remembered connection per workspace
-          - access:             Saved workspace permissions
-          - stray:              Leftover *.tmp files of failed settings saves
-          - tools:              Per-user browser runtime and bubblewrap
-          - host-config:        Saved sandbox host configuration (native-sandbox.json)
-          - observe-key:        Metrics exporter key
+          - store:               Session database with its -wal/-shm files and owner lock
+          - artifacts:           Stored tool outputs beside the session store
+          - config:              The saved connection settings (config.json)
+          - connections:         Remembered connection per workspace
+          - access:              Saved workspace permissions
+          - network-grants:      Hosts approved for the sandbox's local proxy (`ww sandbox net allow`)
+          - stray:               Leftover *.tmp files of failed settings saves; selected by name (`--kind stray`), also interrupted writes in the workspaces of stored sessions
+          - tools:               Per-user browser runtime and bubblewrap
+          - host-config:         Saved sandbox host configuration (native-sandbox.json)
+          - observe-key:         Metrics exporter key
           - lpac-profiles:       Windows LPAC AppContainer profiles
           - windows-tree:        Windows process-tree provisioning
           - attachments:         Existing project folders attached to the Windows process-tree provisioning
-          - review-findings:     Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet (clear with `ww sandbox review`)
+          - review-findings:     Repository/config metadata a sandboxed run created in an attached folder, not reviewed yet
           - sandbox-cargo-cache: The offline cargo cache of the Windows process-tree sandbox (filled by `ww sandbox fetch`)
           - fetch-work:          Leftover work folders of `ww sandbox fetch` (`%LOCALAPPDATA%\werkWorker\fetch`)
           - sandbox-workspace:   The default sandbox workspace folder that `ww sandbox remove` kept (`%USERPROFILE%\werkworker-workspace`) while no sandbox is set up
           - backups:             Saved program versions (`ww cache`)
           - temp:                Temporary files (`ww tmp`)
           - all:                 Every kind `ww data purge` can remove
+
+      --plain
+          Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
 
       --all
           Select every entry of the kind
@@ -639,8 +748,13 @@ Usage: ww sessions prune [OPTIONS] --older-than-days <OLDER_THAN_DAYS>
 
 Options:
       --older-than-days <OLDER_THAN_DAYS>
-      --dry-run                            Show what would be deleted without deleting anything
-  -h, --help                               Print help
+
+      --plain
+          Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+      --dry-run
+          Show what would be deleted without deleting anything
+  -h, --help
+          Print help
 ```
 
 ## sandbox list
@@ -652,7 +766,8 @@ Usage: ww sandbox list [OPTIONS]
 
 Options:
       --json
-  -h, --help  Print help
+      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+  -h, --help   Print help
 ```
 
 ## uninstall
@@ -664,6 +779,7 @@ Usage: ww uninstall [OPTIONS]
 
 Options:
       --dry-run      Show everything that would be removed or scheduled; change nothing
+      --plain        Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
       --remove-path  Windows: also remove the install directory from the user PATH (the installer adds it only when asked to)
       --keep-data    Keep sessions, settings and the other stored data (see `ww data list`)
   -y, --yes          Do not ask for confirmation
@@ -742,3 +858,47 @@ only by SYSTEM, Administrators and you. `serve` also accepts the key from
 ## Error messages
 
 Errors show a title, the cause and one next step, with the machine-readable code kept in brackets, for example `Error [sandbox_unavailable]: Sandbox not available`. Failed tool results in `ww run` and in the TUI use the same text, and process exit codes from the Windows sandbox (such as `0xC0000142`) are translated to plain language. Exit codes of `ww` are unchanged. `--json` output, RPC responses and stored sessions keep the raw codes, so scripts keep working. Unknown codes fall back to the original message.
+
+## Protected paths
+
+One table of protected paths is enforced by the file tools and by the sandbox. The table, the
+reasons and the limits are in [Protected paths](security.md#protected-paths); this section lists what the
+command line shows you.
+
+**Hard tier** (refused, no approval can unlock it):
+
+- `.werkworker`: read and write;
+- `.git` (a folder or a file): write. Reading is free;
+- the ww config, data and state directories and the store file (with its `-wal`, `-shm` and
+  `-journal` files, `.owner.lock` and the `artifacts` directory beside it) when they lie inside
+  the workspace. Read and write are refused. A workspace that contains them is refused at launch.
+
+**"Allow once" tier** (the file tool asks once, labelled "protected path"; the approval is for
+that one action):
+
+- auto-run files, write only (reading is free): `.husky`, `.vscode`, `.github/workflows`, `.idea`,
+  `.devcontainer`, `.pre-commit-config.yaml`, `.cargo/config.toml`, `.cargo/config`,
+  `rust-toolchain.toml`, `rust-toolchain`, `.npmrc`, `.yarnrc.yml`, `.yarnrc` and `.pnpmfile.cjs`;
+- secret files, read and write: a file whose name starts with `.env` (except `.env.example`,
+  `.env.sample` and `.env.template`), a file ending in `.pem` and a file ending in `.key`. Only
+  the last name decides, so a folder `.env/` is an ordinary folder.
+
+The request is denied when no prompt is possible (for example `ww run` with closed standard
+input).
+
+**Look-alikes.** A name that is not ASCII counts as a look-alike of a protected name when its
+ASCII fold uses only lowercase letters, digits, `.`, `-` and `_`, and starts with `.` or with one
+of the stems `git`, `werkworker`, `werk-worker`, `vscode`, `husky`, `github`, `workflows`, `env`
+and `rust-toolchain`. Other non-ASCII names such as `kılavuz.md` are ordinary. A Deny stays a
+Deny.
+
+**In the sandbox.** The same table is enforced for commands, with the means of each platform
+([Commands in the sandbox](security.md#commands-in-the-sandbox),
+[each platform](cross-platform-sandbox.md#protected-paths-on-each-platform)). On macOS the
+profile prevents the writes. On Linux existing objects are mounted read-only or hidden, and an
+object that a command creates (a new `.werkworker` or `.git`, a new `.vscode`) is found after the
+run, reported at once and blocks the next start until you have run `ww sandbox review`. On Windows
+the protection applies to attached project folders. Commands in the sandbox cannot ask: there is no
+"Allow once" for them. See
+[Post-run check and review](security.md#post-run-check-and-review) and
+[Limits of the protected-path policy](security.md#limits-of-the-protected-path-policy).

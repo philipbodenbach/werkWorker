@@ -258,7 +258,7 @@ pub fn werk(request: &Request) -> Response {
             json!({"object":"werk.capabilities","models":[{"id":"fixture-model","available_tasks":["text_generation","image_generation"],"task_statuses":{"image_generation":{"status":"available"}}}]}),
         ),
         "/werk/v1/models" => Response::json(
-            json!({"object":"list","data":[{"id":"fixture-model","object":"model"}]}),
+            json!({"object":"list","data":[{"id":"fixture-model","object":"model","created":0,"owned_by":"local"}]}),
         ),
         "/v1/parameters?task=text-generation" => {
             Response::json(json!({"task":"text-generation","parameters":[]}))
@@ -275,4 +275,80 @@ pub fn werk(request: &Request) -> Response {
             body: b"{}".to_vec(),
         },
     }
+}
+
+/// A job record exactly as `GET /werk/v1/jobs/<id>` serves it: the serde form of werk1112
+/// `JobRecord` (src/inference_service/jobs.rs:35-43: id, status, request, result, error,
+/// created_unix, updated_unix) whose `result` is `InferenceResult`
+/// (src/inference_service/types.rs:10-27: id, task, model, runtime, outputs,
+/// effective_request, estimate, plan, backend_metadata, timings, warnings, created_unix) and
+/// whose `outputs` are `OutputMetadata` (types.rs:75-90: id, task, model, runtime, path,
+/// mime_type, size_bytes, width, height, duration, seed, effective_parameters, created_unix,
+/// backend_metadata). The handler returns `Json(record)` (src/api/media/handlers.rs:376-395)
+/// inside the Werk envelope. There is NO `url` and NO top-level `outputs` in this shape; a
+/// job without a result (queued, running, cancelled) has `"result": null`.
+/// `outputs` is `(id, mime_type, size_bytes)`.
+pub fn job_record(id: &str, status: &str, outputs: &[(&str, &str, u64)]) -> Value {
+    let metadata: Vec<Value> = outputs
+        .iter()
+        .map(|(output_id, mime, size)| {
+            json!({
+                "id": output_id, "task": "image_generation", "model": "installed-model",
+                "runtime": "diffusers", "path": format!("/data/outputs/{output_id}.bin"),
+                "mime_type": mime, "size_bytes": size, "width": 512, "height": 512,
+                "duration": null, "seed": 7,
+                "effective_parameters": {"image_generation.steps": {"value": 20, "source": "task_default"}},
+                "created_unix": 1_760_000_100_u64, "backend_metadata": {}
+            })
+        })
+        .collect();
+    let result = if status == "completed" {
+        json!({
+            "id": format!("inf_{id}"), "task": "image_generation", "model": "installed-model",
+            "runtime": "diffusers", "outputs": metadata,
+            "effective_request": {
+                "model": "installed-model", "task": "image_generation",
+                "prompt": "a lighthouse", "negative_prompt": null, "inputs": [],
+                "output_modality": "image",
+                "parameters": {"image_generation.steps": {"value": 20, "source": "task_default"}},
+                "explicit_parameters": [], "parameter_policy": "strict", "warnings": []
+            },
+            "estimate": {
+                "task": "image_generation", "download_size_bytes": null,
+                "weight_payload_bytes": null, "accelerator_peak_bytes": null,
+                "host_peak_bytes": null, "output_size_bytes": null, "fit": "unknown",
+                "confidence": "unknown", "assumptions": [], "warnings": [], "recommendations": []
+            },
+            "plan": {
+                "task": "image_generation", "selected_runtime": "diffusers",
+                "selected_backend": "mps", "score": 10, "candidates": [],
+                "backend_fallback": false, "degradations": [], "model_or_quality_downgrades": []
+            },
+            "backend_metadata": {},
+            "timings": {"total_seconds": 1.5, "resolve_seconds": 0.0, "estimate_seconds": 0.0,
+                "planning_seconds": 0.0, "output_setup_seconds": 0.0, "execution_seconds": 1.5,
+                "finalization_seconds": 0.0, "runtime_attempts": []},
+            "warnings": [], "created_unix": 1_760_000_100_u64
+        })
+    } else {
+        Value::Null
+    };
+    json!({
+        "id": id, "status": status,
+        "request": {
+            "model": "installed-model", "task": "image_generation", "prompt": "a lighthouse",
+            "negative_prompt": null, "inputs": [], "parameters": {},
+            "routing": {
+                "backend": null, "accelerator": null, "device": null, "precision": null,
+                "quantization": null, "profile": null, "quality": null,
+                "performance_preference": null, "fallback_policy": null,
+                "parameter_policy": "strict", "allow_cpu_offload": "inherit",
+                "allow_sequential_offload": "inherit", "allow_component_offload": "inherit",
+                "allow_disk_offload": "inherit", "attention_backend": null, "compile": "inherit",
+                "timeout_seconds": null
+            }
+        },
+        "result": result, "error": null,
+        "created_unix": 1_760_000_000_u64, "updated_unix": 1_760_000_100_u64
+    })
 }

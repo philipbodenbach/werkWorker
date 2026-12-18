@@ -29,6 +29,7 @@ fn read(path: &str) -> ScriptedTurn {
 async fn varied_covered_ranges_stop_after_recovery_but_new_pages_remain_available() {
     for new_pages in [false, true] {
         let dir = tempfile::tempdir().unwrap();
+        let store = platform::PrivateStore::new();
         std::fs::write(
             dir.path().join("game.txt"),
             "one\ntwo\nthree\nfour\nfive\nsix\n",
@@ -65,7 +66,7 @@ async fn varied_covered_ranges_stop_after_recovery_but_new_pages_remain_availabl
                 call("files.read", json!({"path":"game.txt","start_byte":4})),
             ]
         };
-        let (engine, session, provider) = fixture(turns, dir.path(), false).await;
+        let (engine, session, provider) = fixture(turns, dir.path(), &store, false).await;
         let run = session
             .submit(
                 "Inspect needed ranges",
@@ -220,6 +221,7 @@ async fn identical_read_can_discover_an_external_change_before_repetition_guard(
 #[tokio::test]
 async fn rejected_large_rewrite_and_escalated_output_do_not_poison_repair_context() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "working implementation").unwrap();
     let proposal = "rejected new implementation\n".repeat(800);
     let (engine, session, _) = fixture(
@@ -228,6 +230,7 @@ async fn rejected_large_rewrite_and_escalated_output_do_not_poison_repair_contex
             json!({"path":"game.txt","content":proposal}),
         )],
         dir.path(),
+        &store,
         false,
     )
     .await;
@@ -284,6 +287,7 @@ async fn rejected_large_rewrite_and_escalated_output_do_not_poison_repair_contex
 #[tokio::test]
 async fn compaction_restores_a_working_anchor_from_persisted_receipts_once() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let anchor = "exact anchor αβγ\n[\"A4\",1]\nC:\\notes\n```\n";
     std::fs::write(dir.path().join("game.txt"), anchor).unwrap();
     let (engine, session, _) = fixture(
@@ -293,6 +297,7 @@ async fn compaction_restores_a_working_anchor_from_persisted_receipts_once() {
             call("files.list", json!({"path":"."})),
         ],
         dir.path(),
+        &store,
         false,
     )
     .await;
@@ -376,6 +381,7 @@ async fn compaction_restores_a_working_anchor_from_persisted_receipts_once() {
             "old":restored["content"], "new":replacement}),
         )],
         dir.path(),
+        &store,
         false,
     )
     .await;
@@ -526,7 +532,7 @@ async fn compaction_preserves_edited_code_when_latest_reads_target_another_file(
         "files.search",
         json!({"path":".","query":"placeholder__resume"}),
     ));
-    let (engine, session, _) = fixture(turns, dir.path(), false).await;
+    let (engine, session, _) = fixture(turns, dir.path(), dir.store(), false).await;
     let run = session
         .submit(
             "Finish a runnable game, then verify it",
@@ -729,6 +735,7 @@ async fn compaction_preserves_edited_code_when_latest_reads_target_another_file(
 #[tokio::test]
 async fn successful_edit_retains_current_head_and_tail_without_rereading() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let before = format!(
         "header before α\n{}middle contract Δ\n{}tail anchor Ω\n",
         "body αβγ\n".repeat(1000),
@@ -751,7 +758,7 @@ async fn successful_edit_retains_current_head_and_tail_without_rereading() {
             json!({"path":"state.txt","expected_hash":hash(&before),"old":"header before α","new":"header after β"}),
         ),
     ];
-    let (engine, session, _) = fixture(turns, dir.path(), false).await;
+    let (engine, session, _) = fixture(turns, dir.path(), &store, false).await;
     let run = session
         .submit(
             "Update the header while preserving the rest",
@@ -952,6 +959,7 @@ async fn read_recovery_supports_edit_and_verified_completion() {
         requests: Default::default(),
     });
     let engine = WorkerEngine::builder(provider.clone())
+        .sandbox(dir.sandbox())
         .build()
         .await
         .unwrap();
@@ -1116,8 +1124,13 @@ fn edit(before: &str, after: &str) -> ScriptedTurn {
 async fn read_recovery_keeps_reads_when_no_edit_or_check_is_requestable() {
     let dir = platform::workspace().await;
     std::fs::write(dir.path().join("game.txt"), "one").unwrap();
-    let (engine, session, _) =
-        fixture(vec![read("game.txt"), read("game.txt")], dir.path(), false).await;
+    let (engine, session, _) = fixture(
+        vec![read("game.txt"), read("game.txt")],
+        dir.path(),
+        dir.store(),
+        false,
+    )
+    .await;
     let run = session
         .submit(
             "Inspect",
@@ -1185,7 +1198,7 @@ async fn bounded_read_recovery_can_verify_without_forcing_an_edit() {
         ),
         ScriptedTurn::text("Verified existing content"),
     ]);
-    let (engine, session, provider) = fixture(turns, dir.path(), false).await;
+    let (engine, session, provider) = fixture(turns, dir.path(), dir.store(), false).await;
     let run = session
         .submit(
             "Verify the existing file",
@@ -1340,6 +1353,7 @@ async fn saved_read_loop_recovers_an_actionable_request() {
 async fn fixture(
     turns: Vec<ScriptedTurn>,
     dir: &std::path::Path,
+    store: &platform::PrivateStore,
     denied: bool,
 ) -> (WorkerEngine, SessionHandle, Arc<ScriptedProvider>) {
     let provider = Arc::new(ScriptedProvider::new(turns));
@@ -1388,6 +1402,7 @@ async fn fixture(
         }
     }
     let engine = WorkerEngine::builder(Arc::new(ReplacementChecks(provider.clone())))
+        .sandbox(store.sandbox())
         .build()
         .await
         .unwrap();
@@ -1460,7 +1475,7 @@ async fn repeated_failure_survives_searches_new_reads_noop_edits_compaction_and_
         ]);
     }
     let steps = turns.len() as u32;
-    let (engine, session, _) = fixture(turns, dir.path(), false).await;
+    let (engine, session, _) = fixture(turns, dir.path(), dir.store(), false).await;
     let run = session
         .submit(
             "Fix the mismatch",
@@ -1519,6 +1534,7 @@ async fn repeated_failure_survives_searches_new_reads_noop_edits_compaction_and_
         ),
     ]));
     let fresh = WorkerEngine::builder(provider.clone())
+        .sandbox(dir.sandbox())
         .store(store)
         .build()
         .await
@@ -1562,7 +1578,7 @@ async fn actual_file_change_rearms_failure_recovery() {
         failing_check(1),failing_check(2),edit("one","two"),failing_check(3),failing_check(4),
         call("process.run",json!({"argv":platform::file_equals("game.txt","two"),"verification":{"kind":"behavior","replaces":"$unresolved-check","criteria":["Corrected state"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Verified the correction"),
-    ],dir.path(),false).await;
+    ],dir.path(),dir.store(),false).await;
     let run = session
         .submit(
             "Fix the state",
@@ -1619,7 +1635,7 @@ async fn new_diagnostic_results_restore_reads_without_requiring_file_changes() {
         call("process.run",json!({"argv":platform::file_equals("game.txt","one"),"verification":{"kind":"behavior","replaces":"$unresolved-check","criteria":["Existing state is valid"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Verified existing state"),
     ]);
-    let (engine, session, _) = fixture(turns, dir.path(), false).await;
+    let (engine, session, _) = fixture(turns, dir.path(), dir.store(), false).await;
     let run = session
         .submit(
             "Investigate the state",
@@ -1640,10 +1656,12 @@ async fn new_diagnostic_results_restore_reads_without_requiring_file_changes() {
 #[tokio::test]
 async fn continuous_read_loop_stops_and_preserves_the_last_receipt() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("game.txt"), "one").unwrap();
     let (engine, session, provider) = fixture(
         (0..12).map(|_| read("game.txt")).collect(),
         dir.path(),
+        &store,
         false,
     )
     .await;
@@ -1685,7 +1703,7 @@ async fn fresh_repeated_reads_restore_content_then_recover_to_verified_completio
         read("game.txt"), read("game.txt"), edit("two","three"),
         call("process.run",json!({"argv":platform::file_equals("game.txt","three"),"verification":{"kind":"behavior","criteria":["Final fixture content is three"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Verified final content"),
-    ],dir.path(),false).await;
+    ],dir.path(),dir.store(),false).await;
     let run = session
         .submit(
             "Implement",
@@ -1769,6 +1787,7 @@ async fn fresh_repeated_reads_restore_content_then_recover_to_verified_completio
 async fn alternating_reads_and_failed_writes_cannot_replenish_recovery_or_bypass_denials() {
     for denied in [false, true] {
         let dir = tempfile::tempdir().unwrap();
+        let store = platform::PrivateStore::new();
         std::fs::write(dir.path().join("a"), "a").unwrap();
         std::fs::write(dir.path().join("b"), "b").unwrap();
         let turns = if denied {
@@ -1788,7 +1807,7 @@ async fn alternating_reads_and_failed_writes_cannot_replenish_recovery_or_bypass
             ]
         };
         let steps = turns.len() as u32;
-        let (engine, session, provider) = fixture(turns, dir.path(), denied).await;
+        let (engine, session, provider) = fixture(turns, dir.path(), &store, denied).await;
         let run = session
             .submit(
                 "Inspect and implement",
@@ -1844,6 +1863,7 @@ async fn alternating_reads_and_failed_writes_cannot_replenish_recovery_or_bypass
 #[tokio::test]
 async fn compacted_coding_context_ends_with_observed_files_instead_of_stale_empty_listing() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let html = format!("{}\n</html>", "<!-- fixture -->\n".repeat(170));
     let js = format!(
         "{}\n// NEXT_SECTION",
@@ -1858,6 +1878,7 @@ async fn compacted_coding_context_ends_with_observed_files_instead_of_stale_empt
             read("game.js"),
         ],
         dir.path(),
+        &store,
         false,
     )
     .await;
@@ -2020,6 +2041,7 @@ async fn saved_initial_read_loop_keeps_code_when_switching_to_html() {
 #[tokio::test]
 async fn complete_prepared_file_survives_before_its_first_read() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let content = format!(
         "{}\nconst sharedInterface = 'middle-contract';\n{}\n",
         "a".repeat(7000),
@@ -2036,7 +2058,7 @@ async fn complete_prepared_file_survives_before_its_first_read() {
         call("files.write", json!({"path":"game.js","content":first})),
         call("files.edit", json!({"path":"game.js","expected_hash":hash(&first),"old":"NEXT_ANCHOR","new":format!("{}NEXT_ANCHOR", "a".repeat(3000))})),
         call("files.edit", json!({"path":"game.js","expected_hash":hash(&second),"old":"NEXT_ANCHOR","new":tail})),
-    ], dir.path(), false).await;
+    ], dir.path(), &store, false).await;
     let run = session
         .submit(
             "Build the game",

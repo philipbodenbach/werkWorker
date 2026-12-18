@@ -27,12 +27,16 @@ fn verify(expected: &str) -> ScriptedTurn {
         json!({"argv":platform::file_equals("game.txt",expected),"verification":{"kind":"behavior","criteria":["Fixture file matches expected state"],"paths":["game.txt"]}}),
     )
 }
-async fn engine(turns: Vec<ScriptedTurn>, dir: &std::path::Path) -> (WorkerEngine, SessionHandle) {
+async fn engine(
+    turns: Vec<ScriptedTurn>,
+    dir: &platform::TestWorkspace,
+) -> (WorkerEngine, SessionHandle) {
     let uses_plan = turns
         .iter()
         .flat_map(|t| &t.deltas)
         .any(|d| matches!(d, ModelDelta::Tool { name, .. } if name == "task.plan"));
     let engine = WorkerEngine::builder(Arc::new(ScriptedProvider::new(turns)))
+        .sandbox(dir.sandbox())
         .build()
         .await
         .unwrap();
@@ -50,7 +54,7 @@ async fn engine(turns: Vec<ScriptedTurn>, dir: &std::path::Path) -> (WorkerEngin
     let session = engine
         .create_session(
             profile,
-            dir,
+            dir.path(),
             HostPolicy {
                 workspace_writable: true,
                 tool_permissions: ["files.write", "files.edit", "process.run"]
@@ -85,7 +89,7 @@ async fn incomplete_implementation_and_failed_checks_are_repaired_before_complet
         verify("playable"), ScriptedTurn::text("Done"),
         call("files.edit",json!({"path":"game.txt","expected_hash":hash("stub"),"old":"stub","new":"playable"})),
         verify("playable"), ScriptedTurn::text("Verified behavior"),
-    ],dir.path()).await;
+    ],&dir).await;
     let run = session
         .submit("Make the game work", "start", Limits::default(), None)
         .await
@@ -131,7 +135,7 @@ async fn unrelated_success_cannot_hide_an_unresolved_check_at_completion() {
             verify("playable"),
             ScriptedTurn::text("The original failure is fixed and verified"),
         ],
-        dir.path(),
+        &dir,
     ).await;
     let result = session
         .submit(
@@ -175,7 +179,7 @@ async fn edits_invalidate_previous_successful_verification() {
             verify("two"),
             ScriptedTurn::text("Current test passed"),
         ],
-        dir.path(),
+        &dir,
     )
     .await;
     let result = session
@@ -201,7 +205,7 @@ async fn repeated_unverified_finals_never_become_success() {
             ScriptedTurn::text("done"),
             ScriptedTurn::text("done"),
         ],
-        dir.path(),
+        &dir,
     )
     .await;
     let result = session
@@ -230,6 +234,7 @@ async fn continuous_runs_pass_the_old_step_and_tool_limits() {
         .collect();
     turns.push(ScriptedTurn::text("Done"));
     let engine = WorkerEngine::builder(Arc::new(ScriptedProvider::new(turns)))
+        .sandbox(dir.sandbox())
         .build()
         .await
         .unwrap();
@@ -276,7 +281,7 @@ async fn truncated_verification_keeps_durable_evidence_and_current_plan_in_conte
         call("files.write",json!({"path":"./game.txt","content":"verified"})),
         call("process.run",json!({"argv":platform::file_equals_then_lines("game.txt","verified",4000),"verification":{"kind":"behavior","criteria":["Fixture content is verified"],"paths":["/workspace/game.txt"]}})),
         ScriptedTurn::text("Verified"),
-    ],dir.path()).await;
+    ],&dir).await;
     let run = session
         .submit(
             "Implement and check",
@@ -341,7 +346,7 @@ async fn a_check_that_changes_its_own_source_is_not_accepted() {
         call("files.write",json!({"path":"game.txt","content":"stub"})),
         call("process.run",json!({"argv":platform::write_file("game.txt","repaired"),"verification":{"kind":"behavior","criteria":["State is correct"],"paths":["game.txt"]}})),
         ScriptedTurn::text("Done"),verify("repaired"),ScriptedTurn::text("Verified after repair"),
-    ],dir.path()).await;
+    ],&dir).await;
     let run = session
         .submit("Implement", "start", Limits::default(), None)
         .await
@@ -378,7 +383,7 @@ async fn resumed_final_candidate_rechecks_current_files_before_acceptance() {
             verify("old"),
             ScriptedTurn::text("Old candidate"),
         ],
-        workspace.path(),
+        &workspace,
     )
     .await;
     let run = session
@@ -400,6 +405,7 @@ async fn resumed_final_candidate_rechecks_current_files_before_acceptance() {
         ScriptedTurn::text("Current candidate"),
     ]));
     let reopened = WorkerEngine::builder(provider)
+        .sandbox(workspace.sandbox())
         .store(Arc::new(SqliteStore::open(&path).await.unwrap()))
         .build()
         .await

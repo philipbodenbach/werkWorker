@@ -1,4 +1,6 @@
 //! Multi-model delegation through one authenticated Werk origin. No live model.
+#[path = "support/platform.rs"]
+mod platform;
 mod support;
 use serde_json::{Value, json};
 use std::sync::{
@@ -45,7 +47,9 @@ fn fixture(request: &Request) -> Response {
             {"id":"api.chat.limits","status":"supported","detail":"fixture","operations":["limits"]},
             {"id":"api.chat.token_count","status":"supported","detail":"fixture","operations":["count_tokens"]}
         ]})),
-        "/werk/v1/models" => Response::json(json!({"data":[{"id":"main"},{"id":"helper"}]})),
+        "/werk/v1/models" => Response::json(
+            json!({"data":[{"id":"main","owned_by":"local"},{"id":"helper","owned_by":"local"}]}),
+        ),
         path if path.starts_with("/werk/v1/chat/limits?") => {
             let url = reqwest::Url::parse(&format!("http://localhost{path}")).unwrap();
             let model = url
@@ -207,7 +211,9 @@ async fn automatic_review_uses_subagent_model_with_existing_limits_and_permissio
         .await
         .unwrap();
     let root = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let engine = WorkerEngine::builder(Arc::new(provider))
+        .sandbox(store.sandbox())
         .build()
         .await
         .unwrap();

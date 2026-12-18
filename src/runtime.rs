@@ -235,6 +235,7 @@ impl Workspace {
         #[cfg(target_os = "linux")]
         {
             let root = self.root.clone();
+            let base = self.path.clone();
             let path = path.to_owned();
             tokio::task::spawn_blocking(move || {
                 use std::os::fd::AsRawFd;
@@ -248,6 +249,7 @@ impl Workspace {
                         "Expected a regular file or directory",
                     ));
                 }
+                let filter = crate::protected_paths::DiscoveryFilter::new(&base);
                 let mut pending = vec![(path, 0)];
                 let mut files = Vec::new();
                 let mut scanned = 0;
@@ -276,15 +278,18 @@ impl Workspace {
                         {
                             continue;
                         }
-                        entries.push((name, kind));
-                    }
-                    entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (name, kind) in entries {
                         let child = if dir == "." {
-                            name
+                            name.clone()
                         } else {
                             format!("{dir}/{name}")
                         };
+                        if filter.hides(&child) {
+                            continue;
+                        }
+                        entries.push((name, child, kind));
+                    }
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, child, kind) in entries {
                         if kind.is_file() {
                             files.push(child);
                         } else if recursive && kind.is_dir() {
@@ -308,11 +313,12 @@ impl Workspace {
         #[cfg(any(target_os = "macos", windows))]
         {
             let root = self.root.clone();
+            let base = self.path.clone();
             let ancestors = self._ancestors.clone();
             let path = path.to_owned();
             tokio::task::spawn_blocking(move || {
                 let _ancestors = ancestors;
-                native_workspace::discover(&root, &path, recursive, hidden)
+                native_workspace::discover(&root, &base, &path, recursive, hidden)
             })
             .await
             .map_err(|_| WorkerError::new("io_error", "Discovery worker failed"))?
@@ -325,6 +331,31 @@ impl Workspace {
                 "Secure discovery requires Linux openat2",
             ))
         }
+    }
+    /// macOS and Windows: refuse when the object the path really opens lies under a
+    /// protected name (case-, normalization- and 8.3-alias-insensitive volumes resolve other
+    /// spellings to the stored name, which is the name the matcher must judge).
+    pub async fn refuse_if_protected_on_disk(&self, path: &str, write: bool) -> Result<()> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let root = self.root.clone();
+            let base = self.path.clone();
+            let target = path.to_owned();
+            let real = tokio::task::spawn_blocking(move || {
+                let real = native_workspace::real_relative(&root, &base, &target)?;
+                // The kernel reported this name for the opened object, so it holds no symlink.
+                let is_dir = real.as_deref().is_some_and(|real| base.join(real).is_dir());
+                Ok::<_, WorkerError>(real.map(|real| (real, is_dir)))
+            })
+            .await
+            .map_err(|_| WorkerError::new("io_error", "Workspace worker failed"))??;
+            if let Some((real, is_dir)) = real {
+                on_disk_verdict(path, &real, &self.path, write, is_dir)?;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = (path, write);
+        Ok(())
     }
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_owned();
@@ -521,8 +552,22 @@ impl Workspace {
         .await
         .map_err(|_| WorkerError::new("io_error", "Directory worker failed"))?
     }
-    #[cfg(target_os = "linux")]
+    /// Read a bounded regular file. Callers other than the file tools (project files, hashes of
+    /// verification files) accept a file with several names.
     pub async fn read(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        self.read_with(path, max, true).await
+    }
+    /// [`Self::read`] for the file tools. With `several_names_ok` false, a regular file with more
+    /// than one name (st_nlink > 1 of the OPENED descriptor, never of the path) is refused with
+    /// `protected_path`: another name of it may be a protected file. Windows judges the link
+    /// count itself and refuses every file with several names.
+    #[cfg(target_os = "linux")]
+    pub async fn read_with(
+        &self,
+        path: &str,
+        max: usize,
+        several_names_ok: bool,
+    ) -> Result<Vec<u8>> {
         let root = self.root.clone();
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -530,6 +575,9 @@ impl Workspace {
             let m = file.metadata()?;
             if !m.is_file() || m.len() > max as u64 {
                 return Err(WorkerError::new("file_limit", "Not a regular bounded file"));
+            }
+            if !several_names_ok && std::os::unix::fs::MetadataExt::nlink(&m) > 1 {
+                return Err(crate::protected_paths::several_names_error());
             }
             let mut data = Vec::new();
             file.take(max as u64 + 1).read_to_end(&mut data)?;
@@ -704,13 +752,18 @@ impl Workspace {
         .map_err(|_| WorkerError::new("io_error", "File worker failed"))?
     }
     #[cfg(any(target_os = "macos", windows))]
-    pub async fn read(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+    pub async fn read_with(
+        &self,
+        path: &str,
+        max: usize,
+        several_names_ok: bool,
+    ) -> Result<Vec<u8>> {
         let root = self.root.clone();
         let ancestors = self._ancestors.clone();
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
             let _ancestors = ancestors;
-            native_workspace::read(&root, &path, max)
+            native_workspace::read(&root, &path, max, several_names_ok)
         })
         .await
         .map_err(|_| WorkerError::new("io_error", "File worker failed"))?
@@ -740,7 +793,7 @@ impl Workspace {
         .map_err(|_| WorkerError::new("io_error", "File worker failed"))?
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    pub async fn read(&self, _: &str, _: usize) -> Result<Vec<u8>> {
+    pub async fn read_with(&self, _: &str, _: usize, _: bool) -> Result<Vec<u8>> {
         Err(WorkerError::new(
             "sandbox_unavailable",
             "Secure filesystem tools require Linux openat2",
@@ -809,6 +862,17 @@ pub struct NativeSandboxConfig {
     /// files. Skipped when absent so default descriptors and approval hashes stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_process_tree: Option<LinuxProcessTreeConfig>,
+    /// Opt in to the macOS process-tree profile (`seatbelt-tree`). Never inferred from
+    /// workspace files. Skipped when absent so default descriptors and approval hashes stay
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_process_tree: Option<MacosProcessTreeConfig>,
+    /// Opt-in directories the macOS process-tree profile may read and execute from (for
+    /// example `/opt/homebrew`), see [`toolchain_dirs`]. Never inferred from workspace files.
+    /// Skipped when empty so default descriptors and approval hashes stay unchanged; the
+    /// approval descriptor lists the validated canonical list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macos_toolchain_dirs: Vec<PathBuf>,
     /// Hosts approved for the allowlist proxy (`net.proxy` grants of the current policy),
     /// computed by the host per tool call; never configuration, so it is neither read from
     /// nor written to JSON. Empty means no network. Only a provisioning with the proxy option
@@ -820,6 +884,15 @@ pub struct NativeSandboxConfig {
     /// grants to the session policy's own when it computes `net_allowlist`.
     #[serde(skip)]
     pub net_grants_file: Option<(std::path::PathBuf, String)>,
+    /// Internal; this package's own tests only (the `test-support` feature), unsupported. The
+    /// folder of the sandbox review store (macOS and Linux). Production always uses
+    /// `Settings::standard()` (`$XDG_STATE_HOME` or `~/.local/state`, then
+    /// `werk-worker/sandbox-review`), for the guard and for the project gate alike; a process
+    /// that wants another place sets `XDG_STATE_HOME`. Never configuration, so it is neither
+    /// read from nor written to JSON, and not part of any descriptor.
+    #[cfg(feature = "test-support")]
+    #[serde(skip)]
+    pub review_store: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -827,6 +900,19 @@ pub struct NativeSandboxConfig {
 pub struct WindowsProcessTreeConfig {
     /// Admin-provisioned manifest; its ACLs and active OS policy are revalidated.
     pub provisioning: PathBuf,
+}
+
+/// Trusted host configuration of the macOS process-tree profile (`seatbelt-tree`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacosProcessTreeConfig {
+    /// Rust toolchain directory (`bin/cargo`, `bin/rustc`). Validated again at every launch.
+    pub toolchain: PathBuf,
+    /// The developer directory as `xcode-select -p` prints it.
+    pub developer_dir: PathBuf,
+    /// The helper executable; default: `ww-macos-tree-supervisor` next to the running binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<PathBuf>,
 }
 
 /// Trusted host configuration of the Linux process-tree profile.
@@ -848,15 +934,77 @@ mod linux_net_env;
 #[cfg(target_os = "linux")]
 mod linux_netns;
 #[cfg(target_os = "linux")]
+mod linux_review;
+#[cfg(target_os = "linux")]
 mod linux_seccomp;
 #[cfg(target_os = "linux")]
 mod linux_tree;
+// Real-bubblewrap tests of the single profile's start gate (design 16.3); they run in CI.
+#[cfg(all(test, target_os = "linux"))]
+mod linux_single_tests;
 #[cfg(target_os = "linux")]
 pub use linux_tree::{Session as LinuxSession, check_toolchain as check_linux_toolchain};
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_tree;
+#[cfg(target_os = "macos")]
+mod macos_tree_cli;
+#[cfg(target_os = "macos")]
+pub use macos_tree_cli::{
+    OrphanOutcome as MacosTreeOrphanOutcome, TreeOrphan as MacosTreeOrphan,
+    TreeProcess as MacosTreeProcess, TreeProfileCheck as MacosTreeProfileCheck,
+    check_tree_profile as check_macos_tree_profile,
+    check_tree_profile_scratch as check_macos_tree_profile_scratch,
+    list_tree_orphans as list_macos_tree_orphans,
+    list_tree_orphans_in as list_macos_tree_orphans_in,
+    membership_available as macos_membership_available,
+    orphan_blocker as macos_tree_orphan_blocker, remove_tree_orphan as remove_macos_tree_orphan,
+    remove_tree_orphan_in as remove_macos_tree_orphan_in, tree_area as macos_tree_area,
+    workspace_free as macos_workspace_free, workspace_free_in as macos_workspace_free_in,
+};
+#[cfg(target_os = "macos")]
+mod macos_tree_membership;
+#[cfg(target_os = "macos")]
+mod macos_tree_profile;
+#[cfg(target_os = "macos")]
+mod macos_tree_spawn;
+#[cfg(target_os = "macos")]
+mod macos_tree_supervisor;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use macos_tree_supervisor::macos_tree_supervisor_main;
+mod git_shape;
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[doc(hidden)]
+pub mod macos_tree_test_support;
+#[cfg(unix)]
+mod payload_env;
+// The pure part of the Linux protection mounts; compiled everywhere unix so that it is tested
+// on every development machine.
+#[cfg(unix)]
+mod linux_mounts;
+// The namespace init of a Linux run and the waits for its end; the polls are tested everywhere.
+#[cfg(unix)]
+mod linux_init;
+// The launch scan, the review store, the run guard and the post-run check of the macOS and Linux
+// sandboxes; the backends and the review commands use them.
+#[cfg(unix)]
+pub mod launch_scan;
+mod redact;
+#[cfg(unix)]
+pub(crate) mod review_check;
+#[cfg(unix)]
+pub mod review_guard;
+#[cfg(unix)]
+pub mod review_ops;
+#[cfg(unix)]
+pub mod review_render;
+#[cfg(unix)]
+pub mod review_store;
 mod sandbox_contract;
 pub use sandbox_contract::AclRestore;
+pub mod toolchain_dirs;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -938,9 +1086,9 @@ pub struct ProcessOutput {
     /// Proxy facts of a run that was offered the network (counts plus local-only host names).
     #[serde(skip)]
     pub network: Option<NetworkObservation>,
-    /// Lines of the launch scan of an attached folder ("protected new repository metadata:
-    /// <path>"). Folder names can come from the sandbox, so the tool result carries an opaque
-    /// note id only (see `attach_notes`).
+    /// Lines of the launch scan of an attached folder ("protected new configuration (repository,
+    /// editor or tool settings): <path>"). Folder names can come from the sandbox, so the tool
+    /// result carries an opaque note id only (see `attach_notes`).
     #[serde(skip)]
     pub attachment_notes: Vec<String>,
 }
@@ -983,7 +1131,7 @@ pub struct NetworkObservation {
 }
 /// The totals and local-only host list of a finished proxy as the run's observation; shared by
 /// the Windows and the Linux network runs.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn network_observation(handle: &crate::net_proxy::ProxyHandle, hosts: usize) -> NetworkObservation {
     let totals = handle.totals();
     let receipt = handle.receipt();
@@ -1008,23 +1156,32 @@ impl Sandbox {
     /// `scratch` is the doctor's own `werk_doctor_*` folder; it and this probe's
     /// sub-folder in it are removed by the caller on every path.
     async fn linux_probe(&self, scratch: &Path) -> Result<Value> {
+        // The probe workspace and its private review store sit side by side in the scratch
+        // folder and go away together; the probe runs through the guarded launch path
+        // (D-impl-92), so the doctor never touches the review store of the user.
         let dir = scratch.join("process");
         tokio::fs::create_dir(&dir).await?;
-        let workspace = Workspace::open(&dir).await?;
+        let ws = dir.join("ws");
+        tokio::fs::create_dir(&ws).await?;
+        let workspace = Workspace::open(&ws).await?;
+        let store = dir.join("store");
         if self.native.linux_process_tree.is_some() {
-            let result = linux_tree::probe(self, &workspace).await;
+            let result =
+                review_guard::with_private_store(store, linux_tree::probe(self, &workspace)).await;
             drop(workspace);
             return result;
         }
-        let result = self
-            .run(
+        let result = review_guard::with_private_store(
+            store,
+            self.run(
                 &workspace,
                 false,
                 &["/bin/true".into()],
                 ".",
                 CancellationToken::new(),
-            )
-            .await;
+            ),
+        )
+        .await;
         drop(workspace);
         let output = result?;
         if output.exit_code != Some(0) {
@@ -1150,13 +1307,18 @@ impl Sandbox {
         browser: bool,
         pipe_stdin: bool,
     ) -> Result<tokio::process::Command> {
-        self.build_command(workspace, writable, argv, cwd, browser, pipe_stdin, None)
-            .await
+        self.build_command(
+            workspace, writable, argv, cwd, browser, pipe_stdin, None, None, None,
+        )
+        .await
     }
 
     /// The bubblewrap command line. `tree` selects the process-tree profile: the same shared
     /// argument list, started through `systemd-run --scope` with the toolchain and the start
-    /// gate added.
+    /// gate added. `mounts` are the protection mounts of the launch plan (design 4.2); they
+    /// follow the workspace bind through the `--args` memfd. `single` are the report and start
+    /// gate pipes of a guarded single-profile launch: its payload starts through the same
+    /// script gate as the tree's (design 16.3).
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
     async fn build_command(
@@ -1168,6 +1330,8 @@ impl Sandbox {
         browser: bool,
         pipe_stdin: bool,
         tree: Option<&linux_tree::TreePlan>,
+        mounts: Option<&linux_review::Mounts>,
+        single: Option<&linux_init::SinglePipes>,
     ) -> Result<tokio::process::Command> {
         if !self.bubblewrap.is_absolute() {
             return Err(WorkerError::new(
@@ -1273,11 +1437,33 @@ impl Sandbox {
         if tree.is_none_or(linux_tree::TreePlan::cargo_offline) {
             command.args(["--setenv", "CARGO_NET_OFFLINE", "true"]);
         }
-        let args_fd = tree.and_then(linux_tree::TreePlan::args_fd);
-        if let Some(fd) = args_fd {
-            // The proxy variables (with the token) come from a memfd, not the command line.
-            command.arg("--args").arg(fd.to_string());
+        // Git and hook runners inside the sandbox are kept from running project code through
+        // environment entries only (design 4.1 and 4.2), never through the workspace.
+        if workspace.is_some() && !browser {
+            for (name, value) in payload_env::pairs("/workspace") {
+                command.args(["--setenv", name]).arg(value);
+            }
         }
+        // One `--args` memfd carries everything that must not be on a command line or may hold
+        // any byte but NUL: the protection mounts (paths of the workspace) and, in the tree
+        // profile, the proxy variables with their token. Bubblewrap reads only one.
+        let mut args_bytes: Vec<u8> = mounts.map_or_else(Vec::new, |m| m.args().to_vec());
+        if let Some(tree) = tree {
+            args_bytes.extend_from_slice(tree.net_args());
+        }
+        let args_fd: Option<std::os::fd::OwnedFd> = if args_bytes.is_empty() {
+            None
+        } else {
+            Some(
+                linux_seccomp::sealed_bytes_memfd(c"ww-args", &args_bytes).map_err(|_| {
+                    WorkerError::new("sandbox_unavailable", "Cannot create the argument list")
+                })?,
+            )
+        };
+        if let Some(fd) = &args_fd {
+            command.arg("--args").arg(fd.as_raw_fd().to_string());
+        }
+        let mount_fds: Vec<std::os::fd::RawFd> = mounts.map(|m| m.raw_fds()).unwrap_or_default();
         if browser {
             let runtime = crate::browser::runtime_path().ok_or_else(|| {
                 WorkerError::new(
@@ -1325,10 +1511,29 @@ impl Sandbox {
         if browser && std::env::var("WERK_WORKER_BROWSER_DEBUG").as_deref() == Ok("1") {
             command.args(["--setenv", "DEBUG", "pw:browser"]);
         }
-        let gate_fd = tree.and_then(linux_tree::TreePlan::gate_fd);
-        let info_fd = tree.and_then(linux_tree::TreePlan::info_fd);
+        let gate_fd = tree
+            .and_then(linux_tree::TreePlan::gate_fd)
+            .or_else(|| single.and_then(linux_init::SinglePipes::gate_fd));
+        let info_fd = tree
+            .and_then(linux_tree::TreePlan::info_fd)
+            .or_else(|| single.and_then(linux_init::SinglePipes::info_fd));
         if let Some(tree) = tree {
             command.args(tree.bwrap_args());
+        }
+        if let (Some(info), Some(gate)) = (
+            single.and_then(linux_init::SinglePipes::info_fd),
+            single.and_then(linux_init::SinglePipes::gate_fd),
+        ) {
+            // The report names the namespace init. The payload starts as
+            // `/bin/sh /opt/ww-gate <argv...>`; the script is read from the gate pipe and
+            // stays empty until the host has recorded the stamps of the run (design 16.3).
+            command.args([
+                "--info-fd".to_owned(),
+                info.to_string(),
+                "--ro-bind-data".to_owned(),
+                gate.to_string(),
+                linux_tree::GATE_PATH.to_owned(),
+            ]);
         }
         // Every non-browser run gets the seccomp filter: a sealed memfd that bubblewrap loads
         // with `--seccomp`. The closure below owns it, so dropping the command after the
@@ -1345,6 +1550,8 @@ impl Sandbox {
         if let Some(tree) = tree {
             // The payload starts through the gate script bubblewrap reads from the gate pipe.
             command.args(tree.payload_prefix());
+        } else if single.is_some() {
+            command.args(["/bin/sh", linux_tree::GATE_PATH]);
         }
         command.args(argv);
         let limits = self.limits.clone();
@@ -1397,17 +1604,22 @@ impl Sandbox {
             command.pre_exec(move || {
                 // Do not inherit the embedding host's control sockets/pipes.
                 // Only the descriptors bwrap needs are passed: the pinned
-                // workspace and the seccomp memfd (both Linux profiles), and in
-                // the tree profile also the gate read end, the --info-fd write
-                // end and the --args memfd. bwrap consumes and closes all of
-                // them before exec.
+                // workspace, the seccomp memfd and the --args memfd (both Linux
+                // profiles), the pinned protection mounts, and in the tree
+                // and single profile also the gate read end and the --info-fd write end.
+                // bwrap consumes and closes all of them before exec.
                 if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 4u32) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if workspace_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
                     || gate_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
                     || info_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
-                    || args_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0)
+                    || args_fd
+                        .as_ref()
+                        .is_some_and(|fd| libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0)
+                    || mount_fds
+                        .iter()
+                        .any(|fd| libc::fcntl(*fd, libc::F_SETFD, 0) < 0)
                     || seccomp_fd
                         .as_ref()
                         .is_some_and(|fd| libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0)
@@ -1488,6 +1700,13 @@ impl Sandbox {
                 "The selected Linux process-tree profile requires Linux",
             ));
         }
+        #[cfg(not(target_os = "macos"))]
+        if self.native.macos_process_tree.is_some() {
+            return Err(WorkerError::new(
+                "sandbox_unavailable",
+                "The selected macOS process-tree profile requires macOS",
+            ));
+        }
         if self.limits.timeout_ms == 0
             || self.limits.memory_bytes == 0
             || self.limits.cpu_seconds == 0
@@ -1507,7 +1726,15 @@ impl Sandbox {
                 ));
             }
             #[cfg(target_os = "macos")]
-            return macos::run(self, workspace, writable, argv, cwd, cancel, live, stdin).await;
+            {
+                if self.native.macos_process_tree.is_some() {
+                    return macos_tree::run(
+                        self, workspace, writable, argv, cwd, cancel, live, stdin, _lease,
+                    )
+                    .await;
+                }
+                return macos::run(self, workspace, writable, argv, cwd, cancel, live, stdin).await;
+            }
             #[cfg(windows)]
             {
                 if self.native.windows_process_tree.is_some() {
@@ -1553,6 +1780,64 @@ impl Sandbox {
             } else {
                 None
             };
+            // The review guard (design P, 4.2 and 13): findings or a pending check refuse the
+            // launch here, before anything starts, and every path below ends in the post-run
+            // check. That check may block up to the lock wait of the review store; a
+            // cancellation therefore waits for it as well (the run is already over by then).
+            // The liveness check of earlier runs is inside `begin`: a run counts as live while
+            // its run file is locked or while a process it recorded exists, namely bubblewrap
+            // and its namespace init (both backends, design 15.1). A dropped future leaves an
+            // orphan run file with both stamps, which the next launch settles (15.2): there is
+            // no drop guard on Linux.
+            let mut reviewed = linux_review::begin(self, workspace, writable).await?;
+            // `Waiting` once a path could not confirm that every process of the run is gone.
+            let mut ended = linux_review::Ended::Confirmed;
+            let result = self
+                .run_linux_launched(
+                    workspace,
+                    writable,
+                    argv,
+                    cwd,
+                    cancel,
+                    live,
+                    browser,
+                    stdin,
+                    &mut tree_plan,
+                    &mut reviewed,
+                    &mut ended,
+                )
+                .await;
+            reviewed.conclude(result, ended).await
+        }
+    }
+
+    /// The launch of a run that passed the review guard, up to the point where its processes
+    /// are gone. `ended` is set to `Waiting` when that cannot be shown.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    async fn run_linux_launched(
+        &self,
+        workspace: &Workspace,
+        writable: bool,
+        argv: &[String],
+        cwd: &str,
+        cancel: CancellationToken,
+        live: Option<Arc<LiveOutput>>,
+        browser: bool,
+        stdin: Option<&str>,
+        tree_plan: &mut Option<linux_tree::TreePlan>,
+        reviewed: &mut linux_review::Reviewed,
+        ended: &mut linux_review::Ended,
+    ) -> Result<ProcessOutput> {
+        {
+            // The single profile holds its payload at the tree's script gate until the stamps
+            // of the run are recorded (design 16.3); the tree profile has its own gate.
+            let mut single = match tree_plan {
+                Some(_) => None,
+                None => Some(linux_init::SinglePipes::new().map_err(|_| {
+                    WorkerError::new("sandbox_unavailable", "Cannot create the start gate")
+                })?),
+            };
             let mut command = self
                 .build_command(
                     Some(workspace),
@@ -1562,6 +1847,8 @@ impl Sandbox {
                     browser,
                     stdin.is_some(),
                     tree_plan.as_ref(),
+                    Some(&reviewed.mounts),
+                    single.as_ref(),
                 )
                 .await?;
             let mut child = command.spawn().map_err(|_| {
@@ -1570,12 +1857,84 @@ impl Sandbox {
                     "Cannot start bubblewrap; no host fallback",
                 )
             })?;
-            // The seccomp memfd lives in the command's pre-exec closure; the child has its
-            // own copy.
+            // The seccomp and argument memfds live in the command's pre-exec closure; the
+            // child has its own copies. The same holds for the pinned mount descriptors.
             drop(command);
+            reviewed.mounts.release();
             // Only the child keeps the read end of the start gate.
             if let Some(plan) = tree_plan.as_mut() {
                 plan.close_child_ends();
+            }
+            if let Some(pipes) = single.as_mut() {
+                pipes.close_child_ends();
+            }
+            // The stamps of the run, recorded in its run file before the payload can run:
+            // bubblewrap, then its namespace init (design 15.1; the init's exit includes the
+            // kernel's kill of every process left in the namespace, bubblewrap's does not).
+            let mut stamps: Vec<review_store::ProcStamp> = child
+                .id()
+                .and_then(|pid| review_store::ProcStamp::of(pid as i32))
+                .into_iter()
+                .collect();
+            let mut init: Option<linux_init::InitWatch> = None;
+            let run_deadline =
+                tokio::time::Instant::now() + Duration::from_millis(self.limits.timeout_ms);
+            let started = match single.as_mut() {
+                Some(pipes) => {
+                    Self::start_single(
+                        &mut child,
+                        pipes,
+                        reviewed,
+                        &cancel,
+                        run_deadline,
+                        &mut init,
+                        &mut stamps,
+                    )
+                    .await
+                }
+                None => match stamps.first() {
+                    // The tree profile has not opened its start gate yet, so no payload ran
+                    // unrecorded; its init is recorded at admission, before the gate opens.
+                    Some(stamp) => reviewed
+                        .record_processes(vec![*stamp])
+                        .await
+                        .map(|()| SingleStart::Open),
+                    None => Err(WorkerError::new(
+                        "sandbox_review_store_unusable",
+                        "The start time of bubblewrap cannot be read from /proc",
+                    )),
+                },
+            };
+            // Every path that does not open the gate ends here (design 16.3): the gate is
+            // closed empty first, then bubblewrap and the init are killed and waited for.
+            let mut cancelled = false;
+            let mut timed_out = false;
+            match started {
+                Err(error) => {
+                    // Without the record the guarantee cannot be given; the payload has not
+                    // run. A bubblewrap that has already exited failed its own setup (a
+                    // refused uid map, a failed mount): its stderr says why (design 17.3).
+                    let exited = single.is_some() && matches!(child.try_wait(), Ok(Some(_)));
+                    let error = if exited {
+                        let text = linux_init::read_setup_stderr(child.stderr.take()).await;
+                        linux_init::setup_failure(error, true, &text)
+                    } else {
+                        error
+                    };
+                    // An init that stays is waited for in the background.
+                    if !Self::end_unopened(&mut child, single.as_mut(), init.as_ref()).await {
+                        *ended = linux_review::Ended::Waiting(linux_init::stamps_gone(stamps));
+                    }
+                    return Err(error);
+                }
+                Ok(SingleStart::Open) => {}
+                Ok(held) => {
+                    cancelled = matches!(held, SingleStart::Cancelled);
+                    timed_out = matches!(held, SingleStart::TimedOut);
+                    // The normal wait below reports the result of the ended launcher; the
+                    // drains reach EOF because the closed gate and the kill ended the init.
+                    Self::end_unopened(&mut child, single.as_mut(), init.as_ref()).await;
+                }
             }
             // Approved hosts but no trusted CA bundle: an offline run that says so.
             let offline_note = tree_plan
@@ -1587,8 +1946,30 @@ impl Sandbox {
             // failure here has killed the launcher before it ran anything.
             let tree_scope = match tree_plan.as_mut() {
                 Some(plan) => Some(
-                    plan.admit(&mut child, &self.limits, &cancel, &mut stderr)
-                        .await?,
+                    match Self::admit_tree(
+                        plan,
+                        &mut child,
+                        &self.limits,
+                        &cancel,
+                        &mut stderr,
+                        reviewed,
+                        &mut stamps,
+                    )
+                    .await
+                    {
+                        Ok(scope) => scope,
+                        Err(error) => {
+                            // The launcher is reaped; only a scope that could not be
+                            // confirmed empty leaves the end of the run open.
+                            if error.code == "cleanup_failed" {
+                                *ended = linux_review::Ended::Waiting(match plan.scope_dir() {
+                                    Some(dir) => linux_tree::scope_empty(dir.to_owned()),
+                                    None => linux_init::stamps_gone(stamps),
+                                });
+                            }
+                            return Err(error);
+                        }
+                    },
                 ),
                 None => None,
             };
@@ -1612,34 +1993,46 @@ impl Sandbox {
                 Ok::<(), WorkerError>(())
             };
             tokio::pin!(input_task);
-            let out_task = tokio::spawn(drain_live(
+            // The proxy token must never reach a tool result, the session store or the
+            // provider, so output is redacted before it is buffered or capped.
+            let token = tree_plan.as_ref().and_then(linux_tree::TreePlan::token);
+            let mut out_task = tokio::spawn(drain_redacted(
                 stdout,
                 self.limits.output_bytes,
                 live.clone(),
                 false,
+                run_redactor(token),
             ));
-            let err_task = tokio::spawn(drain_live(stderr, self.limits.output_bytes, live, true));
-            let mut cancelled = false;
-            let mut timed_out = false;
+            let mut err_task = tokio::spawn(drain_redacted(
+                stderr,
+                self.limits.output_bytes,
+                live,
+                true,
+                run_redactor(token),
+            ));
             let child_pid = child.id().unwrap_or(0);
             let scope = tree_scope.as_ref();
+            // Whether `child.wait()` returned: bubblewrap is gone. The namespace of the single
+            // profile is gone only once its init has exited as well.
+            let reaped;
             let status = {
                 let status_task = async {
                     Ok::<_, WorkerError>(tokio::select! {
                         s = child.wait() => s?,
-                        _ = cancel.cancelled() => { cancelled=true; scope.map(linux_tree::TreeScope::kill); child.kill().await?; child.wait().await? },
-                        _ = tokio::time::sleep(Duration::from_millis(self.limits.timeout_ms)) => { timed_out=true; scope.map(linux_tree::TreeScope::kill); child.kill().await?; child.wait().await? },
-                        _ = browser_memory_limit(child_pid, self.limits.memory_bytes), if browser => { timed_out=true; child.kill().await?; child.wait().await? },
+                        _ = cancel.cancelled() => { cancelled=true; scope.map(linux_tree::TreeScope::kill); init.as_ref().map(linux_init::InitWatch::kill); child.kill().await?; child.wait().await? },
+                        _ = tokio::time::sleep(Duration::from_millis(self.limits.timeout_ms)) => { timed_out=true; scope.map(linux_tree::TreeScope::kill); init.as_ref().map(linux_init::InitWatch::kill); child.kill().await?; child.wait().await? },
+                        _ = browser_memory_limit(child_pid, self.limits.memory_bytes), if browser => { timed_out=true; init.as_ref().map(linux_init::InitWatch::kill); child.kill().await?; child.wait().await? },
                         _ = linux_tree::TreeScope::sample_loop(scope) => unreachable!(),
                     })
                 };
                 tokio::pin!(status_task);
                 tokio::select! {
-                    status = &mut status_task => status,
+                    status = &mut status_task => { reaped = status.is_ok(); status },
                     input_result = &mut input_task => {
                         // A failed input transport is not an application assertion.
                         // Still reap the bounded process and its output tasks.
                         let status = status_task.await;
+                        reaped = status.is_ok();
                         input_result.and(status)
                     }
                 }
@@ -1650,15 +2043,53 @@ impl Sandbox {
                 Some(scope) => scope.teardown().await,
                 None => Ok(()),
             };
+            // The run is over for the post-run check when the scope is confirmed empty (tree)
+            // or when bubblewrap was reaped, the output has ended and the namespace init has
+            // exited (single, design 15.1: bubblewrap's own exit proves nothing about the
+            // processes left behind). It is decided after the drains (design 16.3), which are
+            // bounded after the reap. Otherwise a background task waits for the processes
+            // (15.3).
+            if status.is_err() || teardown.is_err() {
+                *ended = Self::ended_after(
+                    tree_scope.as_ref(),
+                    reaped,
+                    init.as_ref(),
+                    teardown.is_ok(),
+                    &stamps,
+                )
+                .await;
+            }
             let status = status?;
             teardown?;
             // PID namespace teardown kills all descendants, including detached groups.
-            let (out, ot) = out_task
-                .await
-                .map_err(|_| WorkerError::new("process_io", "Output worker failed"))??;
-            let (err, et) = err_task
-                .await
-                .map_err(|_| WorkerError::new("process_io", "Output worker failed"))??;
+            let joined = tokio::time::timeout(linux_init::DRAIN_WAIT, async {
+                let out = (&mut out_task).await;
+                let err = (&mut err_task).await;
+                (out, err)
+            })
+            .await;
+            let (out, err) = match joined {
+                Ok((out, err)) => (out, err),
+                Err(_) => {
+                    out_task.abort();
+                    err_task.abort();
+                    *ended = match &tree_scope {
+                        Some(scope) => linux_review::Ended::Waiting(scope.empty_waiter()),
+                        None => linux_review::Ended::Waiting(linux_init::stamps_gone(stamps)),
+                    };
+                    return Err(WorkerError::new(
+                        "cleanup_failed",
+                        "The output of the run did not end; the processes of the run are \
+                         still being cleaned up",
+                    ));
+                }
+            };
+            *ended =
+                Self::ended_after(tree_scope.as_ref(), reaped, init.as_ref(), true, &stamps).await;
+            let (out, ot) =
+                out.map_err(|_| WorkerError::new("process_io", "Output worker failed"))??;
+            let (err, et) =
+                err.map_err(|_| WorkerError::new("process_io", "Output worker failed"))??;
             Ok(ProcessOutput {
                 exit_code: status.code(),
                 stdout: String::from_utf8_lossy(&out).into(),
@@ -1677,6 +2108,225 @@ impl Sandbox {
                 attachment_notes: Vec::new(),
             })
         }
+    }
+
+    /// The single profile between the spawn and the payload (design 15.1 and 16.3): read the
+    /// namespace init from bubblewrap's report, open a pidfd for it (or fall back to its stamp)
+    /// and check that bubblewrap is its parent, record both stamps in the run file, check
+    /// `cancel` and the deadline of the run, and only then write the gate script.
+    ///
+    /// `Ok(Open)`: the script was written. `Ok(other)`: the gate stays shut and the payload has
+    /// not run: bubblewrap ended before it started a sandbox, or the run was cancelled or ran
+    /// out of time meanwhile. `Err`: the same, with an error. The caller ends every path that
+    /// did not open the gate with [`Sandbox::end_unopened`].
+    #[cfg(target_os = "linux")]
+    async fn start_single(
+        child: &mut tokio::process::Child,
+        pipes: &mut linux_init::SinglePipes,
+        reviewed: &linux_review::Reviewed,
+        cancel: &CancellationToken,
+        run_deadline: tokio::time::Instant,
+        init: &mut Option<linux_init::InitWatch>,
+        stamps: &mut Vec<review_store::ProcStamp>,
+    ) -> Result<SingleStart> {
+        let unusable = |why: &str| WorkerError::new("sandbox_review_store_unusable", why);
+        let Some(read) = pipes.take_info() else {
+            return Err(unusable("The sandbox report pipe is missing"));
+        };
+        let mut report = std::fs::File::from(read);
+        let bwrap_pid = child.id();
+        let deadline = tokio::time::Instant::now() + linux_tree::ADMISSION_TIMEOUT;
+        // The bytes read so far stay with the caller: a report that was cut off by an exit or a
+        // cancel is completed by `late_report` from them (design 17.2).
+        let mut read_so_far = Vec::new();
+        let pid = match linux_tree::read_report_from(
+            &mut report,
+            &mut read_so_far,
+            child,
+            cancel,
+            deadline,
+        )
+        .await?
+        {
+            linux_tree::Report::Pid(pid) => pid,
+            held @ (linux_tree::Report::Exited | linux_tree::Report::Cancelled) => {
+                // A report that arrived after the last poll still names an init to end.
+                if let (Some(pid), Some(parent)) =
+                    (linux_tree::late_report(&mut report, read_so_far), bwrap_pid)
+                {
+                    *init = linux_init::InitWatch::open(pid, parent).ok();
+                }
+                return Ok(if matches!(held, linux_tree::Report::Cancelled) {
+                    SingleStart::Cancelled
+                } else {
+                    SingleStart::Exited
+                });
+            }
+            linux_tree::Report::Incomplete => {
+                return Err(unusable("bubblewrap did not report the sandbox process"));
+            }
+        };
+        let Some(bwrap_pid) = bwrap_pid else {
+            return Err(unusable("bubblewrap has no process id"));
+        };
+        // The pidfd first, the stamp after it: the pid cannot have been reused meanwhile. The
+        // init of the run is a child of bubblewrap.
+        let watch = linux_init::InitWatch::open(pid, bwrap_pid)?;
+        let init_stamp = watch.stamp();
+        *init = Some(watch);
+        if stamps.is_empty() {
+            return Err(unusable(
+                "The start time of bubblewrap cannot be read from /proc",
+            ));
+        }
+        stamps.push(init_stamp);
+        reviewed.record_processes(stamps.clone()).await?;
+        // The record may have taken a while (the store lock): a run that was cancelled or is
+        // out of time meanwhile never starts its payload.
+        if cancel.is_cancelled() {
+            return Ok(SingleStart::Cancelled);
+        }
+        if tokio::time::Instant::now() >= run_deadline {
+            return Ok(SingleStart::TimedOut);
+        }
+        pipes.open_gate().map_err(|_| {
+            WorkerError::new(
+                "sandbox_unavailable",
+                "Cannot release the sandbox; no host fallback",
+            )
+        })?;
+        Ok(SingleStart::Open)
+    }
+
+    /// Ends a launch whose gate was not opened (design 16.3), whatever the reason: closes the
+    /// gate empty FIRST (so a parked init ends by itself and the output drains can reach EOF),
+    /// then kills bubblewrap and the init through its pidfd, and waits for both, bounded.
+    /// Whether both are gone. The tree profile has no `pipes` (its gate is closed with its
+    /// plan) and no `init` here.
+    #[cfg(target_os = "linux")]
+    async fn end_unopened(
+        child: &mut tokio::process::Child,
+        pipes: Option<&mut linux_init::SinglePipes>,
+        init: Option<&linux_init::InitWatch>,
+    ) -> bool {
+        if let Some(pipes) = pipes {
+            pipes.close_gate();
+        }
+        if let Some(init) = init {
+            init.kill();
+        }
+        let killed = child.kill().await.is_ok();
+        let init_gone = match init {
+            Some(init) => init.wait_gone(linux_init::INIT_WAIT).await,
+            None => true,
+        };
+        killed && init_gone
+    }
+
+    /// Whether the end of a run is confirmed for the post-run check (design 15.1 and 15.3):
+    /// the tree's scope is empty, or the single profile's bubblewrap was reaped and its init
+    /// has exited (bounded). Otherwise the check waits in the background for the stamps.
+    #[cfg(target_os = "linux")]
+    async fn ended_after(
+        tree: Option<&linux_tree::TreeScope>,
+        reaped: bool,
+        init: Option<&linux_init::InitWatch>,
+        teardown_ok: bool,
+        stamps: &[review_store::ProcStamp],
+    ) -> linux_review::Ended {
+        match tree {
+            Some(scope) if !teardown_ok => linux_review::Ended::Waiting(scope.empty_waiter()),
+            Some(_) => linux_review::Ended::Confirmed,
+            None if linux_init::single_confirmed(reaped, init, linux_init::INIT_WAIT).await => {
+                linux_review::Ended::Confirmed
+            }
+            None => linux_review::Ended::Waiting(linux_init::stamps_gone(stamps.to_vec())),
+        }
+    }
+
+    /// The tree profile's admission with the init recorded before the gate opens (design
+    /// 15.1): verify the scope, record the sandbox's pid (checked to live in it), open the
+    /// gate. A failure leaves the payload unrun, the launcher reaped and the scope confirmed
+    /// empty, or `cleanup_failed`.
+    #[cfg(target_os = "linux")]
+    async fn admit_tree(
+        plan: &mut linux_tree::TreePlan,
+        child: &mut tokio::process::Child,
+        limits: &ProcessLimits,
+        cancel: &CancellationToken,
+        stderr: &mut tokio::process::ChildStderr,
+        reviewed: &linux_review::Reviewed,
+        stamps: &mut Vec<review_store::ProcStamp>,
+    ) -> Result<linux_tree::TreeScope> {
+        let (mut scope, init_pid) = plan.admit_gated(child, limits, cancel, stderr).await?;
+        let recorded = match review_store::ProcStamp::of(init_pid as i32) {
+            Some(stamp) => {
+                stamps.push(stamp);
+                reviewed.record_processes(vec![stamp]).await
+            }
+            None => Err(WorkerError::new(
+                "sandbox_review_store_unusable",
+                "The start time of the sandbox process cannot be read from /proc",
+            )),
+        };
+        if let Err(error) = recorded {
+            linux_tree::abandon(scope, child).await?;
+            return Err(error);
+        }
+        linux_tree::open_gate(&mut scope, child).await?;
+        Ok(scope)
+    }
+}
+
+/// How the start phase of a single-profile launch ended (design 16.3).
+#[cfg(target_os = "linux")]
+enum SingleStart {
+    /// The gate script was written: the payload starts.
+    Open,
+    /// Bubblewrap ended before it started a sandbox; the gate stays shut.
+    Exited,
+    /// The run was cancelled before the gate opened.
+    Cancelled,
+    /// The run's time was up before the gate opened.
+    TimedOut,
+}
+
+/// The payload environment of the default Linux profile as its descriptor shows it: the
+/// fixed entries of the launch and the shared payload entries (design 4.2).
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_environment_entries() -> Vec<String> {
+    let mut entries: Vec<String> = [
+        "PATH=/usr/bin:/bin",
+        "HOME=/tmp",
+        "LANG=C.UTF-8",
+        "CARGO_NET_OFFLINE=true",
+    ]
+    .map(str::to_owned)
+    .into();
+    entries.extend(payload_env::descriptor_entries());
+    entries
+}
+
+#[cfg(all(test, unix))]
+mod linux_environment_tests {
+    use super::linux_environment_entries;
+
+    #[test]
+    fn the_descriptor_lists_every_variable_the_default_profile_sets() {
+        let entries = linux_environment_entries();
+        assert_eq!(
+            entries[..4],
+            [
+                "PATH=/usr/bin:/bin",
+                "HOME=/tmp",
+                "LANG=C.UTF-8",
+                "CARGO_NET_OFFLINE=true"
+            ]
+        );
+        assert!(entries.contains(&"GIT_CONFIG_VALUE_3=<workspace>".to_owned()));
+        assert!(entries.contains(&"HUSKY=0".to_owned()));
+        assert_eq!(entries.len(), 4 + 11);
     }
 }
 
@@ -1748,36 +2398,65 @@ struct LiveOutput {
     stderr: Mutex<LogBuffer>,
 }
 
+#[cfg(any(target_os = "macos", windows))]
 async fn drain_live<R: AsyncRead + Unpin>(
+    reader: R,
+    limit: usize,
+    live: Option<Arc<LiveOutput>>,
+    stderr: bool,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    drain_redacted(reader, limit, live, stderr, None).await
+}
+
+/// Replacement of the run's secrets before anything else sees the output: the live ring
+/// buffer drops from the front and the size cap cuts the end, either of which could leave a
+/// recognisable piece of a secret behind if it ran first.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn run_redactor(token: Option<&str>) -> Option<redact::Redactor> {
+    use base64::Engine as _;
+    let token = token?;
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("run:{token}"));
+    Some(redact::Redactor::new(&[token.as_bytes(), basic.as_bytes()]))
+}
+
+async fn drain_redacted<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
     live: Option<Arc<LiveOutput>>,
     stderr: bool,
+    mut redactor: Option<redact::Redactor>,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut result = Vec::new();
     let mut truncated = false;
     let mut chunk = [0; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
+        let data: Vec<u8> = match (&mut redactor, n) {
+            (Some(redactor), 0) => redactor.finish(),
+            (Some(redactor), n) => redactor.push(&chunk[..n]),
+            (None, n) => chunk[..n].to_vec(),
+        };
+        if !data.is_empty() {
+            if let Some(live) = &live {
+                let mut log = if stderr {
+                    live.stderr.lock().await
+                } else {
+                    live.stdout.lock().await
+                };
+                log.total += data.len();
+                log.bytes.extend_from_slice(&data);
+                let excess = log.bytes.len().saturating_sub(65536);
+                if excess > 0 {
+                    log.bytes.drain(..excess);
+                }
+            }
+            let keep = data.len().min(limit.saturating_sub(result.len()));
+            result.extend_from_slice(&data[..keep]);
+            truncated |= keep < data.len();
+        }
         if n == 0 {
             break;
         }
-        if let Some(live) = &live {
-            let mut log = if stderr {
-                live.stderr.lock().await
-            } else {
-                live.stdout.lock().await
-            };
-            log.total += n;
-            log.bytes.extend_from_slice(&chunk[..n]);
-            let excess = log.bytes.len().saturating_sub(65536);
-            if excess > 0 {
-                log.bytes.drain(..excess);
-            }
-        }
-        let keep = n.min(limit.saturating_sub(result.len()));
-        result.extend_from_slice(&chunk[..keep]);
-        truncated |= keep < n;
     }
     Ok((result, truncated))
 }
@@ -2192,6 +2871,30 @@ fn note_cleanup_failure(slot: &std::sync::Mutex<Option<WorkerError>>, error: &Wo
     }
 }
 
+/// Judge the on-disk (`real`) workspace-relative name of a target that was requested as
+/// `requested`. Refused names are refused. A name that needs a one-time approval for the
+/// access (auto-run names for writes, secrets for reads and writes) while the requested spelling
+/// does not cannot be asked about any more at execution time, so the access is refused.
+/// `real_is_dir` is true when the object on disk is a directory, which is never a secret.
+// Called by the macOS and Windows file tools; Linux resolves paths with `openat2` instead.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) fn on_disk_verdict(
+    requested: &str,
+    real: &str,
+    root: &Path,
+    write: bool,
+    real_is_dir: bool,
+) -> Result<()> {
+    use crate::protected_paths::{access_in_workspace, protected_on_disk};
+    crate::protected_paths::refuse_hard(real, root, write)?;
+    let real_level = protected_on_disk(real, cfg!(windows), real_is_dir)
+        .map_or(crate::protected_paths::Access::Free, |p| p.access(write));
+    if real_level > access_in_workspace(requested, root, write) {
+        return Err(crate::protected_paths::protected_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod linux_tree_config_tests {
     use super::*;
@@ -2237,6 +2940,81 @@ mod linux_tree_config_tests {
                 "{bad}"
             );
         }
+    }
+}
+
+/// The output path of the Linux tree profile: the run's proxy token is redacted before the live
+/// buffer and the size cap see the bytes. (Gated to the platforms that have `run_redactor`, so
+/// it also compiles and runs on the macOS development host.)
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tree_redaction_wiring_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn the_token_is_redacted_in_final_and_live_output_even_split_and_capped() {
+        let token = "t0k3n".repeat(10);
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let live = Arc::new(LiveOutput::default());
+        let task = tokio::spawn(drain_redacted(
+            reader,
+            // Small cap: a cap applied before the redaction would cut the token in half.
+            30,
+            Some(live.clone()),
+            true,
+            run_redactor(Some(&token)),
+        ));
+        let (first, second) = token.split_at(23);
+        writer
+            .write_all(format!("x {first}").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        writer
+            .write_all(format!("{second} y").as_bytes())
+            .await
+            .unwrap();
+        drop(writer);
+        let (bytes, _) = task.await.unwrap().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains(&token) && text.starts_with("x <redacted>"),
+            "{text}"
+        );
+        let log = live.stderr.lock().await;
+        assert!(!String::from_utf8_lossy(&log.bytes).contains(&token));
+    }
+
+    /// The Linux call site hands the plan's token to both drains; this guards the wiring
+    /// itself, which a platform-independent test of `drain_redacted` cannot see.
+    #[test]
+    fn the_linux_tree_path_passes_the_plan_token_to_both_drains() {
+        // Only the production code above this module counts (the literals below would too).
+        let source = include_str!("runtime.rs");
+        let source = source
+            .split("mod tree_redaction_wiring_tests {")
+            .next()
+            .unwrap();
+        assert!(source.contains("tree_plan.as_ref().and_then(linux_tree::TreePlan::token)"));
+        assert_eq!(
+            source.matches("run_redactor(token),").count(),
+            2,
+            "stdout and stderr both redact"
+        );
+    }
+}
+
+#[cfg(test)]
+mod body_capacity_tests {
+    use super::body_capacity;
+
+    #[test]
+    fn a_known_length_is_reserved_once_but_never_beyond_the_limit() {
+        assert_eq!(body_capacity(None, 1024), 0);
+        assert_eq!(body_capacity(Some(0), 1024), 0);
+        assert_eq!(body_capacity(Some(300), 1024), 300);
+        assert_eq!(body_capacity(Some(1024), 1024), 1024);
+        assert_eq!(body_capacity(Some(u64::MAX), 1024), 1024);
     }
 }
 
@@ -2543,11 +3321,17 @@ pub fn public_ip(ip: IpAddr) -> bool {
             }),
     }
 }
+/// Room reserved up front for a body: what the server announced, never more than `max`.
+fn body_capacity(content_length: Option<u64>, max: usize) -> usize {
+    content_length.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX).min(max))
+}
 pub async fn bounded_body(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Err(WorkerError::new("body_limit", "HTTP body exceeds limit"));
     }
-    let mut bytes = Vec::new();
+    // One allocation for a body of known length (a large download is not grown by doubling,
+    // which would briefly hold up to twice its size); an announced length is bounded by `max`.
+    let mut bytes = Vec::with_capacity(body_capacity(response.content_length(), max));
     while let Some(chunk) = response
         .chunk()
         .await
@@ -2624,4 +3408,59 @@ pub async fn fetch(url: &str, method: &str, allow_private_origin: Option<&str>) 
     let status = response.status().as_u16();
     let bytes = bounded_body(response, 1_048_576).await?;
     Ok(json!({"status":status,"body":String::from_utf8_lossy(&bytes)}))
+}
+
+#[cfg(test)]
+mod on_disk_verdict_tests {
+    use super::on_disk_verdict;
+    use std::path::Path;
+
+    #[test]
+    fn hard_real_names_are_refused_whatever_the_requested_spelling() {
+        let root = Path::new("/definitely/not/here");
+        for write in [false, true] {
+            let error = on_disk_verdict("a/b", ".werkworker/x", root, write, false).unwrap_err();
+            assert_eq!(error.code, "protected_path");
+        }
+        // `.git` is write-protected only.
+        assert!(on_disk_verdict("a/b", ".git/config", root, false, false).is_ok());
+        assert!(on_disk_verdict("a/b", ".git/config", root, true, false).is_err());
+    }
+
+    #[test]
+    fn a_step_up_real_name_behind_an_unrecognized_spelling_is_refused_for_writes_only() {
+        let root = Path::new("/definitely/not/here");
+        let error =
+            on_disk_verdict("sub/alias", ".vscode/tasks.json", root, true, false).unwrap_err();
+        assert_eq!(error.code, "protected_path");
+        assert!(on_disk_verdict("sub/alias", ".vscode/tasks.json", root, false, false).is_ok());
+        // A recognized spelling goes through the one-time approval instead.
+        let same = ".vscode/tasks.json";
+        assert!(on_disk_verdict(same, same, root, true, false).is_ok());
+        assert!(on_disk_verdict("a.txt", "a.txt", root, true, false).is_ok());
+    }
+
+    #[test]
+    fn a_secret_real_name_behind_an_unrecognized_spelling_is_refused_for_reads_and_writes() {
+        let root = Path::new("/definitely/not/here");
+        for write in [false, true] {
+            for real in [".env", "sub/Server.pem", "id.key"] {
+                let error = on_disk_verdict("sub/alias", real, root, write, false).unwrap_err();
+                assert_eq!(error.code, "protected_path", "{real} {write}");
+                // The recognized spelling is judged by the approval flow instead.
+                assert!(
+                    on_disk_verdict(real, real, root, write, false).is_ok(),
+                    "{real}"
+                );
+                // A directory with that name is never a secret.
+                assert!(on_disk_verdict("sub/alias", real, root, write, true).is_ok());
+            }
+        }
+        // Reading below `.git` stays free; a secret there is refused for writes outright.
+        assert!(on_disk_verdict("a/b", ".git/HEAD", root, false, false).is_ok());
+        let error = on_disk_verdict("a/b", ".git/deploy.key", root, true, false).unwrap_err();
+        assert_eq!(error.code, "protected_path");
+        let error = on_disk_verdict("a/b", ".git/deploy.key", root, false, false).unwrap_err();
+        assert_eq!(error.code, "protected_path");
+    }
 }

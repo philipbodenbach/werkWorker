@@ -65,6 +65,7 @@ fn sandbox() -> runtime::Sandbox {
 async fn fixture(
     turns: Vec<ScriptedTurn>,
     path: &std::path::Path,
+    store: &platform::PrivateStore,
 ) -> (WorkerEngine, SessionHandle, Arc<ScriptedProvider>) {
     let uses_plan = turns
         .iter()
@@ -72,7 +73,7 @@ async fn fixture(
         .any(|d| matches!(d, ModelDelta::Tool { name, .. } if name == "task.plan"));
     let provider = Arc::new(ScriptedProvider::new(turns));
     let engine = WorkerEngine::builder(provider.clone())
-        .sandbox(sandbox())
+        .sandbox(store.inject(sandbox()))
         .build()
         .await
         .unwrap();
@@ -153,7 +154,7 @@ async fn wandering_reads_are_redirected_then_real_review_and_repair_finish() {
         plan("completed"),
         ScriptedTurn::text("Implemented and verified increment"),
     ]);
-    let (engine, session, provider) = fixture(turns, dir.path()).await;
+    let (engine, session, provider) = fixture(turns, dir.path(), dir.store()).await;
     let run = session
         .submit(
             "Build a counter whose public increment increases it by one",
@@ -282,7 +283,7 @@ async fn repair_cycle_bounds_changing_failures_but_allows_a_verified_correction(
             }
         }
         turns.push(ScriptedTurn::text("Verified the working core flow"));
-        let (engine, session, provider) = fixture(turns, dir.path()).await;
+        let (engine, session, provider) = fixture(turns, dir.path(), dir.store()).await;
         let run = session
             .submit(
                 "Build the core flow, then fix failing behavior",
@@ -339,7 +340,7 @@ async fn declared_syntax_and_inspection_remain_diagnostics_until_behavior_is_exe
         call("process.run",json!({"argv":platform::source_file("counter.sh"),"verification":{"kind":"syntax","criteria":["Definitions load"],"paths":["counter.sh"]}})),
         call("process.run",json!({"argv":platform::print_plain("inspected"),"verification":{"kind":"inspection","criteria":["Diagnostics printed"],"paths":["counter.sh"]}})),
         verify(), ScriptedTurn::text("Verified increment(0)"),
-    ],dir.path()).await;
+    ],dir.path(), dir.store()).await;
     let run = session
         .submit(
             "Build a working counter",
@@ -368,6 +369,7 @@ async fn declared_syntax_and_inspection_remain_diagnostics_until_behavior_is_exe
 #[tokio::test]
 async fn checkpoint_and_goal_survive_missing_transcript_and_new_user_steering() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let (engine, session, _) = fixture(
         vec![
             plan("in_progress"),
@@ -377,6 +379,7 @@ async fn checkpoint_and_goal_survive_missing_transcript_and_new_user_steering() 
             ),
         ],
         dir.path(),
+        &store,
     )
     .await;
     session
@@ -452,6 +455,7 @@ async fn checkpoint_and_goal_survive_missing_transcript_and_new_user_steering() 
 #[tokio::test]
 async fn investigation_before_any_implementation_does_not_force_edits() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     std::fs::write(dir.path().join("input.txt"), "a\nb\nc\nd\ne\nf\ng\nh\n").unwrap();
     let mut turns = vec![plan("in_progress")];
     turns.extend((1..=8).map(|n| {
@@ -460,7 +464,7 @@ async fn investigation_before_any_implementation_does_not_force_edits() {
             json!({"path":"input.txt","start_line":n,"end_line":n}),
         )
     }));
-    let (engine, session, provider) = fixture(turns, dir.path()).await;
+    let (engine, session, provider) = fixture(turns, dir.path(), &store).await;
     session
         .submit(
             "Investigate this data only",
@@ -533,7 +537,7 @@ async fn repeated_initial_reads_restore_context_without_forcing_analysis_to_edit
         } else {
             "The current increment returns its input unchanged; no edits made"
         }));
-        let (engine, session, provider) = fixture(turns, dir.path()).await;
+        let (engine, session, provider) = fixture(turns, dir.path(), dir.store()).await;
         let goal = if implement {
             "Repair the existing counter so increment increases its input by one"
         } else {
@@ -664,7 +668,7 @@ async fn repeated_small_edits_cannot_postpone_a_behavioral_check() {
     turns.push(call("process.run", json!({"argv":platform::syntax_check("counter.sh"),"verification":{"kind":"behavior","criteria":["Syntax is valid"],"paths":["counter.sh"]}})));
     turns.push(ScriptedTurn::text("The source was read successfully; done"));
     turns.extend([verify(), ScriptedTurn::text("Implemented and verified")]);
-    let (engine, session, provider) = fixture(turns, dir.path()).await;
+    let (engine, session, provider) = fixture(turns, dir.path(), dir.store()).await;
     let run = session
         .submit(
             "Implement a public increment function",
@@ -797,6 +801,7 @@ async fn repeated_small_edits_cannot_postpone_a_behavioral_check() {
 #[tokio::test]
 async fn check_phase_refusals_keep_the_existing_repetition_limit() {
     let dir = tempfile::tempdir().unwrap();
+    let store = platform::PrivateStore::new();
     let mut turns = Vec::new();
     for n in 0..3 {
         let path = format!("part-{n}.sh");
@@ -812,7 +817,7 @@ async fn check_phase_refusals_keep_the_existing_repetition_limit() {
             json!({"path":".","query":"placeholder__resume"}),
         )
     }));
-    let (engine, session, _) = fixture(turns, dir.path()).await;
+    let (engine, session, _) = fixture(turns, dir.path(), &store).await;
     let run = session
         .submit("Build and verify", "start", Limits::continuous(), None)
         .await
@@ -864,7 +869,7 @@ async fn unknown_context_limit_recovers_once_from_checkpoint_with_smaller_input(
         } else {
             turns.extend([verify(), ScriptedTurn::text("Implemented and verified")]);
         }
-        let (engine, session, provider) = fixture(turns, dir.path()).await;
+        let (engine, session, provider) = fixture(turns, dir.path(), dir.store()).await;
         let run = session
             .submit(
                 "Implement increment. Preserve the public interface.",
@@ -929,7 +934,7 @@ async fn failed_review_bounds_investigation_then_repairs_and_finishes() {
         call("files.edit", json!({"path":"counter.sh","expected_hash":hash(initial),"old":initial,"new":repaired})),
         verify(),
         ScriptedTurn::text("Public increment repaired and checked"),
-    ], dir.path()).await;
+    ], dir.path(), dir.store()).await;
     let run = session
         .submit(
             "Build and check a public increment function",
@@ -1034,7 +1039,7 @@ async fn passing_receipt_without_recovery_action_does_not_reopen_exploration() {
         call("files.edit", json!({"path":"counter.sh","expected_hash":hash(initial),"old":initial,"new":repaired})),
         verify(), ScriptedTurn::text("Increment verified"),
     ]);
-    let (engine, session, provider) = fixture(turns, dir.path()).await;
+    let (engine, session, provider) = fixture(turns, dir.path(), dir.store()).await;
     let run = session
         .submit(
             "Implement public increment",
@@ -1083,7 +1088,7 @@ async fn recovery_can_replace_a_complete_version_without_copying_the_old_anchor(
         verify(),
         ScriptedTurn::text("Completed and checked the replacement"),
     ]);
-    let (engine, session, provider) = fixture(turns, dir.path()).await;
+    let (engine, session, provider) = fixture(turns, dir.path(), dir.store()).await;
     let run = session
         .submit(
             "Implement public increment",

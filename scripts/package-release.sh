@@ -17,12 +17,16 @@ version=$(awk -F '"' '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version = /{pri
 build="${CARGO_TARGET_DIR:-target}/$target/release"
 staging=$(mktemp -d)
 trap 'rm -rf -- "$staging"' EXIT
-for binary in werk-worker ww; do
+# The macOS archive also carries the process-tree helper, next to ww (mode 0755).
+binaries=(werk-worker ww)
+[[ "$1" != macos ]] || binaries+=(ww-macos-tree-supervisor)
+for binary in "${binaries[@]}"; do
   cp "$build/$binary" "$staging/$binary"
+  chmod 755 "$staging/$binary"
 done
 cp README.md LICENSE NOTICE "$staging/"
 mkdir -p releases
 artifact="werkWorker-v$version-$platform.tar.gz"
-tar -czf "releases/$artifact" -C "$staging" werk-worker ww README.md LICENSE NOTICE
+tar -czf "releases/$artifact" -C "$staging" "${binaries[@]}" README.md LICENSE NOTICE
 (cd releases; if command -v sha256sum >/dev/null; then sha256sum "$artifact"; else shasum -a 256 "$artifact"; fi) > "releases/$artifact.sha256"
 printf 'Created releases/%s and its .sha256\n' "$artifact"

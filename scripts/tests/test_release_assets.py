@@ -27,9 +27,12 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def archive_bytes(windows=False, marker=b"fixture", extra=None, symlink=False, version="0.3.1", omit=None):
+def archive_bytes(windows=False, marker=b"fixture", extra=None, symlink=False, version="0.3.1", omit=None,
+                  macos=False):
     output = io.BytesIO()
     names = ["werk-worker.exe", "ww.exe", "ww-windows-provision.exe", "ww-windows-runner.exe"] if windows else ["werk-worker", "ww"]
+    if macos:
+        names.append("ww-macos-tree-supervisor")
     names += ["README.md", "LICENSE", "NOTICE"]
     if omit:
         names.remove(omit)
@@ -118,7 +121,7 @@ class ReleaseAssetTests(unittest.TestCase):
             self.write_archive(name)
 
     def write_archive(self, name, **options):
-        data = archive_bytes(windows=name.endswith(".zip"), **options)
+        data = archive_bytes(windows=name.endswith(".zip"), macos="-macos-" in name, **options)
         (self.root / name).write_bytes(data)
         (self.root / (name + ".sha256")).write_text(f"{digest(data)}  {name}\n", encoding="ascii")
         return data
@@ -131,7 +134,7 @@ class ReleaseAssetTests(unittest.TestCase):
         return [call for call in self.client.calls if call[0] in ("upload", "publish")]
 
     def seed_pair(self, name, marker=b"remote build"):
-        data = archive_bytes(windows=name.endswith(".zip"), marker=marker)
+        data = archive_bytes(windows=name.endswith(".zip"), macos="-macos-" in name, marker=marker)
         self.client.files[name] = data
         self.client.files[name + ".sha256"] = f"{digest(data)}  {name}\n".encode()
 
@@ -207,6 +210,18 @@ class ReleaseAssetTests(unittest.TestCase):
                     self.assertEqual(self.client.calls, [])
                     self.write_archive(name)
 
+    def test_the_macos_helper_is_mandatory_there_and_absent_elsewhere(self):
+        helper = "ww-macos-tree-supervisor"
+        macos, linux = self.names[1], self.names[0]
+        for name, options in ((macos, {"omit": helper}), (macos, {"extra": helper}),
+                              (linux, {"extra": helper})):
+            with self.subTest(name=name, options=options):
+                self.write_archive(name, **options)
+                with self.assertRaisesRegex(ValueError, "members"):
+                    self.run_upload()
+                self.assertEqual(self.client.calls, [])
+                self.write_archive(name)
+
     def test_invalid_archive_is_rejected_even_with_matching_checksum(self):
         name = self.names[0]
         (self.root / name).write_bytes(b"not a tar file")
@@ -245,6 +260,7 @@ class ReleaseAssetTests(unittest.TestCase):
     def test_repaired_checksums_use_lf_even_with_windows_text_defaults(self):
         for name in self.names:
             self.client.files[name] = archive_bytes(windows=name.endswith(".zip"),
+                                                   macos="-macos-" in name,
                                                    marker=b"older valid build")
         original_open = Path.open
 

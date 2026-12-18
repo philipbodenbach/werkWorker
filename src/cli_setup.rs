@@ -131,7 +131,20 @@ pub(crate) async fn save(path: &Path, settings: &impl Serialize) -> Result<()> {
     {
         options.mode(0o600);
     }
-    let mut file = options.open(&temporary).await?;
+    let file = options.open(&temporary).await?;
+    // From here on the temporary file exists: any failure removes it again.
+    let written = write_and_replace(file, &temporary, path, settings).await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    written
+}
+async fn write_and_replace(
+    mut file: tokio::fs::File,
+    temporary: &Path,
+    path: &Path,
+    settings: &impl Serialize,
+) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     file.write_all(&serde_json::to_vec_pretty(settings)?)
         .await?;
@@ -1359,5 +1372,19 @@ mod tests {
                 .collect::<String>();
             assert!(!screen.contains(&form.key));
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The destination is a directory, so the final rename fails after the file was written.
+        let target = dir.path().join("config.json");
+        std::fs::create_dir(&target).unwrap();
+        assert!(save(&target, &Settings::default()).await.is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("config.json")]);
     }
 }

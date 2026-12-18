@@ -28,10 +28,10 @@ fn progress(message: impl AsRef<str>) {
 pub use attach::{
     AttachPlan, AttachReport, Attachment, AttachmentHealth, AttachmentInfo, AttachmentState,
     CONFIRM_OBJECTS, DenyList, DenyTarget, DetachReport, FindingInfo, HARD_LIMIT_OBJECTS,
-    JournalLess, Preflight, RemovalRoutes, accept_finding, attach, attachment_admits,
-    check_invocation_lock_for_removal, deny_file_refusal, detach, journal_less_reason,
-    list_attachments, list_findings, plan_attachment, project_metadata_trusted, removal_routes,
-    run_active, sandbox_owned_metadata,
+    JournalLess, Preflight, RemovalRoutes, accept_finding, accept_finding_id, attach,
+    attachment_admits, check_invocation_lock_for_removal, deny_file_refusal, detach,
+    journal_less_reason, list_attachments, list_findings, plan_attachment,
+    project_metadata_trusted, removal_routes, run_active, sandbox_owned_metadata,
 };
 pub use deprovision::{
     DeprovisionPlan, DeprovisionReport, ListedAccount, deprovision, deprovision_dry_run,
@@ -232,6 +232,9 @@ pub struct Provisioning {
     pub attachment_denied: Option<Vec<DenyTarget>>,
     /// Receipt lines of the launch scan of an attached folder (see `scan_attachment`).
     attachment_notes: std::sync::Mutex<Vec<String>>,
+    /// The secret file lines of the same scan (design 19.9), capped. The receipt shows them
+    /// after every other line (`ScanLines::receipt`), so they travel apart.
+    attachment_secrets: std::sync::Mutex<Vec<String>>,
     /// The provisioning root (findings and the scan marker live there).
     provisioning_root: PathBuf,
     /// The attached folders the pre-run scan checked, with the identity of the candidates it
@@ -1298,6 +1301,14 @@ fn load_checked(path: &Path, workspace: Option<&Path>) -> Result<Provisioning> {
     if workspace.is_none() {
         // The audit admits no workspace: neither the primary one nor an attachment is pinned.
     } else if is_primary {
+        // A primary workspace that holds werkWorker's own folders (a configured `--store`, the
+        // settings, data or state folders) is refused at every launch, as the attached folders
+        // are (design 18.5, D-impl-132; code and text of macOS and Linux). This runs in the
+        // launching process, the user's `ww`, which registered the `--store` of this run.
+        crate::protected_paths::refuse_root_holding_hard_dirs(
+            &pinned_workspace,
+            &crate::protected_paths::user_hard_dirs(),
+        )?;
         if pin_directory(
             &manifest.workspace,
             &host,
@@ -1459,6 +1470,7 @@ fn load_checked(path: &Path, workspace: Option<&Path>) -> Result<Provisioning> {
         workspace: pinned_workspace,
         attachment_denied,
         attachment_notes: std::sync::Mutex::new(Vec::new()),
+        attachment_secrets: std::sync::Mutex::new(Vec::new()),
         provisioning_root: provisioning_root.to_path_buf(),
         attachment_scan: std::sync::Mutex::new(Vec::new()),
         manifest_digest: format!("{:x}", Sha256::digest(&bytes)),
@@ -1493,9 +1505,12 @@ impl Provisioning {
     /// ONCE per payload, right before it can exist: for EVERY attached folder of the
     /// provisioning, whatever folder this launch is for (all launches share the three sandbox
     /// SIDs, so a run anywhere can write into any attached folder), refuses while findings are
-    /// unreviewed, then protects repository metadata the user created since the last run (see
-    /// `windows_attach_scan.rs`) and opens the check the post-run scan closes. Call while
-    /// holding the invocation lock with no tree of this provisioning alive.
+    /// unreviewed, then protects what the user created since the last run: protected
+    /// configuration (repository metadata, editor and tool settings) and secret files (see
+    /// `windows_attach_scan.rs`; a secret file that cannot be protected, or a folder that
+    /// could not be checked for them, is a receipt line, never a refusal), and opens the check
+    /// the post-run scan closes. Call while holding the invocation lock with no tree of this
+    /// provisioning alive.
     pub fn scan_attachment(&self) -> Result<()> {
         let pre = attach::pre_run_scan(
             &self.provisioning_root,
@@ -1504,6 +1519,7 @@ impl Provisioning {
             false,
         )?;
         *self.attachment_notes.lock().unwrap() = pre.notes;
+        *self.attachment_secrets.lock().unwrap() = pre.secrets;
         *self.attachment_scan.lock().unwrap() = pre.folders;
         Ok(())
     }
@@ -1525,18 +1541,29 @@ impl Provisioning {
         // Also with nothing scanned: folders that were away at the pre-run scan and are back
         // are checked, and the marker is closed.
         let folders = self.attachment_scan.lock().unwrap().clone();
-        let notes = attach::post_run_scan(&self.provisioning_root, &self.manifest, &folders)
-        .unwrap_or_else(|error| {
-            vec![format!(
+        let post = attach::post_run_scan(&self.provisioning_root, &self.manifest, &folders)
+        .unwrap_or_else(|error| attach::ScanLines {
+            findings: vec![format!(
                 "the check for repository metadata created by the sandbox could not be recorded: {}",
                 error.message
-            )]
+            )],
+            ..Default::default()
         });
-        self.attachment_notes.lock().unwrap().extend(notes);
+        // The findings of both scans come before every note (design 19.3): the receipt keeps a
+        // limited number of lines. The secret lines come last.
+        let mut notes = self.attachment_notes.lock().unwrap();
+        let pre_run = std::mem::take(&mut *notes);
+        let secrets = std::mem::take(&mut *self.attachment_secrets.lock().unwrap());
+        *notes = post.receipt(pre_run, secrets);
     }
-    /// The receipt lines of the last `scan_attachment` (taken once).
+    /// The receipt lines of the last `scan_attachment` (taken once). Secret lines that no
+    /// post-run scan has merged yet still come last.
     pub fn take_attachment_notes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.attachment_notes.lock().unwrap())
+        let mut lines = std::mem::take(&mut *self.attachment_notes.lock().unwrap());
+        lines.extend(std::mem::take(
+            &mut *self.attachment_secrets.lock().unwrap(),
+        ));
+        lines
     }
     /// Requires the owned invocation lock. Even a stopped tree remains blocked
     /// after host death until explicit trusted recovery confirms all cleanup.

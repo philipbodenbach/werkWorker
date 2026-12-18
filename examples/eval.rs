@@ -9,7 +9,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use werk_worker::{
-    policy::*, profiles::AgentProfile, providers::*, runtime::Sandbox, sessions::*, tools::*, *,
+    policy::*,
+    profiles::AgentProfile,
+    providers::*,
+    runtime::{NativeSandboxConfig, Sandbox},
+    sessions::*,
+    tools::*,
+    *,
 };
 
 struct FaultStore {
@@ -79,6 +85,12 @@ async fn evaluate(f: &Value) -> Result<Value> {
         bubblewrap: std::env::var_os("WERK_WORKER_BWRAP")
             .map(Into::into)
             .unwrap_or_else(|| "/usr/bin/bwrap".into()),
+        // The review guard of the launch keeps its store beside the session store, not in the
+        // state home of the user (design 15.5).
+        native: NativeSandboxConfig {
+            review_store: Some(state.path().join("review")),
+            ..Default::default()
+        },
         ..Default::default()
     };
     if kind == "sandbox"

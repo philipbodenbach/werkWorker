@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+#[path = "support/platform.rs"]
+mod platform;
 use werk_worker::runtime::{
     LinuxProcessTreeConfig, NativeSandboxConfig, ProcessLimits, ProcessOutput, Sandbox, Workspace,
 };
@@ -86,11 +89,14 @@ fn limits(processes: u64, memory_bytes: u64, timeout_ms: u64) -> ProcessLimits {
     }
 }
 
-fn tree_sandbox(toolchain: &Path, limits: ProcessLimits) -> Sandbox {
+/// `store`: the folder of the review store of this sandbox, never inside a workspace and never
+/// the real state home of the user.
+fn tree_sandbox(toolchain: &Path, limits: ProcessLimits, store: &Path) -> Sandbox {
     Sandbox {
         bubblewrap: bubblewrap(),
         limits,
         native: NativeSandboxConfig {
+            review_store: Some(store.to_owned()),
             linux_process_tree: Some(LinuxProcessTreeConfig {
                 toolchain: toolchain.to_owned(),
                 ..Default::default()
@@ -104,6 +110,8 @@ struct Fixture {
     toolchain: PathBuf,
     workspace: Workspace,
     dir: tempfile::TempDir,
+    /// The review store of every sandbox this fixture makes.
+    store: tempfile::TempDir,
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -113,7 +121,7 @@ impl Fixture {
     }
 
     fn sandbox(&self, limits: ProcessLimits) -> Sandbox {
-        tree_sandbox(&self.toolchain, limits)
+        tree_sandbox(&self.toolchain, limits, self.store.path())
     }
 
     async fn run(
@@ -142,7 +150,8 @@ async fn fixture() -> Option<Fixture> {
         .get_or_init(|| async {
             let toolchain = rustup_toolchain()?;
             // The doctor probe runs `cargo --version` through the complete launch path.
-            let sandbox = tree_sandbox(&toolchain, limits(256, 2 << 30, 60_000));
+            let store = tempfile::tempdir().unwrap();
+            let sandbox = tree_sandbox(&toolchain, limits(256, 2 << 30, 60_000), store.path());
             match sandbox.require_process_backend().await {
                 Ok(_) => Some(toolchain),
                 Err(error) => {
@@ -164,6 +173,7 @@ async fn fixture() -> Option<Fixture> {
         toolchain,
         workspace,
         dir,
+        store: tempfile::tempdir().unwrap(),
         _guard: guard,
     })
 }
@@ -484,7 +494,7 @@ async fn a_bad_toolchain_stops_before_the_payload_runs() {
         // The workspace itself is never a toolchain.
         f.path().to_owned(),
     ] {
-        let error = tree_sandbox(&toolchain, limits(128, 1 << 30, 10_000))
+        let error = tree_sandbox(&toolchain, limits(128, 1 << 30, 10_000), f.store.path())
             .run(
                 &f.workspace,
                 true,
@@ -534,6 +544,48 @@ async fn payload_sees_only_stdio_and_a_read_only_system() {
         3,
         "{refusals}"
     );
+}
+
+/// The payload environment is exactly the documented one (design 17.4): the set of variable
+/// names that `/usr/bin/env` prints through the real gate equals the names of the descriptor's
+/// environment. dash exports `PWD` unless the gate script unsets it.
+#[tokio::test]
+async fn the_payload_environment_is_exactly_the_descriptors() {
+    let Some(f) = fixture().await else { return };
+    let sandbox = f.sandbox(limits(64, 1 << 30, 20_000));
+    let description = sandbox
+        .execution_description(&f.workspace, true)
+        .await
+        .unwrap();
+    let expected: std::collections::BTreeSet<String> = description["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .unwrap()
+                .split('=')
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let output = f
+        .run(
+            limits(64, 1 << 30, 20_000),
+            &["/usr/bin/env"],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    let seen: std::collections::BTreeSet<String> = output
+        .stdout
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+        .collect();
+    assert_eq!(seen, expected, "stdout:\n{}", output.stdout);
 }
 
 #[tokio::test]
@@ -623,7 +675,29 @@ async fn the_descriptor_names_the_profile_and_the_default_one_is_unchanged() {
         description["start_gate"]["sha256"].as_str().unwrap().len(),
         64
     );
-    assert_eq!(description["version"], json!(2));
+    assert_eq!(description["version"], json!(4));
+    // The descriptor carries the protected-path table and every variable the payload gets, so
+    // an approval of an older launch contract is asked again (design 7 and 13.5 M7).
+    assert_eq!(
+        description["protected_paths"],
+        json!(werk_worker::protected_paths::POLICY_VERSION)
+    );
+    let environment: Vec<&str> = description["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.as_str().unwrap())
+        .collect();
+    for entry in [
+        "PATH=/opt/toolchain/bin:/usr/bin:/bin",
+        "HOME=/tmp",
+        "CARGO_HOME=/tmp/cargo-home",
+        "CARGO_NET_OFFLINE=true",
+        "GIT_CONFIG_VALUE_3=<workspace>",
+        "HUSKY=0",
+    ] {
+        assert!(environment.contains(&entry), "{entry}: {environment:?}");
+    }
     assert!(matches!(
         description["seccomp"]["arch"].as_str(),
         Some("x86_64" | "aarch64")
@@ -670,6 +744,16 @@ async fn the_descriptor_names_the_profile_and_the_default_one_is_unchanged() {
         .await
         .unwrap();
     assert_eq!(default["backend"], "bubblewrap");
+    assert_eq!(
+        default["protected_paths"],
+        json!(werk_worker::protected_paths::POLICY_VERSION)
+    );
+    assert!(
+        default["environment"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("GIT_OPTIONAL_LOCKS=0"))
+    );
     assert!(
         default["native_configuration"]
             .get("linux_process_tree")
@@ -684,32 +768,38 @@ async fn the_descriptor_names_the_profile_and_the_default_one_is_unchanged() {
 /// killed on purpose: the workspace folder and the toolchain.
 const HOST_LOSS_WORKSPACE: &str = "WW_TREE_HOST_LOSS_WORKSPACE";
 const HOST_LOSS_TOOLCHAIN: &str = "WW_TREE_HOST_LOSS_TOOLCHAIN";
+const HOST_LOSS_STORE: &str = "WW_TREE_HOST_LOSS_STORE";
 
 /// The doomed host of `host_process_loss_ends_the_scope`. Without the guard variables (every
 /// normal run) it returns at once.
 #[tokio::test]
 async fn host_loss_helper() {
-    let (Some(workspace), Some(toolchain)) = (
+    let (Some(workspace), Some(toolchain), Some(store)) = (
         std::env::var_os(HOST_LOSS_WORKSPACE),
         std::env::var_os(HOST_LOSS_TOOLCHAIN),
+        std::env::var_os(HOST_LOSS_STORE),
     ) else {
         return;
     };
     let workspace = Workspace::open(Path::new(&workspace)).await.unwrap();
     // Runs until it is killed from outside; the parent kills this whole process.
-    let _ = tree_sandbox(Path::new(&toolchain), limits(128, 1 << 30, 300_000))
-        .run(
-            &workspace,
-            true,
-            &[
-                "/bin/sh".into(),
-                "-c".into(),
-                "setsid sleep 41240 & sleep 41241 & touch /workspace/started; wait".into(),
-            ],
-            ".",
-            CancellationToken::new(),
-        )
-        .await;
+    let _ = tree_sandbox(
+        Path::new(&toolchain),
+        limits(128, 1 << 30, 300_000),
+        Path::new(&store),
+    )
+    .run(
+        &workspace,
+        true,
+        &[
+            "/bin/sh".into(),
+            "-c".into(),
+            "setsid sleep 41240 & sleep 41241 & touch /workspace/started; wait".into(),
+        ],
+        ".",
+        CancellationToken::new(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -725,6 +815,7 @@ async fn host_process_loss_ends_the_scope() {
         ])
         .env(HOST_LOSS_WORKSPACE, f.path())
         .env(HOST_LOSS_TOOLCHAIN, &f.toolchain)
+        .env(HOST_LOSS_STORE, f.store.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -748,6 +839,335 @@ async fn host_process_loss_ends_the_scope() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // The dead host left an orphan run file. Once nothing of its run lives (the recorded
+    // bubblewrap is gone, the scope is empty), the next launch settles it by comparing a new
+    // walk with its baseline, and runs.
+    // A launcher that is not reaped yet still counts as live: retry `sandbox_busy` for a
+    // bounded time.
+    let retry_until = Instant::now() + Duration::from_secs(30);
+    let again = loop {
+        match f
+            .run(
+                limits(64, 1 << 30, 20_000),
+                &["/bin/true"],
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Err(error) if error.code == "sandbox_busy" && Instant::now() < retry_until => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => break other.unwrap(),
+        }
+    };
+    assert_eq!(again.exit_code, Some(0), "{again:?}");
+    assert_eq!(run_files(f.store.path()), Vec::<String>::new());
+    drop(f);
+}
+
+/// The run files (`<key>.run-<id>.json`) in a review store.
+fn run_files(store: &Path) -> Vec<String> {
+    std::fs::read_dir(store)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".run-") && name.ends_with(".json"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ---- Protected paths in the tree profile (design P, 4.2) ----
+
+fn value(output: &str, key: &str) -> String {
+    let prefix = format!("{key}=");
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+        .unwrap_or_else(|| panic!("no `{key}` line in {output:?}"))
+}
+
+#[tokio::test]
+async fn the_protected_paths_are_mounted_in_the_tree_profile() {
+    let Some(f) = fixture().await else { return };
+    let root = f.path();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join(".npmrc"), "registry=x\n").unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(root.join(".vscode/settings.json"), "{}").unwrap();
+    std::fs::write(root.join(".vscode/leak.pem"), "PEMSECRET").unwrap();
+    std::fs::create_dir_all(root.join(".werkworker")).unwrap();
+    std::fs::write(root.join(".werkworker/state.json"), "WWSTATE").unwrap();
+    std::fs::create_dir_all(root.join("sub/.werkworker")).unwrap();
+    std::fs::write(root.join("sub/.werkworker/x"), "DEEPSTATE").unwrap();
+    std::fs::write(root.join(".env"), "TOKEN=hunter2\n").unwrap();
+    let output = f
+        .sh(
+            limits(64, 1 << 30, 30_000),
+            "ls /proc/self/fd; echo --\n\
+             echo git_head=$(cat .git/HEAD)\n\
+             touch .git/new 2>/dev/null; echo git_touch=$?\n\
+             (echo x >> .npmrc) 2>/dev/null; echo npmrc_write=$?\n\
+             mv .vscode .vscode.old 2>/dev/null; echo vscode_mv=$?\n\
+             echo vscode_json=$(cat .vscode/settings.json)\n\
+             echo leak=$(cat .vscode/leak.pem 2>/dev/null)\n\
+             echo ww_count=$(ls -A .werkworker | wc -l)\n\
+             touch .werkworker/new 2>/dev/null; echo ww_touch=$?\n\
+             echo deep=$(cat sub/.werkworker/x 2>/dev/null)\n\
+             echo env=$(cat .env 2>/dev/null)\n\
+             (echo x > .env) 2>/dev/null\n\
+             echo env_after=$(cat .env 2>/dev/null)\n\
+             echo payload=$GIT_CONFIG_COUNT:$GIT_CONFIG_VALUE_3:$HUSKY:$GIT_OPTIONAL_LOCKS",
+        )
+        .await;
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    let out = &output.stdout;
+    // Protected objects are mounted (the checks below), and no pinned descriptor of those mounts
+    // reached the payload: `ls` itself holds one more descriptor for the directory it lists
+    // (design 19.8, as in `payload_sees_only_stdio_and_a_read_only_system`).
+    let descriptors: Vec<_> = out
+        .split("--\n")
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert!(
+        !descriptors.is_empty()
+            && descriptors
+                .iter()
+                .all(|fd| matches!(*fd, "0" | "1" | "2" | "3")),
+        "inherited descriptors: {descriptors:?}"
+    );
+    assert_eq!(value(out, "git_head"), "ref: refs/heads/main");
+    for key in ["git_touch", "npmrc_write", "vscode_mv", "ww_touch"] {
+        assert_ne!(value(out, key), "0", "{key} must fail: {out}");
+    }
+    assert_eq!(value(out, "vscode_json"), "{}");
+    for key in ["leak", "deep", "env", "env_after"] {
+        assert_eq!(value(out, key), "", "{key} is masked: {out}");
+    }
+    assert_eq!(value(out, "ww_count"), "0");
+    assert_eq!(value(out, "payload"), "4:/workspace:0:0");
+    for secret in ["hunter2", "PEMSECRET", "WWSTATE", "DEEPSTATE"] {
+        assert!(
+            !out.contains(secret) && !output.stderr.contains(secret),
+            "{secret}"
+        );
+    }
+    // The host side is exactly as it was.
+    assert!(!root.join(".git/new").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".npmrc")).unwrap(),
+        "registry=x\n"
+    );
+    assert!(root.join(".vscode/settings.json").is_file());
+    assert!(!root.join(".vscode.old").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".env")).unwrap(),
+        "TOKEN=hunter2\n"
+    );
+    assert!(!root.join(".werkworker/new").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".werkworker/state.json")).unwrap(),
+        "WWSTATE"
+    );
+    // Nothing changed in a protected place, so the check has nothing to report.
+    assert!(
+        output.attachment_notes.is_empty(),
+        "{:?}",
+        output.attachment_notes
+    );
+    assert_eq!(run_files(f.store.path()), Vec::<String>::new());
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+#[tokio::test]
+async fn a_folder_the_host_makes_during_a_tree_run_blocks_the_next_launch_until_accepted() {
+    let Some(f) = fixture().await else { return };
+    let (output, ()) = tokio::join!(
+        f.run(
+            limits(64, 1 << 30, 30_000),
+            &["/bin/sleep", "2"],
+            CancellationToken::new()
+        ),
+        async {
+            // After the launch has taken its baseline, never after a fixed delay.
+            platform::wait_for_run_file(f.store.path()).await;
+            std::fs::create_dir(f.path().join(".vscode")).unwrap();
+        }
+    );
+    let output = output.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    assert!(
+        output
+            .attachment_notes
+            .iter()
+            .any(|note| note.contains(".vscode")),
+        "{:?}",
+        output.attachment_notes
+    );
+    let refused = f
+        .run(
+            limits(64, 1 << 30, 30_000),
+            &["/bin/true"],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "sandbox_review_required", "{refused:?}");
+    assert!(refused.message.contains("ww sandbox review"));
+    // Review it like `ww sandbox review --accept` does.
+    let mut settings = werk_worker::runtime::review_guard::Settings::at(f.store.path());
+    settings.hard_dirs = Some(Vec::new());
+    let store = settings.open_existing_store().unwrap().unwrap();
+    let full = format!("{}/.vscode", f.workspace.path.display());
+    let scan = |root: std::os::fd::BorrowedFd<'_>, path: &Path, owned: &[_]| {
+        settings.scan(root, path, owned)
+    };
+    werk_worker::runtime::review_ops::accept_path(&store, &full, &scan).unwrap();
+    let again = f
+        .run(
+            limits(64, 1 << 30, 30_000),
+            &["/bin/true"],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.exit_code, Some(0), "{again:?}");
+    // The folder is read-only for the next run now that it exists.
+    let touch = f
+        .sh(
+            limits(64, 1 << 30, 30_000),
+            "touch .vscode/x 2>/dev/null; echo rc=$?",
+        )
+        .await;
+    assert_ne!(value(&touch.stdout, "rc"), "0");
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+#[tokio::test]
+async fn two_writable_tree_launches_in_one_workspace_give_sandbox_busy() {
+    let Some(f) = fixture().await else { return };
+    let cancel = CancellationToken::new();
+    let first = {
+        let sandbox = f.sandbox(limits(64, 1 << 30, 60_000));
+        let workspace = f.workspace.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            sandbox
+                .run(
+                    &workspace,
+                    true,
+                    &["/bin/sleep".to_owned(), "30".to_owned()],
+                    ".",
+                    cancel,
+                )
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while run_files(f.store.path()).is_empty() {
+        assert!(Instant::now() < deadline, "the first run never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for writable in [true, false] {
+        let error = f
+            .sandbox(limits(64, 1 << 30, 10_000))
+            .run(
+                &f.workspace,
+                writable,
+                &["/bin/true".to_owned()],
+                ".",
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "sandbox_busy", "writable={writable}: {error:?}");
+    }
+    cancel.cancel();
+    let output = first.await.unwrap().unwrap();
+    assert!(output.cancelled, "{output:?}");
+    wait_for_no_scopes().await;
+    let again = f
+        .run(
+            limits(64, 1 << 30, 10_000),
+            &["/bin/true"],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.exit_code, Some(0), "{again:?}");
+    drop(f);
+}
+
+/// The pids of the processes the only run file of the store records, in order; empty without
+/// a run file.
+fn recorded_pids(store: &Path) -> Vec<i32> {
+    let Some(name) = run_files(store).into_iter().next() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(store.join(name)) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value["processes"].as_array().map(|list| {
+                list.iter()
+                    .filter_map(|stamp| stamp["pid"].as_i64().map(|pid| pid as i32))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// Parent pid from `/proc/<pid>/stat`; `None` when the process is gone.
+fn parent_of(pid: i32) -> Option<i32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &text[text.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[tokio::test]
+async fn the_run_file_records_bubblewrap_and_the_namespace_init_before_the_payload_runs() {
+    let Some(f) = fixture().await else { return };
+    let cancel = CancellationToken::new();
+    let task = {
+        let sandbox = f.sandbox(limits(64, 1 << 30, 60_000));
+        let workspace = f.workspace.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            sandbox
+                .run(
+                    &workspace,
+                    true,
+                    &["/bin/sleep".to_owned(), "30".to_owned()],
+                    ".",
+                    cancel,
+                )
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pids = loop {
+        let pids = recorded_pids(f.store.path());
+        if pids.len() == 2 {
+            break pids;
+        }
+        assert!(Instant::now() < deadline, "no two stamps in the run file");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // The first is the launcher that became bubblewrap, the second its namespace init.
+    assert_eq!(parent_of(pids[1]), Some(pids[0]), "{pids:?}");
+    cancel.cancel();
+    let output = task.await.unwrap().unwrap();
+    assert!(output.cancelled, "{output:?}");
+    wait_for_no_scopes().await;
+    assert_eq!(run_files(f.store.path()), Vec::<String>::new());
     drop(f);
 }
 

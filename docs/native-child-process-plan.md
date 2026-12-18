@@ -14,7 +14,7 @@ A host can start `ww rpc` as an operating-system child and control it over stdin
 | --- | --- | --- |
 | Windows | Tree profile implemented: dedicated account, write-restricted token with writer group and Everyone, AppContainer without capabilities, private desktop, host-owned job, account-scoped WFP filters. Setup and removal via `ww-windows-provision --request` / `--deprovision`. The LPAC single-process profile remains the default. | End-to-end run with `scripts/windows-tree-e2e.py` on each target host. [Setup and boundaries](windows-process-tree-provisioning.md) |
 | Linux | Default: bubblewrap starts the program in its own namespaces; the program can start children. Only `/usr` is mounted. `RLIMIT_NPROC` counts tasks of the host UID. Opt-in tree profile `bubblewrap-tree` implemented (section 2, steps 1-4): read-only toolchain mount, one systemd user scope with cgroup v2 `pids.max`/`memory.max` per job behind a fail-closed start gate script, teardown by `cgroup.kill`, a seccomp filter in both Linux profiles, network for approved hosts only through a per-run host proxy (listener opened by the host inside the job's network namespace), Cargo online when `index.crates.io` and `static.crates.io` are approved, `ww sandbox setup/status/remove`, `scripts/linux-tree-e2e.py` (also with `--network`). [Setup and boundaries](linux-process-tree.md) · [Design](linux-network-design.md) | Seccomp filter for the browser launch (follow-up); optional Cargo cache between runs. |
-| macOS | Single-process profile: a supervisor starts one program, Seatbelt forbids `fork`/`posix_spawn`. | Own tree profile (section 3). |
+| macOS | Default: single-process profile (`seatbelt-single-process`): a supervisor starts one program, Seatbelt forbids `fork`/`posix_spawn`. Opt-in tree profile `seatbelt-tree` implemented (section 3): a per-job helper starts the payload behind a fail-closed start gate inside a Seatbelt profile that every descendant inherits; job membership by a Seatbelt fingerprint (`sandbox_check`), teardown by fingerprint scan until two empty scans, `RLIMIT_NPROC` per real user and sampled memory, network for approved hosts only through a dual-stack loopback proxy, output redaction of the proxy token, `ww sandbox setup/status/remove`, `scripts/macos-tree-e2e.py` (also with `--network`). [Setup and boundaries](macos-process-tree.md) · [Design](macos-process-tree-design.md) | The `--network` e2e run (configured in CI, not yet run locally) and the macOS 15 CI results; optional Cargo cache between runs. |
 
 ### Cause of the earlier Windows start failure
 
@@ -26,7 +26,7 @@ The tree profile was previously hard-disabled with `sandbox_unqualified`, becaus
 
 - The CLI runs `cargo test --offline` in a freshly created crate. The tests start a grandchild process, write in the workspace, and must fail when writing outside and when accessing the network. `executed=true`, exit code 0 and the markers of the tests are checked.
 - After the run, everything that was created is removed.
-- Linux has its variant, `scripts/linux-tree-e2e.py`; macOS gets one as soon as its tree profile is in place.
+- Linux has its variant, `scripts/linux-tree-e2e.py`; macOS has `scripts/macos-tree-e2e.py`.
 
 ## 2. Complete Linux based on Bubblewrap
 
@@ -39,9 +39,11 @@ Steps 1-4 are implemented as the opt-in `bubblewrap-tree` profile; see [Linux pr
 
 ## 3. Extend macOS with a standalone tree profile
 
-1. Keep the single-process suite including the fork ban. A separate Seatbelt profile with `(allow process-fork)`; Seatbelt is inherited by all children. In the candidate, check the inheritance of the file, network, FD and Mach IPC boundaries across `fork`, `posix_spawn` and `exec` with the linker, SDK and the test program built in the workspace. [Boundaries and host opt-ins](cross-platform-sandbox.md)
-2. Lifecycle: own process group, supervisor with `killpg` and tracking of detached descendants; process budget via `RLIMIT_NPROC`. There is no equivalent to the Job Object; this limit is documented. [Supervisor](../src/runtime/macos.rs) · [Native counter-checks](../tests/macos_process.rs)
-3. Network only to the local proxy port, analogous to Linux.
+Status: implemented as the opt-in `seatbelt-tree` profile; see [macOS process-tree profile](macos-process-tree.md) and the [design](macos-process-tree-design.md). The single-process suite stays the default. Where the implementation differs from the first plan:
+
+1. (Done) A separate Seatbelt profile with `(allow process-fork)` that all children inherit; the inheritance of the file, network, descriptor and Mach boundaries across `fork`, `posix_spawn` and `exec` is checked with a probe built in the workspace and with a real `cargo test` (linker, SDK, test program). [Boundaries and host opt-ins](cross-platform-sandbox.md)
+2. (Done, different from the plan) Lifecycle: a per-job helper binary (`ww-macos-tree-supervisor`) owns the job; job membership is a Seatbelt fingerprint (`sandbox_check` against two host-only files), and teardown is `killpg` in the helper followed by a fingerprint scan until two consecutive scans find nothing, which also reaches detached descendants. The host never calls `killpg` itself. There is no equivalent to the Job Object: the process budget is `RLIMIT_NPROC`, which macOS charges to the real user, so it is **per user, not per job** (a documented deviation from the Linux and Windows per-job budgets), and memory is sampled (`phys_footprint` every 250 ms), not kernel-enforced.
+3. (Done) Network only to the local proxy port, analogous to Linux: a per-run host proxy on an ephemeral port bound on both `127.0.0.1` and `[::1]` (Seatbelt cannot express IPv4 only), with output redaction of the per-run token.
 
 ## Acceptance
 

@@ -90,8 +90,17 @@ fn binary_names(windows: bool) -> &'static [&'static str] {
             "ww-windows-runner.exe",
         ]
     } else {
-        &["ww", "werk-worker"]
+        // The macOS process-tree helper is only in the macOS archive; a missing file is skipped.
+        &["ww", "werk-worker", MACOS_TREE_HELPER]
     }
+}
+
+/// The macOS process-tree helper installed next to `ww`.
+const MACOS_TREE_HELPER: &str = "ww-macos-tree-supervisor";
+
+/// Helpers carry no marker text and are only touched together with a verified main binary.
+fn is_helper(name: &str) -> bool {
+    name.contains("windows-") || name == MACOS_TREE_HELPER
 }
 
 /// True when the regular file at `path` contains the werkWorker marker text.
@@ -161,7 +170,7 @@ pub fn plan_binaries(env: &Env, dir: &Path) -> Result<Vec<Binary>> {
             continue;
         }
         guard_repository(&path, env.home.as_deref())?;
-        let helper = name.contains("windows-");
+        let helper = is_helper(name);
         let verified = !helper && is_werkworker_binary(&path);
         main_verified |= verified;
         found.push((path, helper, verified));
@@ -489,6 +498,98 @@ fn schedule_delete(_files: &[PathBuf], _dirs: &[PathBuf]) -> Result<String> {
     ))
 }
 
+/// macOS and Linux: after the data purge the review store goes too (a purge never clears
+/// it). The dry run lists the open findings; while a sandboxed command is running (a locked
+/// run file) nothing is removed and the failure joins the others.
+#[cfg(unix)]
+fn review_store_step(loc: &Locations, dry: bool, failures: &mut Vec<String>) {
+    use werk_worker::runtime::{review_guard::Settings, review_ops, review_render};
+    let Some(dir) = loc.review_store_dir() else {
+        return;
+    };
+    let verb = if dry { "Would remove" } else { "Removed" };
+    match review_ops::remove_store(&Settings::at(&dir), dry) {
+        Ok(removal) => {
+            for leftover in &removal.leftovers {
+                println!(
+                    "{verb} {} (review store folder an interrupted uninstall left)",
+                    leftover.display()
+                );
+            }
+            if !removal.existed {
+                return;
+            }
+            for file in &removal.damaged {
+                println!(
+                    "Damaged review store (no lock file): {}",
+                    review_render::escape_display(file)
+                );
+            }
+            for finding in &removal.findings {
+                match finding.earlier {
+                    // Not at its path with its identity: relative paths, never full ones.
+                    Some(root) => println!(
+                        "Open finding in the earlier folder {} ({}:{}): {}",
+                        review_render::escape_display(&finding.workspace),
+                        root.dev,
+                        root.ino,
+                        review_render::escape_display(&finding.path)
+                    ),
+                    None => println!(
+                        "Open finding {}",
+                        review_render::display_full(&finding.workspace, &finding.path)
+                    ),
+                }
+            }
+            for run in &removal.runs {
+                println!(
+                    "Run file {} ({}{})",
+                    run.name,
+                    run.state,
+                    run.workspace
+                        .as_deref()
+                        .map(|w| format!(" in {}", review_render::escape_display(w)))
+                        .unwrap_or_default()
+                );
+            }
+            for claim in &removal.claims {
+                println!("Claim file {claim}");
+            }
+            for temp in &removal.temps {
+                println!(
+                    "Interrupted write {} (removed by the next launch)",
+                    review_render::escape_display(temp)
+                );
+            }
+            for unknown in &removal.unknown {
+                println!(
+                    "Unknown file {} (not a file of the review store)",
+                    review_render::escape_display(unknown)
+                );
+            }
+            for (workspace, count) in &removal.acknowledged {
+                println!(
+                    "Record with only acknowledged keys in {} ({count})",
+                    review_render::escape_display(workspace)
+                );
+            }
+            for (workspace, count) in &removal.kept {
+                println!(
+                    "Record with only owned entries in {} ({count})",
+                    review_render::escape_display(workspace)
+                );
+            }
+            println!("{verb} {} (review store)", dir.display());
+        }
+        Err(error) if dry => println!(
+            "Would not remove {} (review store): {}",
+            dir.display(),
+            error.message
+        ),
+        Err(error) => failures.push(error.message),
+    }
+}
+
 fn confirm(args: &UninstallArgs, plan: &Plan) -> Result<bool> {
     if args.yes || args.dry_run {
         return Ok(true);
@@ -566,6 +667,8 @@ async fn execute(
         if report.entries.is_empty() {
             println!("No stored data found.");
         }
+        #[cfg(unix)]
+        review_store_step(loc, dry, &mut failures);
     } else {
         println!("Stored data kept (--keep-data); `ww data list` shows where it is.");
     }
@@ -759,6 +862,35 @@ mod tests {
         fs::write(lone.join("ww-windows-runner.exe"), b"helper").unwrap();
         let plan = plan_binaries(&env(true, Some(lone.clone()), None), &lone).unwrap();
         assert!(matches!(plan[0].action, BinaryAction::Skip(_)));
+    }
+
+    #[test]
+    fn the_macos_helper_goes_with_the_main_binaries_and_never_alone() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bin = fixture.path().join("bin");
+        fake_binary(&bin.join("ww"));
+        fake_binary(&bin.join("werk-worker"));
+        fs::write(bin.join(MACOS_TREE_HELPER), b"helper").unwrap();
+        let plan = plan_binaries(&env(false, Some(bin.clone()), None), &bin).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert!(
+            plan.iter()
+                .all(|binary| binary.action == BinaryAction::Remove)
+        );
+        assert!(
+            plan.iter()
+                .any(|binary| binary.path.ends_with(MACOS_TREE_HELPER))
+        );
+        // Without a verified main binary the helper is not touched; a missing one is not listed.
+        let lone = fixture.path().join("lone");
+        fs::create_dir_all(&lone).unwrap();
+        fs::write(lone.join(MACOS_TREE_HELPER), b"helper").unwrap();
+        let plan = plan_binaries(&env(false, Some(lone.clone()), None), &lone).unwrap();
+        assert!(matches!(plan[0].action, BinaryAction::Skip(_)));
+        let linux_like = fixture.path().join("linux");
+        fake_binary(&linux_like.join("ww"));
+        let plan = plan_binaries(&env(false, Some(linux_like.clone()), None), &linux_like).unwrap();
+        assert_eq!(plan.len(), 1);
     }
 
     #[test]

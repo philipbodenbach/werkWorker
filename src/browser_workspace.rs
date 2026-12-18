@@ -1,7 +1,7 @@
 //! Static workspace pages served inside the existing browser broker. No host
 //! listener or filesystem mount is exposed to the page; reads use the pinned
 //! native Workspace backend. This does not enable a native browser launcher.
-use crate::{core::*, runtime::Workspace};
+use crate::{core::*, protected_paths, runtime::Workspace};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
@@ -60,7 +60,9 @@ pub(crate) fn file_entry(value: &str) -> Result<Option<Entry>> {
 }
 
 pub(crate) async fn validate(entry: &Entry, workspace: &Workspace) -> Result<String> {
-    Ok(hash(workspace.read(&entry.path, FILE_LIMIT).await?))
+    Ok(hash(
+        crate::protected_paths::read_unprotected(workspace, &entry.path, FILE_LIMIT).await?,
+    ))
 }
 
 pub(crate) fn navigation(value: &str, local: bool) -> Result<String> {
@@ -124,6 +126,10 @@ fn mime(path: &str) -> &'static str {
     }
 }
 
+fn forbidden() -> (u16, Vec<u8>) {
+    (403, b"Protected workspace file".to_vec())
+}
+
 pub(crate) async fn serve(workspace: &Workspace, message: &Value) -> Result<Value> {
     let url = reqwest::Url::parse(message["url"].as_str().unwrap_or(""))
         .map_err(|_| WorkerError::new("invalid_url", "Invalid local URL"))?;
@@ -135,10 +141,21 @@ pub(crate) async fn serve(workspace: &Workspace, message: &Value) -> Result<Valu
         return Ok(json!({"status":405,"headers":[["allow","GET, HEAD"]],"body":""}));
     }
     let path = request_path(&url)?;
-    let (status, bytes) = match workspace.read(&path, FILE_LIMIT).await {
-        Ok(bytes) => (200, bytes),
-        Err(e) if e.code == "not_found" => (404, b"Workspace file not found".to_vec()),
-        Err(e) => return Err(e),
+    // The file tools' read rule (design 19.12): werkWorker state is refused, secrets need an
+    // approval that cannot be asked during a page load, and a file with several names under a
+    // free name may be a protected file under another name.
+    let (status, bytes) = match protected_paths::access_in_workspace(&path, &workspace.path, false)
+    {
+        protected_paths::Access::Refused | protected_paths::Access::OneTime => forbidden(),
+        protected_paths::Access::Free => {
+            let several = protected_paths::several_names_allowed(&path, &workspace.path, false);
+            match workspace.read_with(&path, FILE_LIMIT, several).await {
+                Ok(bytes) => (200, bytes),
+                Err(e) if e.code == "not_found" => (404, b"Workspace file not found".to_vec()),
+                Err(e) if e.code == "protected_path" => forbidden(),
+                Err(e) => return Err(e),
+            }
+        }
     };
     Ok(json!({"status":status,"headers":[
         ["content-type",if status == 200 { mime(&path) } else { "text/plain" }],
@@ -225,5 +242,89 @@ mod tests {
             std::fs::read_to_string(dir.path().join("Grüße 100%.html")).unwrap(),
             "<title>Local</title>"
         );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod protected_tests {
+    use super::*;
+
+    async fn status(workspace: &Workspace, path: &str) -> Value {
+        serve(
+            workspace,
+            &json!({"url":format!("{ORIGIN}/{path}"),"method":"GET"}),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn protected_names_answer_403_and_free_names_are_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".env"), "KEY=1").unwrap();
+        std::fs::create_dir_all(root.join(".werkworker")).unwrap();
+        std::fs::write(root.join(".werkworker/x"), "state").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(root.join("page.html"), "<p>").unwrap();
+        std::fs::hard_link(root.join(".env"), root.join("innocent.txt")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/a.js"), "a").unwrap();
+        std::fs::hard_link(
+            root.join("node_modules/pkg/a.js"),
+            root.join("node_modules/pkg/b.js"),
+        )
+        .unwrap();
+        let workspace = Workspace::open(root).await.unwrap();
+        for path in [".env", ".werkworker/x", "innocent.txt", ".ENV", "%2eenv"] {
+            let r = status(&workspace, path).await;
+            assert_eq!(r["status"], 403, "{path}");
+            assert!(r["headers"].to_string().contains("text/plain"), "{path}");
+            assert!(r["headers"].to_string().contains("nosniff"), "{path}");
+            assert_eq!(
+                STANDARD.decode(r["body"].as_str().unwrap()).unwrap(),
+                b"Protected workspace file"
+            );
+        }
+        for path in [
+            ".git/HEAD",
+            "page.html",
+            "node_modules/pkg/b.js",
+            "node_modules/pkg/a.js",
+        ] {
+            assert_eq!(status(&workspace, path).await["status"], 200, "{path}");
+        }
+        // HEAD gets the same 403 without a body.
+        let head = serve(
+            &workspace,
+            &json!({"url":format!("{ORIGIN}/.env"),"method":"HEAD"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(head["status"], 403);
+        assert_eq!(head["body"], "");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod protected_validate_tests {
+    use super::*;
+    use crate::protected_paths::read_fixture::*;
+
+    #[tokio::test]
+    async fn validate_refuses_protected_names_and_hashes_free_ones() {
+        let (_dir, workspace) = workspace().await;
+        for path in PROTECTED {
+            let error = validate(&entry(path).unwrap(), &workspace)
+                .await
+                .unwrap_err();
+            assert_refused(&error, path);
+        }
+        for path in FREE {
+            validate(&entry(path).unwrap(), &workspace)
+                .await
+                .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        }
     }
 }

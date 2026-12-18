@@ -1,12 +1,14 @@
 //! Persisted trusted host configuration for the native sandbox:
 //! `%APPDATA%\werkworker\native-sandbox.json` on Windows and
-//! `$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/werkworker/...`) on Linux.
+//! `$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/werkworker/...`) on Linux
+//! and macOS.
 //!
-//! The file selects the Windows process-tree provisioning or the Linux process-tree
-//! toolchain and the process limits when the host did not pass `--native-sandbox-config` /
-//! `--process-limits`. It is host-owned trusted input and is never read from a workspace.
-//! On Linux it is only accepted when it is a plain file (never a symlink) owned by the
-//! current user or root and neither it nor its directory is writable by group or others.
+//! The file selects the Windows process-tree provisioning, the Linux process-tree toolchain or
+//! the macOS process-tree profile and the process limits when the host did not pass
+//! `--native-sandbox-config` / `--process-limits`. It is host-owned trusted input and is never
+//! read from a workspace. On Linux and macOS it is only accepted when it is a plain file
+//! (never a symlink) owned by the current user or root and neither it nor its directory is
+//! writable by group or others.
 //! On Windows it is only accepted when
 //!
 //! - it is an ordinary file (no reparse point),
@@ -16,7 +18,10 @@
 //!
 //! The file is written with a protected DACL (SYSTEM, Administrators, current user).
 use crate::core::{Result, WorkerError};
-use crate::runtime::{LinuxProcessTreeConfig, ProcessLimits, WindowsProcessTreeConfig};
+use crate::runtime::{
+    LinuxProcessTreeConfig, MacosProcessTreeConfig, NativeSandboxConfig, ProcessLimits,
+    WindowsProcessTreeConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -31,15 +36,84 @@ pub struct HostConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linux_process_tree: Option<LinuxProcessTreeConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_process_tree: Option<MacosProcessTreeConfig>,
+    /// The macOS acceptances of `docs/cross-platform-sandbox.md`, same names and meaning as in
+    /// [`NativeSandboxConfig`]. Exactly one copy: these top-level keys (the tree profile
+    /// requires both).
+    #[serde(skip_serializing_if = "is_false")]
+    pub macos_path_based_workspace: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub macos_system_task_access: bool,
+    /// Opt-in read/exec directories of the macOS tree profile (`ww sandbox setup
+    /// --toolchain-dir`). Validated and stored canonical; see `runtime::toolchain_dirs`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub macos_toolchain_dirs: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub process_limits: Option<ProcessLimits>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl HostConfig {
     pub fn is_empty(&self) -> bool {
         self.windows_process_tree.is_none()
             && self.linux_process_tree.is_none()
+            && self.macos_process_tree.is_none()
+            && !self.macos_path_based_workspace
+            && !self.macos_system_task_access
+            && self.macos_toolchain_dirs.is_empty()
             && self.process_limits.is_none()
     }
+
+    /// What the host file contributes to the native sandbox configuration when the host passed
+    /// no `--native-sandbox-config`. The macOS acceptances are copied as saved (design D8).
+    pub fn native_sandbox(&self) -> NativeSandboxConfig {
+        NativeSandboxConfig {
+            windows_process_tree: self.windows_process_tree.clone(),
+            linux_process_tree: self.linux_process_tree.clone(),
+            macos_process_tree: self.macos_process_tree.clone(),
+            macos_path_based_workspace: self.macos_path_based_workspace,
+            macos_system_task_access: self.macos_system_task_access,
+            macos_toolchain_dirs: self.macos_toolchain_dirs.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The saved `process_limits` that apply to a run. On macOS they apply only when the
+    /// process-tree profile is selected (`tree_selected`); single-process runs keep
+    /// `--process-limits` or the built-in defaults, so their descriptor does not change after
+    /// setup (design D12). Everywhere else they apply as saved.
+    pub fn limits_for(&self, tree_selected: bool) -> Option<ProcessLimits> {
+        self.limits_on(cfg!(target_os = "macos"), tree_selected)
+    }
+
+    fn limits_on(&self, macos: bool, tree_selected: bool) -> Option<ProcessLimits> {
+        if macos && !tree_selected {
+            return None;
+        }
+        self.process_limits.clone()
+    }
+}
+
+/// The native configuration and process limits a run uses: what the host passed explicitly
+/// (`--native-sandbox-config`, `--process-limits`) wins; otherwise the host file contributes
+/// ([`HostConfig::native_sandbox`], [`HostConfig::limits_for`] with the tree profile selected
+/// by the resulting native configuration); otherwise the defaults. `main` and the tests use
+/// this one function so they cannot drift apart.
+pub fn sandbox_parts(
+    host: Option<&HostConfig>,
+    native_override: Option<NativeSandboxConfig>,
+    limits_override: Option<ProcessLimits>,
+) -> (NativeSandboxConfig, ProcessLimits) {
+    let native = native_override
+        .or_else(|| host.map(HostConfig::native_sandbox))
+        .unwrap_or_default();
+    let limits = limits_override
+        .or_else(|| host.and_then(|c| c.limits_for(native.macos_process_tree.is_some())))
+        .unwrap_or_default();
+    (native, limits)
 }
 
 /// Workspace recorded in the provisioning manifest (read-only, informational parse).
@@ -111,17 +185,17 @@ fn config_root_from(
 }
 
 /// `%APPDATA%\werkworker\native-sandbox.json` on Windows and
-/// `$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/...`) on Linux;
-/// `None` on macOS and other systems.
+/// `$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/...`) on Linux and
+/// macOS; `None` on other systems.
 pub fn default_path() -> Option<PathBuf> {
-    if !cfg!(any(windows, target_os = "linux")) {
+    if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         return None;
     }
     let root = user_config_root().filter(|root| !root.as_os_str().is_empty())?;
     Some(root.join("werkworker").join("native-sandbox.json"))
 }
 
-/// Load the default file. `Ok(None)` when none exists (or on macOS); an existing file that
+/// Load the default file. `Ok(None)` when none exists (or on an unsupported system); an existing file that
 /// fails any trust check is an error, never silently ignored.
 pub fn load_default() -> Result<Option<HostConfig>> {
     match default_path() {
@@ -130,8 +204,23 @@ pub fn load_default() -> Result<Option<HostConfig>> {
     }
 }
 
-/// Load and verify `path`, then parse it.
+/// Load and verify `path`, then parse it. A non-empty `macos_toolchain_dirs` is validated
+/// (design D31) and replaced by its canonical form; an invalid list makes the whole file
+/// unusable (fail closed).
 pub fn load(path: &Path) -> Result<HostConfig> {
+    let mut config = load_unvalidated(path)?;
+    if !config.macos_toolchain_dirs.is_empty() {
+        config.macos_toolchain_dirs =
+            crate::runtime::toolchain_dirs::validate(&config.macos_toolchain_dirs)
+                .map_err(|error| invalid(format!("{}: {}", path.display(), error.message)))?;
+    }
+    Ok(config)
+}
+
+/// Like [`load`] (trust checks and parsing) but without validating `macos_toolchain_dirs`,
+/// so the removal of a setup still works when a saved directory has vanished or become
+/// invalid. Never used to build a sandbox.
+pub fn load_unvalidated(path: &Path) -> Result<HostConfig> {
     let bytes = read_trusted(path)?;
     serde_json::from_slice(&bytes).map_err(|e| {
         invalid(format!(
@@ -149,10 +238,10 @@ pub fn save(path: &Path, config: &HostConfig) -> Result<()> {
 
 /// Remove the provisioning entry; the file is deleted when nothing else remains.
 pub fn remove_provisioning(path: &Path) -> Result<()> {
-    let mut config = load(path)?;
+    let mut config = load_unvalidated(path)?;
     config.windows_process_tree = None;
     config.process_limits = None;
-    finish_removal(path, config)
+    finish_removal(path, config).map(|_| ())
 }
 
 /// Whether two limit sets are identical (compared by their serialized form).
@@ -164,8 +253,30 @@ pub fn same_limits(a: &ProcessLimits, b: &ProcessLimits) -> bool {
 /// when nothing else remains. Saved `process_limits` are removed only when they are exactly
 /// `written_by_setup` (what `ww sandbox setup` wrote); limits the user chose stay.
 pub fn remove_linux_process_tree(path: &Path, written_by_setup: &ProcessLimits) -> Result<()> {
-    let mut config = load(path)?;
+    let mut config = load_unvalidated(path)?;
     config.linux_process_tree = None;
+    if config
+        .process_limits
+        .as_ref()
+        .is_some_and(|limits| same_limits(limits, written_by_setup))
+    {
+        config.process_limits = None;
+    }
+    finish_removal(path, config).map(|_| ())
+}
+
+/// Remove the macOS process-tree entry and the two acceptances next to it; the file and its
+/// then empty directory are deleted when nothing else remains. The acceptances and the toolchain
+/// directories go with the profile so a removed setup leaves no opt-in behind (the single-process mode then needs them
+/// passed again, which fails closed). Saved `process_limits` are removed only when they are
+/// exactly `written_by_setup`; limits the user chose stay.
+/// Returns whether the file was deleted.
+pub fn remove_macos_process_tree(path: &Path, written_by_setup: &ProcessLimits) -> Result<bool> {
+    let mut config = load_unvalidated(path)?;
+    config.macos_process_tree = None;
+    config.macos_path_based_workspace = false;
+    config.macos_system_task_access = false;
+    config.macos_toolchain_dirs.clear();
     if config
         .process_limits
         .as_ref()
@@ -176,16 +287,18 @@ pub fn remove_linux_process_tree(path: &Path, written_by_setup: &ProcessLimits) 
     finish_removal(path, config)
 }
 
-fn finish_removal(path: &Path, config: HostConfig) -> Result<()> {
+/// `Ok(true)` when the file was deleted, `Ok(false)` when it was rewritten.
+fn finish_removal(path: &Path, config: HostConfig) -> Result<bool> {
     if config.is_empty() {
         std::fs::remove_file(path)?;
         if let Some(parent) = path.parent() {
             // Only an empty directory goes away; `config.json` of the TUI keeps it alive.
             let _ = std::fs::remove_dir(parent);
         }
-        Ok(())
+        Ok(true)
     } else {
-        save(path, &config)
+        save(path, &config)?;
+        Ok(false)
     }
 }
 
@@ -911,6 +1024,181 @@ mod unix_tests {
         // Gone.
         std::fs::remove_file(&path).unwrap();
         assert!(load(&path).is_err());
+    }
+
+    fn macos_config() -> HostConfig {
+        HostConfig {
+            macos_process_tree: Some(MacosProcessTreeConfig {
+                toolchain: PathBuf::from("/Users/u/.rustup/toolchains/stable-aarch64-apple-darwin"),
+                developer_dir: PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
+                supervisor: None,
+            }),
+            macos_path_based_workspace: true,
+            macos_system_task_access: true,
+            process_limits: Some(ProcessLimits {
+                processes: 128,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_default_path_sits_next_to_the_settings_file() {
+        let path = default_path().expect("macOS has a default host file");
+        assert!(path.ends_with("werkworker/native-sandbox.json"), "{path:?}");
+    }
+
+    #[test]
+    fn a_saved_macos_profile_round_trips_with_both_acceptances() {
+        let dir = private_dir();
+        let path = dir.path().join("werkworker").join("native-sandbox.json");
+        save(&path, &macos_config()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Exactly one copy of each acceptance: the top-level keys.
+        assert_eq!(
+            text.matches("macos_path_based_workspace").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("macos_system_task_access").count(),
+            1,
+            "{text}"
+        );
+        let loaded = load(&path).unwrap();
+        assert!(loaded.macos_path_based_workspace && loaded.macos_system_task_access);
+        let tree = loaded.macos_process_tree.as_ref().unwrap();
+        assert!(tree.toolchain.ends_with("stable-aarch64-apple-darwin"));
+        assert!(tree.supervisor.is_none());
+        let native = loaded.native_sandbox();
+        assert!(native.macos_process_tree.is_some());
+        assert!(native.macos_path_based_workspace && native.macos_system_task_access);
+        assert!(!loaded.is_empty());
+        // Acceptances alone are content too; absent ones are not written.
+        let only = HostConfig {
+            macos_system_task_access: true,
+            ..Default::default()
+        };
+        assert!(!only.is_empty());
+        assert_eq!(serde_json::to_string(&HostConfig::default()).unwrap(), "{}");
+    }
+
+    #[test]
+    fn macos_entries_refuse_unknown_fields() {
+        let dir = private_dir();
+        let path = dir.path().join("native-sandbox.json");
+        for bad in [
+            r#"{"macos_process_tree":{"toolchain":"/x","developer_dir":"/d","extra":1}}"#,
+            r#"{"macos_process_tree":{"toolchain":"/x"}}"#,
+            r#"{"macos_path_based_workspace":"yes"}"#,
+            r#"{"macos_acceptances":{"macos_system_task_access":true}}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                load(&path).unwrap_err().code,
+                "invalid_sandbox_config",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_limits_apply_on_macos_only_to_the_tree_profile() {
+        let config = macos_config();
+        assert!(config.limits_on(true, false).is_none());
+        assert_eq!(config.limits_on(true, true).unwrap().processes, 128);
+        // Other systems apply them as saved.
+        assert_eq!(config.limits_on(false, false).unwrap().processes, 128);
+        assert_eq!(config.limits_on(false, true).unwrap().processes, 128);
+    }
+
+    #[test]
+    fn removing_the_macos_entry_clears_the_acceptances_and_setup_limits() {
+        let dir = private_dir();
+        let folder = dir.path().join("werkworker");
+        let path = folder.join("native-sandbox.json");
+        let setup_limits = ProcessLimits {
+            processes: 128,
+            ..Default::default()
+        };
+        save(&path, &macos_config()).unwrap();
+        remove_macos_process_tree(&path, &setup_limits).unwrap();
+        assert!(!path.exists() && !folder.exists());
+        // Limits the user chose survive; the profile and the acceptances do not.
+        let mut chosen = macos_config();
+        chosen.process_limits = Some(ProcessLimits {
+            processes: 77,
+            ..Default::default()
+        });
+        save(&path, &chosen).unwrap();
+        remove_macos_process_tree(&path, &setup_limits).unwrap();
+        let kept = load(&path).unwrap();
+        assert!(kept.macos_process_tree.is_none());
+        assert!(!kept.macos_path_based_workspace && !kept.macos_system_task_access);
+        assert_eq!(kept.process_limits.unwrap().processes, 77);
+    }
+
+    #[test]
+    fn toolchain_dirs_are_validated_canonical_and_part_of_the_native_configuration() {
+        let dir = private_dir();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        crate::runtime::toolchain_dirs::allow_root_for_tests(dir.path());
+        let canonical = std::fs::canonicalize(&tools).unwrap();
+        let path = dir.path().join("werkworker").join("native-sandbox.json");
+        let mut config = macos_config();
+        config.macos_toolchain_dirs = vec![tools.join("../tools")];
+        save(&path, &config).unwrap();
+        // Loading stores the canonical path and hands it to the native configuration.
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.macos_toolchain_dirs, vec![canonical.clone()]);
+        assert_eq!(
+            loaded.native_sandbox().macos_toolchain_dirs,
+            vec![canonical]
+        );
+        assert!(!loaded.is_empty());
+        // The key is absent while the list is empty.
+        assert!(
+            !serde_json::to_string(&macos_config())
+                .unwrap()
+                .contains("macos_toolchain_dirs")
+        );
+        // An invalid list fails the whole load, the trusted-config way: closed.
+        for bad in [
+            r#"["relative"]"#,
+            r#"["/"]"#,
+            r#"["/definitely/not/here"]"#,
+            r#"[1]"#,
+        ] {
+            let text = format!(r#"{{"macos_toolchain_dirs":{bad}}}"#);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                load(&path).unwrap_err().code,
+                "invalid_sandbox_config",
+                "{bad}"
+            );
+        }
+        // ... but the removal can still read it, so a vanished directory never locks it in.
+        let setup_limits = ProcessLimits::default();
+        std::fs::write(
+            &path,
+            r#"{"macos_toolchain_dirs":["/definitely/not/here"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_unvalidated(&path).unwrap().macos_toolchain_dirs.len(),
+            1
+        );
+        remove_macos_process_tree(&path, &setup_limits).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 The Linux process-tree profile runs `process.run` and `process.start` commands so that Cargo can start rustc, the linker and the test binary, and those may start further programs, all inside one boundary that bounds the whole tree: a bubblewrap sandbox in a transient systemd user scope with cgroup v2 limits. Its backend id is `bubblewrap-tree`.
 
-The profile is an explicit host choice. Without `linux_process_tree` in the trusted host configuration the default `bubblewrap` profile stays active and keeps its behaviour: no network, no start gate. Its approval descriptor changed once when the seccomp filter was added (new key `seccomp`, see [Seccomp filter](#seccomp-filter)), so the first action after that update asks for approval again; the `bubblewrap-tree` descriptor also changes once (`PROFILE_VERSION` 1 to 2, new keys `start_gate` and `seccomp`). Windows has its own profile: [Windows process-tree provisioning](windows-process-tree-provisioning.md).
+The profile is an explicit host choice. Without `linux_process_tree` in the trusted host configuration the default `bubblewrap` profile stays active and keeps its behaviour: no network, no start gate. Its approval descriptor changed once when the seccomp filter was added (new key `seccomp`, see [Seccomp filter](#seccomp-filter)), so the first action after that update asks for approval again; the `bubblewrap-tree` descriptor also changes once (`PROFILE_VERSION` 1 to 2, new keys `start_gate` and `seccomp`, and to 3 when the read-only `.werkworker` bind was added). Windows has its own profile: [Windows process-tree provisioning](windows-process-tree-provisioning.md).
 
 ## Requirements
 
@@ -40,14 +40,14 @@ You can also select the profile for one run with `--native-sandbox-config <file>
 | Layer | Effect |
 | --- | --- |
 | systemd user scope `ww-job-<random>.scope` | One cgroup per job: `pids.max` = `limits.processes`, `memory.max` = `limits.memory_bytes`, `memory.swap.max` = 0. Counted are tasks, including threads. On systemd 253 or newer the scope also gets `OOMPolicy=continue`, so an OOM kill ends only the killed process (as on older systemd, where scopes have no OOM policy) and the job keeps running until it ends or hits its timeout; if the systemd version cannot be determined, the property is not passed. |
-| Start gate | `systemd-run --scope` executes bubblewrap, which binds a gate script at `/opt/ww-gate` (`--ro-bind-data`) and runs the payload as `/bin/sh /opt/ww-gate <argv...>`. The script is exactly `exec "$@"` and a newline. The host writes it only after it has found the scope, verified its limits and (in a network run) opened the proxy listener; a scope that systemd did not create, or created with other limits, never runs the payload (`sandbox_unavailable`). The gate fails closed: if the host fails, is cancelled or disappears, the pipe closes empty, `/bin/sh` runs an empty script and exits, and the payload never starts. |
+| Start gate | `systemd-run --scope` executes bubblewrap, which binds a gate script at `/opt/ww-gate` (`--ro-bind-data`) and runs the payload as `/bin/sh /opt/ww-gate <argv...>`. The script is exactly `unset PWD; exec "$@"` and a newline (`GATE_SCRIPT`, `src/runtime/linux_tree.rs:34`). The `unset PWD` is there because dash exports `PWD` even from an empty environment, and the descriptor does not list it. A program that does not exist makes the shell exit with its own status (127 with dash). The default Linux profile uses the same gate. The host writes it only after it has found the scope, verified its limits and (in a network run) opened the proxy listener; a scope that systemd did not create, or created with other limits, never runs the payload (`sandbox_unavailable`). The gate fails closed: if the host fails, is cancelled or disappears, the pipe closes empty, `/bin/sh` runs an empty script and exits, and the payload never starts. |
 | bubblewrap | The same namespaces, mounts and environment as the default profile (private `/tmp` and `/run`, `/workspace` bound by descriptor), plus the seccomp filter. No network, unless hosts are approved (see [Network](#network-for-approved-hosts)). |
 | seccomp | One filter in the program loaded with `--seccomp`; see [Seccomp filter](#seccomp-filter). |
 | Mounts | `/usr` read-only, `/etc/alternatives` read-only (so `/usr/bin/cc` resolves), the toolchain read-only at `/opt/toolchain`. `PATH=/opt/toolchain/bin:/usr/bin:/bin`, `CARGO_HOME=/tmp/cargo-home` (private, gone with the job). |
 | Scope description | The unit carries the fixed description `werkWorker job` (`--description`), so the description carries no payload data, host name or token. The process list in `systemctl status` shows command lines: they never contain the token, and werkWorker adds no host names (the payload's own argv is shown as given). |
 | Teardown | On exit, timeout, cancel, input failure or a dropped future, the host writes `1` to `cgroup.kill` and waits for `populated 0` in `cgroup.events` (up to 5 s, else `cleanup_failed`) before the workspace lease is released. If the host disappears, bubblewrap `--die-with-parent` and the PID namespace end the job and systemd removes the empty scope. |
 
-All cgroup management happens in the host, outside the sandbox. The approval descriptor names the backend and carries the SHA-256 of bubblewrap, `systemd-run`, `bin/cargo` and `bin/rustc` and the canonical toolchain path; digests are cached until the file changes.
+All cgroup management happens in the host, outside the sandbox. The approval descriptor (tree profile version 4, `src/runtime/linux_tree.rs:27`) names the backend and carries the SHA-256 of the gate script (`start_gate`, `linux_tree.rs:413`), the policy version of the [protected-path table](security.md#the-protected-path-table) (`protected_paths`), bubblewrap, `systemd-run`, `bin/cargo` and `bin/rustc` and the canonical toolchain path; digests are cached until the file changes.
 
 ### Limits
 
@@ -91,6 +91,26 @@ Cargo is online only when both `index.crates.io:443` and `static.crates.io:443` 
 ### Browser
 
 Browser sessions keep the default profile's isolation. With the process-tree profile selected, the one-shot `browser.check` is refused with `sandbox_unavailable` instead of running with a different boundary.
+
+## Protected paths
+
+The profile enforces the [protected-path table](security.md#the-protected-path-table) with bubblewrap mounts and a check after the run. This section says what the mounts do. The policy, the table and its limits are in [Protected paths](security.md#protected-paths).
+
+**Before the run.** A scan of the workspace lists every protected object that exists (`src/runtime/launch_scan.rs`). The mounts follow the workspace bind (`src/runtime/linux_mounts.rs:1-17`):
+
+- Existing Repository and AutoRun objects (`.git`, `.husky`, `.vscode`, `.github/workflows` and the others in the table) are bound read-only, from a descriptor opened beneath the pinned workspace root. This happens for a writable workspace only; a read-only workspace needs no mount for them.
+- Existing werkWorker state is hidden. A `.werkworker` folder gets an empty read-only tmpfs. Other state objects get `/dev/null` bound over them. This applies to a read-only workspace and below dependency trees too.
+- Existing secret files (`.env*` except the three templates, `*.pem`, `*.key`) get `/dev/null` bound over them, always. They are neither readable nor writable in the sandbox.
+- A link named like state, repository or auto-run data is a pre-run finding (`sandbox_review_required`), listed by `ww sandbox review` (`src/runtime/launch_scan.rs:909-955`). A link with a secret name is not a finding: when its target lies inside the workspace, the target is masked as a secret. A secret name on anything but a file is ignored.
+- At most 1,500 objects and 256 descriptors for binds. More than that is refused with `sandbox_scan_limit` (`linux_mounts.rs:31-34`).
+
+**New objects.** A command can create an object that did not exist at the start, for example `git init` in a subfolder or a new `.vscode`. The mounts cannot cover what does not exist. The check after the run finds the new object, reports it at once and blocks the next start with `sandbox_review_required`. A `.git` that existed at the start stays read-only, so `git commit` fails there. A new secret file is not a finding: it is noted and protected from the next run on.
+
+**Review.** `ww sandbox review` lists the findings with an id each, and `--accept-id <id>` records one as reviewed after you have looked at it. `--accept <path>` also works, for scripts or a path you type; never paste a listed path into a command line. A writable launch is exclusive: while another run of the same, a nested or an enclosing workspace is live, it is refused with `sandbox_busy` (`src/runtime/linux_review.rs:10-14`). If a run's future is dropped, its findings appear at the next launch, not at once (`linux_review.rs:27-30`). The whole flow is in [Post-run check and review](security.md#post-run-check-and-review).
+
+**Environment of the payload.** Git and hook runners get their settings from environment variables only (`GIT_CONFIG_COUNT=4`, `credential.helper` empty, `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `safe.directory=/workspace`, `GIT_OPTIONAL_LOCKS=0`, `HUSKY=0`; `src/runtime/payload_env.rs:10-25`). Where `/bin/sh` is dash (Debian, Ubuntu, CI), the payload environment is exactly the one the descriptor lists. Another `/bin/sh` may add variables of its own, so the environment can differ there.
+
+**Setup failure.** In the default profile, a bubblewrap that exits during its own setup is reported as `sandbox_unavailable` with its message, at most 4 KiB of it and waited for at most 1 s (`src/runtime/linux_init.rs:218-252`, `src/runtime.rs:1897`). The tree profile adds only a short excerpt (512 bytes, 200 ms) of the launcher's message when the gate cannot be opened (`linux_tree.rs:1092-1096`).
 
 ## Remaining boundaries
 

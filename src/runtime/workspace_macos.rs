@@ -234,11 +234,49 @@ impl Opened {
     }
 }
 
-pub(super) fn read(root: &File, path: &str, max: usize) -> Result<Vec<u8>> {
+/// The workspace-relative path of the object `path` really opens (or, for a missing leaf,
+/// of its parent plus the leaf name), as the kernel reports it. Case- and normalization-
+/// insensitive volumes resolve look-alike spellings to the stored name, which is the name
+/// the protected-path matcher must judge. `None` when nothing on disk is reachable.
+pub(super) fn real_relative(root: &File, base: &Path, path: &str) -> Result<Option<String>> {
+    relative_path(path)?;
+    let real = match Opened::open(root, path, false) {
+        Ok(opened) => descriptor_path(&opened.file)?,
+        // Missing, unreadable or otherwise unopenable target: the name of its parent
+        // directory on disk plus the requested leaf still tells which directory it is in.
+        Err(first) => {
+            let path = Path::new(path);
+            let Some(leaf) = path.file_name() else {
+                return Ok(None);
+            };
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            match Opened::open(root, parent.to_str().ok_or_else(denied)?, true) {
+                Ok(opened) => descriptor_path(&opened.file)?.join(leaf),
+                // Nothing on disk to judge when the target itself was simply absent too.
+                Err(second) if first.code == "not_found" && second.code == "not_found" => {
+                    return Ok(None);
+                }
+                Err(_) => return Err(denied()),
+            }
+        }
+    };
+    let relative = real.strip_prefix(base).map_err(|_| denied())?;
+    Ok(Some(relative.to_string_lossy().into_owned()))
+}
+
+/// `several_names_ok` false refuses a regular file whose OPENED descriptor reports more than
+/// one name (design 19.6): another name of it may be a protected file.
+pub(super) fn read(root: &File, path: &str, max: usize, several_names_ok: bool) -> Result<Vec<u8>> {
     let opened = Opened::open(root, path, false)?;
     let metadata = opened.file.metadata()?;
     if !metadata.is_file() || metadata.len() > max as u64 {
         return Err(WorkerError::new("file_limit", "Not a bounded regular file"));
+    }
+    if !several_names_ok && metadata.nlink() > 1 {
+        return Err(crate::protected_paths::several_names_error());
     }
     let mut data = Vec::new();
     (&opened.file).take(max as u64 + 1).read_to_end(&mut data)?;
@@ -291,6 +329,7 @@ pub(super) fn list(root: &File, path: &str, max: usize) -> Result<Vec<String>> {
 
 pub(super) fn discover(
     root: &File,
+    base: &Path,
     path: &str,
     recursive: bool,
     hidden: bool,
@@ -299,6 +338,7 @@ pub(super) fn discover(
     if first.file.metadata()?.is_file() {
         return Ok((vec![path.to_owned()], false));
     }
+    let filter = crate::protected_paths::DiscoveryFilter::new(base);
     let mut pending = vec![(path.to_owned(), 0)];
     let mut files = Vec::new();
     let mut scanned = 0;
@@ -327,6 +367,9 @@ pub(super) fn discover(
             } else {
                 format!("{directory}/{name}")
             };
+            if filter.hides(&child) {
+                continue;
+            }
             if is_file {
                 files.push(child);
             } else if recursive && is_dir {
@@ -354,7 +397,9 @@ pub(super) fn write(root: &File, path: &str, bytes: &[u8], expected: Option<&str
         .and_then(|n| n.to_str())
         .ok_or_else(denied)?;
     let directory = Opened::open(root, parent.to_str().ok_or_else(denied)?, true)?;
-    let existing = read(&directory.file, name, 1_048_576);
+    // Replacing a file with several names is fine: the rename below gives the name a new file
+    // and never writes through the other names, so the old content is only compared, not shown.
+    let existing = read(&directory.file, name, 1_048_576, true);
     match (expected, existing) {
         (Some(expected), Ok(bytes)) if hash(&bytes) == expected => {}
         (None, Err(error)) if error.code == "not_found" => {}

@@ -1085,3 +1085,674 @@ async fn attached_folders_are_a_listed_kind_that_only_detach_can_remove() {
         "{list}"
     );
 }
+
+#[tokio::test]
+async fn werk_tmp_leftovers_in_known_workspaces_are_listed_dry_run_checked_and_purged() {
+    let fx = Fx::new();
+    let (live, _) = populate(&fx).await;
+    let uuid = "123e4567-e89b-42d3-a456-426614174000";
+    let sub = live.workspace.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let old_leftover = sub.join(format!(".werk-{uuid}.tmp"));
+    let recent = live
+        .workspace
+        .join(".werk-223e4567-e89b-42d3-a456-426614174000.tmp");
+    let decoys = [
+        live.workspace.join(".werk-notauuid.tmp"),
+        live.workspace.join(format!(".werk-{uuid}.txt")),
+        live.workspace.join(format!("werk-{uuid}.tmp")),
+    ];
+    fx.write(&old_leftover, "half");
+    old(&old_leftover);
+    fx.write(&recent, "half");
+    for decoy in &decoys {
+        fx.write(decoy, "mine");
+        old(decoy);
+    }
+    let stray = fx.kind("stray");
+    let entries = stray["entries"].as_array().unwrap();
+    let find_entry = |path: &Path| {
+        entries
+            .iter()
+            .find(|e| Path::new(e["path"].as_str().unwrap()).ends_with(path.file_name().unwrap()))
+    };
+    let listed = find_entry(&old_leftover).expect("old leftover listed");
+    assert!(listed["protected"].is_null(), "{listed}");
+    assert!(
+        listed["detail"].as_str().unwrap().contains("download"),
+        "{listed}"
+    );
+    // A leftover younger than the grace period may still be a running write.
+    assert!(find_entry(&recent).unwrap()["protected"].is_string());
+    for decoy in &decoys {
+        assert!(find_entry(decoy).is_none(), "{decoy:?} is not ours");
+    }
+    // Dry run first.
+    let dry = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "stray",
+        "--all",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry["removed"].as_array().unwrap().len(), 0);
+    assert!(old_leftover.exists());
+    fx.json(&["data", "purge", "--kind", "stray", "--all", "--json"]);
+    assert!(!old_leftover.exists());
+    assert!(recent.exists(), "a recent leftover stays");
+    assert!(decoys.iter().all(|d| d.exists()), "user files stay");
+}
+
+#[tokio::test]
+async fn the_workspace_walk_for_werk_tmp_leftovers_runs_only_for_the_stray_kind() {
+    let uuid = "123e4567-e89b-42d3-a456-426614174000";
+    let leftover_of = |live: &Stored| {
+        let path = live.workspace.join(format!(".werk-{uuid}.tmp"));
+        fs::write(&path, "half").unwrap();
+        old(&path);
+        path
+    };
+    let listed = |value: &Value, path: &Path| {
+        value["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|k| k["entries"].as_array().unwrap().iter())
+            .any(|e| Path::new(e["path"].as_str().unwrap()).ends_with(path.file_name().unwrap()))
+    };
+
+    let fx = Fx::new();
+    let (live, _) = populate(&fx).await;
+    let leftover = leftover_of(&live);
+    // The overview never walks the project folders of stored sessions.
+    let all = fx.json(&["data", "list", "--json"]);
+    assert!(!listed(&all, &leftover), "{all}");
+    // Asked for explicitly, the leftover is listed and removed.
+    let stray = fx.json(&["data", "list", "--json", "--kind", "stray"]);
+    assert!(listed(&stray, &leftover), "{stray}");
+    fx.json(&["data", "purge", "--kind", "stray", "--all", "--json"]);
+    assert!(!leftover.exists());
+
+    // `purge --kind all` (what `ww uninstall` runs) leaves project folders alone.
+    let fx = Fx::new();
+    let (live, _) = populate(&fx).await;
+    let leftover = leftover_of(&live);
+    // Dry runs come first: the real purge deletes the store, and with it the session
+    // facts the walk would start from, so only a dry run can prove the walk stays off.
+    let name = leftover.file_name().unwrap().to_str().unwrap().to_owned();
+    let dry = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "all",
+        "--all",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        !dry["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"].as_str().unwrap().ends_with(&name)),
+        "{dry}"
+    );
+    assert!(!dry["entries"].as_array().unwrap().is_empty(), "{dry}");
+    let preview = String::from_utf8(fx.output(&["uninstall", "--dry-run"]).stdout).unwrap();
+    assert!(!preview.contains(&name), "{preview}");
+    assert!(preview.contains("Would remove"), "{preview}");
+    fx.json(&["data", "purge", "--kind", "all", "--all", "--json"]);
+    assert!(
+        leftover.exists(),
+        "purge of all kinds must not enter projects"
+    );
+}
+
+#[tokio::test]
+async fn the_overview_notes_the_workspace_search_only_when_stray_files_are_reported() {
+    // A clean system: no stray report, so no note.
+    let fx = Fx::new();
+    let clean = fx.json(&["data", "list", "--json"]);
+    let stray = clean["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["kind"] == "stray")
+        .unwrap();
+    assert!(stray["note"].is_null(), "{stray}");
+
+    // A settings leftover is reported: the overview says the workspaces were not searched.
+    let fx = Fx::new();
+    populate(&fx).await;
+    let overview = fx.json(&["data", "list", "--json"]);
+    let stray = overview["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["kind"] == "stray")
+        .unwrap();
+    assert!(
+        stray["note"]
+            .as_str()
+            .unwrap()
+            .contains("Only the settings folder was checked"),
+        "{stray}"
+    );
+    // Asked for by name, the workspaces are searched and the note does not apply.
+    assert!(fx.kind("stray")["note"].is_null());
+
+    // An unreadable store is reported on the stray report that depends on it.
+    fs::write(fx.db(), "not a database").unwrap();
+    let note = fx.kind("stray")["note"].as_str().unwrap().to_owned();
+    assert!(note.contains("Sessions could not be read"), "{note}");
+}
+
+/// The review store of the fixture (macOS and Linux): one workspace with a finding, one with an
+/// interrupted run (an orphan run file) and, with `live`, one with a run that is still open.
+#[cfg(unix)]
+struct ReviewFixture {
+    store: PathBuf,
+    finding: PathBuf,
+    orphan: PathBuf,
+    live: PathBuf,
+    guard: Option<werk_worker::runtime::review_guard::RunGuard>,
+}
+
+#[cfg(unix)]
+impl ReviewFixture {
+    fn new(fx: &Fx, live: bool) -> Self {
+        use std::os::fd::AsFd;
+        use werk_worker::runtime::review_guard::{Settings, begin_blocking};
+        let store = fx.p("state/werk-worker/sandbox-review");
+        let mut settings = Settings::at(&store);
+        settings.hard_dirs = Some(Vec::new());
+        let base = fs::canonicalize(fx.p("work")).unwrap();
+        let dir = |name: &str| {
+            let path = base.join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let run = |path: &Path| {
+            let handle = fs::File::open(path).unwrap();
+            begin_blocking(&settings, handle.as_fd(), path, true, false)
+                .unwrap()
+                .1
+        };
+        let finding = dir("ws-finding");
+        let guard = run(&finding);
+        fs::create_dir(finding.join(".vscode")).unwrap();
+        guard.finish_blocking();
+        let orphan = dir("ws-orphan");
+        drop(run(&orphan));
+        let live_dir = dir("ws-live");
+        let guard = live.then(|| run(&live_dir));
+        Self {
+            store,
+            finding,
+            orphan,
+            live: live_dir,
+            guard,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn review_findings_lists_the_store_on_macos_and_linux() {
+    let fx = Fx::new();
+    assert_eq!(fx.kind("review-findings")["state"], "absent");
+    let review = ReviewFixture::new(&fx, true);
+    let report = fx.kind("review-findings");
+    assert_eq!(report["path"], review.store.to_str().unwrap(), "{report}");
+    let entries = report["entries"].as_array().unwrap();
+    let by_state =
+        |state: &str| -> Vec<&Value> { entries.iter().filter(|e| e["state"] == state).collect() };
+    let finding = by_state("unreviewed");
+    assert_eq!(finding.len(), 1, "{report}");
+    assert_eq!(
+        finding[0]["path"],
+        review.finding.join(".vscode").to_str().unwrap()
+    );
+    let detail = finding[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("blocks further runs") && detail.contains("0 owned"),
+        "{detail}"
+    );
+    assert!(finding[0]["protected"].is_string());
+    let orphan = by_state("orphan run");
+    assert_eq!(orphan.len(), 1, "{report}");
+    assert!(
+        orphan[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains(review.orphan.to_str().unwrap())
+    );
+    let live = by_state("live run");
+    assert_eq!(live.len(), 1, "{report}");
+    assert!(
+        live[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains(review.live.to_str().unwrap())
+    );
+    assert_eq!(entries.len(), 3, "{report}");
+    drop(review.guard);
+}
+
+/// Stores in the review store of the fixture: a workspace that holds owned entries and no
+/// finding (a secret file the sandbox made inside a dependency tree), a workspace whose record
+/// file is damaged afterwards, and a workspace with an interrupted run (a pending check).
+#[cfg(unix)]
+struct StoredOnlyFixture {
+    store: PathBuf,
+    kept: PathBuf,
+    damaged: PathBuf,
+    pending: PathBuf,
+}
+
+#[cfg(unix)]
+impl StoredOnlyFixture {
+    fn new(fx: &Fx) -> Self {
+        use std::os::fd::AsFd;
+        use werk_worker::runtime::review_guard::{Settings, begin_blocking};
+        let store = fx.p("state/werk-worker/sandbox-review");
+        let mut settings = Settings::at(&store);
+        settings.hard_dirs = Some(Vec::new());
+        let base = fs::canonicalize(fx.p("work")).unwrap();
+        let dir = |name: &str| {
+            let path = base.join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let run = |path: &Path| {
+            let handle = fs::File::open(path).unwrap();
+            begin_blocking(&settings, handle.as_fd(), path, true, false)
+                .unwrap()
+                .1
+        };
+        let kept = dir("ws-kept");
+        let guard = run(&kept);
+        fs::create_dir_all(kept.join("node_modules/p")).unwrap();
+        fs::write(kept.join("node_modules/p/.env"), "x").unwrap();
+        guard.finish_blocking();
+        let damaged = dir("ws-damaged");
+        let guard = run(&damaged);
+        fs::create_dir(damaged.join(".vscode")).unwrap();
+        guard.finish_blocking();
+        let pending = dir("ws-pending");
+        drop(run(&pending));
+        Self {
+            store,
+            kept,
+            damaged,
+            pending,
+        }
+    }
+
+    /// The record files (not run files, not the lock) of the store.
+    fn record_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = fs::read_dir(&self.store)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.ends_with(".json") && !name.contains(".run-")
+            })
+            .collect();
+        files.sort();
+        files
+    }
+}
+
+/// The last 12 hex characters after `id ` of a detail text.
+#[cfg(unix)]
+fn id_in(detail: &str) -> String {
+    let at = detail.rfind("id ").unwrap_or_else(|| panic!("{detail}")) + 3;
+    detail[at..]
+        .chars()
+        .take_while(char::is_ascii_hexdigit)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn review_findings_lists_kept_records_unreadable_records_and_pending_checks() {
+    let fx = Fx::new();
+    let stored = StoredOnlyFixture::new(&fx);
+    // Damage the record of the workspace with the finding.
+    let records = stored.record_files();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let damaged_record = records
+        .iter()
+        .find(|p| fs::read_to_string(p).unwrap().contains(".vscode"))
+        .unwrap()
+        .clone();
+    fs::write(&damaged_record, "damaged").unwrap();
+    let kept_record = records.iter().find(|p| **p != damaged_record).unwrap();
+    let report = fx.kind("review-findings");
+    let entries = report["entries"].as_array().unwrap();
+    let by_state =
+        |state: &str| -> Vec<&Value> { entries.iter().filter(|e| e["state"] == state).collect() };
+    // A record with owned entries and no finding is stored data: listed as kept, with the count.
+    let kept = by_state("kept");
+    assert_eq!(kept.len(), 1, "{report}");
+    assert_eq!(kept[0]["path"], kept_record.to_str().unwrap(), "{report}");
+    let detail = kept[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(stored.kept.to_str().unwrap()) && detail.contains("1 owned record"),
+        "{detail}"
+    );
+    assert!(kept[0]["protected"].is_string());
+    // An unreadable record is its own item (the record file) with the id that accepts it.
+    let unreadable = by_state("unreadable record");
+    assert_eq!(unreadable.len(), 1, "{report}");
+    assert_eq!(
+        unreadable[0]["path"],
+        damaged_record.to_str().unwrap(),
+        "{report}"
+    );
+    let detail = unreadable[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("--accept-id"), "{detail}");
+    assert_eq!(id_in(detail).len(), 12, "{detail}");
+    // A pending check has its id and state.
+    let pending = by_state("orphan run");
+    assert_eq!(pending.len(), 1, "{report}");
+    let detail = pending[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(stored.pending.to_str().unwrap()),
+        "{detail}"
+    );
+    let run_name = Path::new(pending[0]["path"].as_str().unwrap())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        id_in(detail),
+        werk_worker::runtime::review_ops::pending_id(&run_name),
+        "{detail}"
+    );
+    assert!(
+        by_state("unreviewed").is_empty(),
+        "an unreadable record is not listed as a finding: {report}"
+    );
+    assert_eq!(entries.len(), 3, "{report}");
+    let _ = &stored.damaged;
+}
+
+#[cfg(unix)]
+#[test]
+fn review_findings_lists_interrupted_writes_unknown_names_and_earlier_folders() {
+    let fx = Fx::new();
+    let stored = StoredOnlyFixture::new(&fx);
+    // An interrupted write and a name that is not the store's.
+    let record = stored.record_files()[0].clone();
+    let key = record
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .replace(".json", "");
+    fs::write(stored.store.join(format!("{key}.tmp-abc123")), "x").unwrap();
+    fs::write(stored.store.join("notes.txt"), "x").unwrap();
+    // Two folders that are not at their paths any more: one with a finding, one with a pending
+    // check.
+    fs::rename(&stored.damaged, stored.damaged.with_extension("old")).unwrap();
+    fs::rename(&stored.pending, stored.pending.with_extension("old")).unwrap();
+    let report = fx.kind("review-findings");
+    let entries = report["entries"].as_array().unwrap();
+    let by_state =
+        |state: &str| -> Vec<&Value> { entries.iter().filter(|e| e["state"] == state).collect() };
+    let temp = by_state("interrupted write");
+    assert_eq!(temp.len(), 1, "{report}");
+    assert!(
+        temp[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted write; removed by the next launch"),
+        "{report}"
+    );
+    assert_eq!(by_state("unknown file").len(), 1, "{report}");
+    let earlier = by_state("earlier folder");
+    assert_eq!(earlier.len(), 1, "{report}");
+    let hint = earlier[0]["protected"].as_str().unwrap();
+    assert!(hint.contains("--accept-id"), "{hint}");
+    assert!(!hint.contains("--accept <path>"), "{hint}");
+    let pending = by_state("orphan run");
+    assert_eq!(pending.len(), 1, "{report}");
+    assert!(
+        pending[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("earlier folder at"),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_finding_is_listed_with_the_id_that_ww_sandbox_review_accepts() {
+    let fx = Fx::new();
+    let review = ReviewFixture::new(&fx, false);
+    let report = fx.kind("review-findings");
+    let entries = report["entries"].as_array().unwrap();
+    let finding = entries.iter().find(|e| e["state"] == "unreviewed").unwrap();
+    let id = id_in(finding["detail"].as_str().unwrap());
+    assert_eq!(id.len(), 12, "{finding}");
+    // The two ways to accept exclude each other.
+    let both = fx.output(&["sandbox", "review", "--accept", "/x", "--accept-id", &id]);
+    assert!(!both.status.success());
+    let output = fx.output(&["sandbox", "review", "--accept-id", &id]);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Reviewed 1 finding"), "{text}");
+    assert!(
+        fx.kind("review-findings")["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["state"] != "unreviewed")
+    );
+    let _ = &review.store;
+}
+
+#[cfg(unix)]
+#[test]
+fn review_accept_takes_the_path_as_listed_or_relative_to_the_current_folder() {
+    let fx = Fx::new();
+    let review = ReviewFixture::new(&fx, false);
+    // The command runs in `work`, where the fixture workspaces are.
+    let output = fx.output(&["sandbox", "review", "--accept", "ws-finding/.vscode"]);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Reviewed 1 finding"), "{text}");
+    let again = fx.output(&["sandbox", "review", "--accept", "ws-finding/.vscode"]);
+    assert!(!again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("review_not_found"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    let _ = &review.store;
+}
+
+#[cfg(unix)]
+#[test]
+fn purge_never_clears_the_review_store() {
+    let fx = Fx::new();
+    let review = ReviewFixture::new(&fx, false);
+    let before = fs::read_dir(&review.store).unwrap().count();
+    let output = fx.output(&["data", "purge", "--kind", "review-findings", "--all"]);
+    let text = String::from_utf8_lossy(&output.stderr).into_owned()
+        + &String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("ww sandbox review"), "{text}");
+    let report = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "all",
+        "--all",
+        "--include-config",
+        "--json",
+    ]);
+    assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
+    assert_eq!(fs::read_dir(&review.store).unwrap().count(), before);
+    assert_eq!(fx.kind("review-findings")["items"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_dry_run_lists_findings_and_the_real_run_removes_the_store() {
+    let fx = Fx::new();
+    let review = ReviewFixture::new(&fx, false);
+    let preview = String::from_utf8(fx.output(&["uninstall", "--dry-run"]).stdout).unwrap();
+    let finding = review.finding.join(".vscode");
+    assert!(
+        preview.contains(&format!("Open finding {}", finding.display())),
+        "{preview}"
+    );
+    assert!(
+        preview.contains(&format!(
+            "Would remove {} (review store)",
+            review.store.display()
+        )),
+        "{preview}"
+    );
+    assert!(review.store.exists(), "a dry run changes nothing");
+    let output = fx.output(&["uninstall", "--yes"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!review.store.exists());
+    // `ww sandbox remove` is not part of it; a second uninstall finds no store.
+    let again = String::from_utf8(fx.output(&["uninstall", "--dry-run"]).stdout).unwrap();
+    assert!(!again.contains("review store"), "{again}");
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_keeps_the_store_while_a_run_is_live() {
+    let fx = Fx::new();
+    let review = ReviewFixture::new(&fx, true);
+    let error = fx.failure(&["uninstall", "--yes"]);
+    assert!(
+        error.contains("uninstall_failed") && error.contains(review.live.to_str().unwrap()),
+        "{error}"
+    );
+    assert!(review.store.exists());
+    assert_eq!(fx.kind("review-findings")["items"], 3, "findings kept");
+    drop(review.guard);
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_removes_a_store_that_holds_kept_records_and_pending_checks() {
+    let fx = Fx::new();
+    let stored = StoredOnlyFixture::new(&fx);
+    let records = stored.record_files();
+    assert_eq!(records.len(), 2, "{records:?}");
+    // Damage one record: an unreadable record does not keep the store either.
+    fs::write(&records[0], "damaged").unwrap();
+    let preview = String::from_utf8(fx.output(&["uninstall", "--dry-run"]).stdout).unwrap();
+    assert!(
+        preview.contains(&format!(
+            "Would remove {} (review store)",
+            stored.store.display()
+        )),
+        "{preview}"
+    );
+    assert!(stored.store.exists(), "a dry run changes nothing");
+    let output = fx.output(&["uninstall", "--yes"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stored.store.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_data_keeps_the_review_store() {
+    let fx = Fx::new();
+    let review = ReviewFixture::new(&fx, false);
+    let output = fx.output(&["uninstall", "--yes", "--keep-data"]);
+    assert!(output.status.success());
+    assert!(review.store.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn review_findings_lists_a_store_without_a_lock_file_and_uninstall_removes_it() {
+    let fx = Fx::new();
+    let review = ReviewFixture::new(&fx, false);
+    fs::remove_file(review.store.join(".lock")).unwrap();
+    let report = fx.kind("review-findings");
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{report}");
+    assert_eq!(entries[0]["state"], "damaged review store (no lock file)");
+    let detail = entries[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(".json") && detail.contains("ww sandbox review"),
+        "{detail}"
+    );
+    let preview = String::from_utf8(fx.output(&["uninstall", "--dry-run"]).stdout).unwrap();
+    assert!(
+        preview.contains("Damaged review store (no lock file): "),
+        "{preview}"
+    );
+    assert!(review.store.exists());
+    let output = fx.output(&["uninstall", "--yes"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!review.store.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn review_findings_labels_an_earlier_folder_and_lists_leftover_folders() {
+    let fx = Fx::new();
+    let review = ReviewFixture::new(&fx, false);
+    // The folder with the finding is moved away and a new one takes its place.
+    let moved = review.finding.with_file_name("ws-finding-old");
+    fs::rename(&review.finding, &moved).unwrap();
+    fs::create_dir(&review.finding).unwrap();
+    let leftover = review.store.with_file_name(".sandbox-review.removing-abc");
+    fs::create_dir(&leftover).unwrap();
+    let report = fx.kind("review-findings");
+    let entries = report["entries"].as_array().unwrap();
+    let earlier = entries
+        .iter()
+        .find(|e| e["state"] == "earlier folder")
+        .expect("earlier");
+    let path = earlier["path"].as_str().unwrap();
+    assert!(
+        path.ends_with(".vscode") && !path.starts_with('/'),
+        "{path}"
+    );
+    assert!(
+        earlier["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not at that path with its identity"),
+        "{earlier}"
+    );
+    assert!(entries.iter().any(|e| e["state"] == "leftover"), "{report}");
+    let preview = String::from_utf8(fx.output(&["uninstall", "--dry-run"]).stdout).unwrap();
+    assert!(
+        preview.contains("Open finding in the earlier folder "),
+        "{preview}"
+    );
+    assert!(preview.contains("Would remove "), "{preview}");
+    let output = fx.output(&["uninstall", "--yes"]);
+    assert!(output.status.success());
+    assert!(!leftover.exists() && !review.store.exists());
+}

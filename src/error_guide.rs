@@ -98,8 +98,7 @@ const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `
 #[cfg(target_os = "linux")]
 const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Linux the process-tree profile needs bubblewrap and a systemd user session (see the doc); `ww sandbox setup --toolchain <dir>` selects it. Or choose a profile that does not need process tools.";
 #[cfg(not(any(windows, target_os = "linux")))]
-const SANDBOX_NEXT: &str =
-    "Run `ww sandbox doctor` for details, or choose a profile that does not need process tools.";
+const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. `ww sandbox setup` sets up the process-tree sandbox on macOS (see the doc); or choose a profile that does not need process tools.";
 #[cfg(windows)]
 const SANDBOX_DOC: &str = WIN_DOC;
 #[cfg(target_os = "linux")]
@@ -129,7 +128,7 @@ static CATALOG: &[Group] = &[
         "The Rust toolchain, the Visual Studio C++ tools or the Windows SDK needed to set up the process sandbox were not found.",
         "Install what the message names, then run `ww sandbox setup` again.", WIN_DOC),
     g!(["sandbox_setup_unsupported"], C::SetupRequired, "Guided sandbox setup not available here",
-        "The guided process sandbox setup currently exists only for Windows.",
+        "This sandbox step is not available on this system: `ww sandbox setup`, `remove`, `status` and `review` exist on Windows, Linux and macOS; `attach`, `detach` and `fetch` exist only on Windows.",
         "Use the sandbox mode that fits this system; see `ww sandbox doctor`.", WIN_DOC),
     g!(["sandbox_already_provisioned"], C::SetupRequired, "Sandbox already set up",
         "A process sandbox is already recorded for this user.",
@@ -237,31 +236,49 @@ static CATALOG: &[Group] = &[
         "Run `ww sandbox list` to see the state. An interrupted attach (journal pending) is completed by `ww sandbox attach <folder>`; a folder whose permissions or journal changed, or one attached by an older version, needs `ww sandbox detach <folder>` and then `ww sandbox attach <folder>` again.", WIN_DOC),
     g!(["attach_metadata_unsafe"], C::SetupRequired, "Repository metadata needs review",
         "Repository or editor metadata in the attached folder (a .git, .husky, .vscode, .werkworker or .github/workflows object, or a folder git would open as a repository) could not be protected against the sandbox: it is a link, owned by someone other than you, Administrators, SYSTEM or the sandbox, cannot be read, leads outside the folder, or holds objects that could not be protected (for example ones the sandbox wrote). The run was not started, and `ww sandbox review` lists the object.",
-        "Run `ww sandbox review` and look at the object. Delete it if you did not create it. If it is yours, run `ww sandbox review --accept <path>`: that retries the protection and, if something is still in the way, names it and what to do: delete what the sandbox wrote (never take ownership of it); for objects of another owner delete them or take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed.", WIN_DOC),
+        "Run `ww sandbox review` and look at the object. Delete it if you did not create it. If it is yours, run `ww sandbox review --accept-id <id>` (the id the listing shows; never paste a listed path into a command line): that retries the protection and, if something is still in the way, names it and what to do: delete what the sandbox wrote, or, if deleting is refused, move it (or the folder that holds it) out of the project folder to a folder of yours on the same drive with `move \"<path>\" \"<that folder>\"` (that needs no ownership; never take ownership of it or of anything inside it, and never use its content); for objects of another owner delete them or take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed.", WIN_DOC),
+    g!(["attach_sandbox_object"], C::SetupRequired, "Attach refused: protected configuration needs attention",
+        "Before an attach changes anything, werkWorker checks the protected configuration of the folder (a .git, .husky, .vscode, .werkworker, .github/workflows, .npmrc or .cargo/config.toml object and the like). The check found an object the sandbox account wrote (it could change it again at any time, and your editor or tools would run what it contains), a link inside such a folder (it can point anywhere), or an object it cannot read. Nothing was attached or recorded, and `ww sandbox review` lists nothing.",
+        "The message names the first object and how many more there are. Delete it (`del \"<path>\"` for a file, `rmdir /s /q \"<path>\"` for a folder). If deleting is refused, move it, or the folder that holds it, out of the project folder to a folder of yours on the same drive (`move \"<path>\" \"<that folder>\"`): that needs no ownership. Never take ownership of it or of anything inside it (links inside it can point anywhere else), and never use its content. For a link, remove only the link, as the message says (`rmdir \"<path>\"` for a folder link, `del \"<path>\"` for a file link, in Command Prompt; never `rmdir /s`, `del` on a folder link, or PowerShell `Remove-Item` on a link, because these can delete what the link points to). For an object that cannot be read, fix its permissions or delete it. Then run `ww sandbox attach <folder>` again.", WIN_DOC),
     g!(["attach_scan_limit"], C::SetupRequired, "Folder too large to verify",
         "Before every run in an attached folder werkWorker checks it for repository metadata created since the attach (a cloned repository, a new .vscode folder). This folder has more than 1,000,000 entries (or the check took too long), and an unchecked folder is not used. Build output the sandbox made (a `target` folder) is the usual cause.",
         "Delete what you do not need (the message names the largest folder), or detach it with `ww sandbox detach <folder>` and attach a smaller project folder.", WIN_DOC),
     g!(["attach_findings_pending"], C::SetupRequired, "Sandbox-made repository metadata needs review",
         "A run in an attached folder of this sandbox (a run anywhere can write into every attached folder) created repository or editor configuration (a .git file or folder, a bare repository, a link named .git or .vscode) that your own git or editor could run, or a launch found such metadata and could not protect it. Further runs are blocked until you have looked at it.",
-        "Run `ww sandbox review` to list it, inspect or delete the objects, then `ww sandbox review --accept <path>` for each one you keep (accepting protects it, or names what is still in the way).", WIN_DOC),
+        "Run `ww sandbox review` to list it, inspect or delete the objects, then `ww sandbox review --accept-id <id>` for each one you keep (the id the listing shows; accepting protects it, or names what is still in the way).", WIN_DOC),
     g!(["attach_baseline_large"], C::SetupRequired, "Too many repository-like objects to record",
         "Before a run in an attached folder werkWorker records every repository-like object it sees (including git dependencies inside node_modules) so it can tell afterwards what the run created. This folder has more than fit the record.",
         "Remove the repository-like folders you do not need (for example git dependencies in node_modules), or detach the folder with `ww sandbox detach <folder>`.", WIN_DOC),
     g!(["review_not_found"], C::InvalidInput, "Nothing to review there",
-        "The path is not one of the unreviewed findings of an attached folder.",
-        "Run `ww sandbox review` and pass one of the listed paths to --accept.", WIN_DOC),
+        "The path or id is not one of the unreviewed findings of an attached folder.",
+        "Run `ww sandbox review` and pass the id of one of the listed findings to `--accept-id`, or a listed path to `--accept`.", WIN_DOC),
     g!(["review_unresolved"], C::SetupRequired, "Finding cannot be accepted yet",
         "Accepting retries the protection the launch check applies, and something is still in the way: a link, an object owned by another account, a folder that still looks like a git repository, or a commondir that leads somewhere unchecked. The next run would only be refused again, so the finding was kept.",
-        "Read the message: it names what is in the way and what to do. Objects owned by the sandbox account, or whose owner cannot be read, count as written by the sandbox: delete them, never take ownership of them (your git would then run what they contain). Objects you own but cannot change: delete them, or give yourself back the right to change their permissions. Objects of Administrators, SYSTEM or another account: delete them; only if you made it yourself (for example from an elevated prompt), take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed. Then run `ww sandbox review --accept <path>` again.", WIN_DOC),
+        "Read the message: it names what is in the way and what to do. On Windows, objects owned by the sandbox account, or whose owner cannot be read, count as written by the sandbox: delete them; if deleting is refused, move them (or the folder that holds them) out of the project folder to a folder of yours on the same drive with `move \"<path>\" \"<that folder>\"`, which needs no ownership. Never take ownership of them or of anything inside them (links inside them can point anywhere else), and never use their content. Objects you own but cannot change: delete them, or give yourself back the right to change their permissions. Objects of Administrators, SYSTEM or another account: delete them; only if you made it yourself (for example from an elevated prompt), take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed. Then run `ww sandbox review --accept-id <id>` again. On macOS and Linux the finding comes back at the next launch while its cause is there: a link named like metadata (delete the link), a multi-link file (delete the other name), or a `.git` file or `commondir` that cannot be followed (fix or delete it); the message says which.", WIN_DOC),
     g!(["review_ambiguous"], C::InvalidInput, "Several findings match that path",
-        "The path matches more than one unreviewed finding as `ww sandbox review` printed it: their names differ only in invisible characters shown as `?`. Nothing was accepted.",
-        "Delete the objects you do not want (they are sandbox-chosen names), or pass the path with its exact characters.", WIN_DOC),
+        "The path matches more than one unreviewed finding as `ww sandbox review` printed it (on Windows their names differ only in invisible characters shown as `?`; on macOS and Linux the same path is listed for two folders that were at one place). Nothing was accepted.",
+        "On every platform pass one of the ids the listing prints: `ww sandbox review --accept-id <id>`. The sandbox chose these names, so never paste a listed path into a command line.", WIN_DOC),
     g!(["project_untrusted"], C::Workspace, "Project settings not trusted",
         "The .werkworker folder of this project (its API key and endpoint settings) is a link, owned by neither you, Administrators nor SYSTEM, or - in an attached folder - not protected against the sandbox, so it could have been written by a sandboxed program. It was not read.",
-        "Read the message: it names the file or folder and its owner. Owned by the sandbox account: the sandbox wrote it, delete it and set up the project settings again (never take ownership of it, its settings could send your API key elsewhere). Owned by another account: if you did not create it yourself, delete it; only if you made it from another account of yours, give it back to this account (the message shows how). In an attached folder without the protection, detach and attach the project folder again.", WIN_DOC),
+        "Read the message: it names the file or folder and its owner. Owned by the sandbox account: the sandbox wrote it, delete it and set up the project settings again; on Windows, if deleting is refused, move it (or the folder that holds it) out of the project folder to a folder of yours on the same drive with `move \"<path>\" \"<that folder>\"` (never take ownership of it or of anything inside it, and never use its content: its settings could send your API key elsewhere). Owned by another account: if you did not create it yourself, delete it; only if you made it from another account of yours, give it back to this account (the message shows how). In an attached folder without the protection, detach and attach the project folder again. On Linux and macOS the settings are refused while the sandbox review store holds an open finding, an interrupted run or a live writable run for this folder: run `ww sandbox review`, look at what it lists, accept what you keep, and read the settings again once no other werkWorker process runs a sandboxed command there.", WIN_DOC),
     g!(["attach_run_unchecked"], C::SetupRequired, "Last sandbox run not checked yet",
         "The check that runs after every sandbox run in attached folders has not run for the last run (it may have been stopped). A folder attached now would not be covered by that check.",
         "Start any sandbox run once (its first step finishes that check; review what it finds with `ww sandbox review`), reconnect an attached folder that is missing, or detach it with `ww sandbox detach <folder>`; then attach the folder.", WIN_DOC),
+    g!(["sandbox_workspace_holds_ww_state"], C::SetupRequired, "Workspace contains werkWorker's own data",
+        "The folder you use as workspace contains werkWorker's own settings, data, state or session store (for example a home directory used as workspace), or the workspace itself lies inside such a folder (`.werkworker` or werkWorker's own settings, data or state folders). A command could read or change them, so no sandboxed command was started. File tools refuse a workspace that lies inside such a folder and still work where the workspace only contains it.",
+        "Use the project folder as workspace instead of a folder that holds werkWorker's settings and data or lies inside them, or move the store (`--store`) out of the workspace.", SEC),
+    g!(["sandbox_scan_limit"], C::SetupRequired, "Workspace too large to verify",
+        "Before every sandboxed command werkWorker walks the workspace to find the repository metadata, tool configuration and secret files it must protect. This workspace has more than 1,000,000 entries, more than 4,000 protected objects, or folders nested more than 128 levels deep, and an unchecked workspace is not used. Build output (`target`, `node_modules`) and copies of repositories are the usual cause.",
+        "Delete what you do not need, or use a smaller project folder as workspace. Create projects without version control inside the workspace (`cargo new --vcs none`), or clone or run `git init` on the host outside the sandbox. `HUSKY=0` is set by werkWorker for commands.", SEC),
+    g!(["sandbox_scan_unsafe"], C::SetupRequired, "Workspace cannot be verified completely",
+        "The check before a sandboxed command found something it cannot judge safely, so no command was started: another file system below the workspace (a mount point or subvolume), a folder you may search but not list, a folder you own but cannot search, a protected path that is not valid UTF-8 or holds control characters, a folder that changed while it was checked, or a workspace that itself lies inside a protected folder (`.git`, `.github`, `.cargo`, `.vscode`, `.idea`, `.husky`, `.devcontainer`). The message names it.",
+        "Move or rename the named path, fix its permissions (`chmod u+x` on a folder you own, or remove it), open the project folder instead of a protected folder inside it, or leave the mounted folder out of the workspace (use a project folder on one file system); then run the command again.", SEC),
+    g!(["sandbox_review_required"], C::SetupRequired, "Sandbox-made changes need review",
+        "The check after a sandboxed command (the post-run check) found something the sandbox changed or created that your own git or editor could run (repository or editor configuration, a replaced or removed protected file or folder, a link named like such a file), or a check could not be completed. Further sandboxed commands in this workspace are blocked until you have looked at it.",
+        "Run `ww sandbox review` to list the findings, inspect or delete the objects, then `ww sandbox review --accept <path>` for each one you keep.", SEC),
+    g!(["sandbox_review_store_unusable"], C::SetupRequired, "Sandbox review store cannot be used",
+        "The folder where werkWorker keeps the findings of the post-run check (`werk-worker/sandbox-review` in the state directory), or one of its files, cannot be used: it belongs to another user, is a link, cannot be locked (or stays locked by another werkWorker process), or cannot be written. No sandboxed command was started. The message names the path and the reason.",
+        "Fix the owner and permissions of the named path (it must belong to you and must not be a link), stop the other werkWorker process that holds the lock, or move the state directory to a local file system; then run the command again.", SEC),
     g!(["invocation_lock_unusable"], C::SetupRequired, "Sandbox lock cannot be used",
         "The invocation lock of the sandbox (invocation.lock in its provisioning folder) cannot be opened or is not an ordinary file, so werkWorker cannot tell whether a sandbox run is active. Nothing was changed.",
         "Run `ww sandbox doctor` to check the provisioning. If the lock file was replaced by a folder or a link, `ww sandbox remove` still works (it does not follow the link); then run `ww sandbox setup` again. If the file only cannot be opened, fix its owner and permissions first (it must be accessible by the Windows user who ran setup).", WIN_DOC),
@@ -293,8 +310,8 @@ static CATALOG: &[Group] = &[
         "`cargo fetch --locked` did not finish, or its temporary folder could not be removed.",
         "Check the network, then run `ww sandbox fetch` again. The temporary copy holds only manifests and can be deleted.", WIN_DOC),
     g!(["sandbox_busy"], C::Workspace, "Sandbox is busy",
-        "A sandbox run is active, or a werkWorker session is running a sandboxed tool call (the session takes the sandbox with its first sandboxed tool call and keeps it while that call or a background process it started is running; an idle session that has made no sandboxed call does not hold it); another run, attaching or detaching a folder must wait for it, and removing the sandbox is refused until it is free (nothing is changed).",
-        "Wait for the run or tool call to finish (or stop it, or cancel the session's background process), then try again.", WIN_DOC),
+        "A sandboxed command that conflicts with this one is running. On Windows: a sandbox run is active, or a werkWorker session is running a sandboxed tool call (the session takes the sandbox with its first sandboxed tool call and keeps it while that call or a background process it started is running; an idle session that has made no sandboxed call does not hold it); another run, attaching or detaching a folder must wait for it, and removing the sandbox is refused until it is free. On macOS and Linux: a sandboxed command is running in the same workspace (or in a workspace inside it or around it), started by another werkWorker process or by this one, or processes of an interrupted run are still alive; an exclusive command waits for every other one, and every command waits for an exclusive one; `ww uninstall` keeps the review store while one runs. Nothing is changed.",
+        "Wait for the run or tool call to finish (or stop it, or cancel the session's background process), then try again. On macOS and Linux `ww sandbox status` shows what still runs.", SANDBOX_DOC),
     g!(["background_process_active"], C::Workspace, "Background process still running",
         "A sandboxed process that this werkWorker session started in the background is still running, so no further sandboxed tool call is admitted until it has finished. This is not a crash; nothing needs to be repaired.",
         "Check it with `process.status`, wait for it with `process.wait` or stop it with `process.cancel`, then continue. Do not run `ww sandbox remove` for this.", WIN_DOC),
@@ -315,8 +332,8 @@ static CATALOG: &[Group] = &[
         "A previous sandboxed run is still being cleaned up.",
         "Wait a moment and retry; if it persists run `ww sandbox doctor`.", CLEAN),
     g!(["cleanup_required"], C::CleanupRequired, "Cleanup required first",
-        "A previous run left sandbox objects whose removal was not confirmed.",
-        "Run `ww sandbox status` first: if it says a sandbox run is active, wait for that run (nothing is wrong). Only when it reports no active run, the receipt (incomplete-run.json) is from a crash: run `ww sandbox remove` and then `ww sandbox setup` again.", CLEAN),
+        "A previous run left sandbox objects whose removal was not confirmed, or (macOS) processes of an earlier run in this workspace are still alive after their host was lost.",
+        "Run `ww sandbox status` first: if it says a sandbox run is active, wait for that run (nothing is wrong). Only when it reports no active run, the receipt (incomplete-run.json) is from a crash: run `ww sandbox remove` and then `ww sandbox setup` again. On macOS `ww sandbox status` lists the left-over job directories and their processes, and `ww sandbox remove` ends them and deletes the directories.", CLEAN),
     g!(["cleanup_failed", "cleanup_blocked"], C::CleanupRequired, "Cleanup failed",
         "Some data could not be removed, usually because it is in use or protected.",
         "Close programs using the files and run the cleanup command again.", CLEAN),
@@ -345,7 +362,7 @@ static CATALOG: &[Group] = &[
     g!(["file_limit", "listing_limit"], C::LimitOutput, "Too many files",
         "The operation touched more files or entries than the safety limit allows.",
         "Narrow the path or pattern and retry."),
-    g!(["body_limit", "output_limit", "output_limit_exceeded", "input_limit", "network_limit", "search_page_limit"], C::LimitOutput, "Size limit reached",
+    g!(["body_limit", "output_limit", "input_limit", "network_limit", "search_page_limit"], C::LimitOutput, "Size limit reached",
         "The data was larger than the safety limit for one request or result.",
         "Ask for a smaller range or use a narrower query."),
     g!(["job_limit", "agent_limit", "agent_capacity", "queue_limit", "session_limit", "skill_limit", "browser_limit", "browser_action_limit", "browser_network_limit", "browser_step_too_large", "agents_active"], C::LimitProcess, "Concurrency or count limit reached",
@@ -434,6 +451,12 @@ static CATALOG: &[Group] = &[
     g!(["capability_denied", "ancestor_denied", "agent_denied", "agent_scope", "delegation_disabled", "delegation_level", "reasoning_scope"], C::Approval, "Not permitted by policy",
         "The active profile or parent run does not allow this capability.",
         "Switch to a profile that allows it, or run without that tool.", SEC),
+    g!(["protected_path"], C::Approval, "Protected path",
+        "The target holds werkWorker, repository or user-configuration data that this tool may not change; `.werkworker` and werkWorker's own data may not be read either. `werk.fetch_output` and the on-disk check also refuse the paths that otherwise need a one-time approval (secret files such as `.env*`, `*.pem` and `*.key` for reading and writing; auto-run names such as `.vscode`, `.husky`, `.github/workflows`, `.idea`, `.devcontainer`, `.npmrc` and `.cargo/config.toml` for writing). The same applies to every path when the workspace itself lies inside such a folder. No profile unlocks it.",
+        "Choose another path, or use the project folder as workspace instead of a folder inside protected data. For a path that needs approval, use the file tools and answer Allow once, or change it yourself outside ww.", SEC),
+    g!(["protected_path_approval"], C::Approval, "Protected path needs approval",
+        "This path needs a fresh one-time approval every time: writing an auto-run name, or reading or writing a secret file.",
+        "Answer with Allow once or Deny.", SEC),
     g!(["approval_denied"], C::Approval, "Approval denied",
         "The request was denied, so the action did not run.",
         "Ask again and approve it if you want it to proceed."),
@@ -456,6 +479,30 @@ static CATALOG: &[Group] = &[
     g!(["images_unsupported", "image_limit", "image_request_rejected", "image_answer", "invalid_image"], C::InvalidInput, "Image problem",
         "The model or request cannot use these images.",
         "Use a model with image support, or attach fewer and smaller images."),
+    g!(["output_limit_exceeded"], C::Provider, "Output length rejected",
+        "The server refused the requested answer length because it exceeds what the model allows.",
+        "Lower the maximum output tokens in `ww setup`, or pick a model with a larger output limit."),
+    g!(["unsupported_tool_calling"], C::Provider, "Tool calling not supported",
+        "The server reports that this model cannot call tools.",
+        "Pick a model with tool calling in `ww setup`, or use a profile that needs no tools.", PROVIDER),
+    g!(["unsupported_image_input"], C::InvalidInput, "Image input not supported",
+        "The server reports that this model or backend cannot read images.",
+        "Use a model with vision support (and its projector/mmproj file), or send the task without images."),
+    g!(["unsupported_chat_options", "unsupported_api_options"], C::Provider, "Request option rejected",
+        "The server does not support one of the request options this model route was given.",
+        "Remove custom options such as temperature or stop from the provider settings in `ww setup`, then retry.", PROVIDER),
+    g!(["unknown_output"], C::InvalidInput, "Output not known to this session",
+        "The output id was not reported by a job of this session on this Werk server (with this credential). Only outputs listed by `werk.get_job` or a finished native task can be saved; ids from other sessions, subagents or servers are refused.",
+        "Run `werk.get_job` for the job again to list its outputs, then use an id from that list."),
+    g!(["output_too_large"], C::Provider, "Output too large",
+        "The output is larger than the 64 MiB download limit (or the server declared a larger size).",
+        "Fetch it another way, or ask the server for a smaller output. Nothing was written."),
+    g!(["output_incomplete"], C::Provider, "Output not completely received",
+        "The download failed, was cut short, or its length did not match what the server declared (no Content-Length, a different Content-Length, or another size than the job listed). The whole download must finish within the connection's timeout_ms (at most 600000 ms = 600 s).",
+        "Retry `werk.fetch_output`; on a slow link to a remote server raise `timeout_ms` first (at most 600 s). On a very slow link a large output cannot be fetched with this tool: 64 MiB at 100 KiB/s needs about 11 minutes. Nothing was written."),
+    g!(["output_unavailable"], C::Provider, "Output no longer available",
+        "The server no longer has this output (expired or removed), or the job does not list it.",
+        "Run the job again, or `werk.get_job` to see which outputs exist. Nothing was written."),
     g!(["reasoning_pending", "reasoning_unavailable", "invalid_reasoning_effort", "invalid_reasoning_profile", "invalid_reasoning_tier"], C::Provider, "Reasoning setting problem",
         "The requested reasoning level is not available for this model.",
         "Pick a reasoning level the model supports in `ww setup` or the TUI."),
@@ -783,6 +830,56 @@ mod tests {
     }
 
     #[test]
+    fn protected_path_codes_have_their_own_guides() {
+        let blocked = guide("protected_path");
+        assert_eq!(blocked.title, "Protected path");
+        assert!(blocked.cause.contains("No profile unlocks it"));
+        assert!(blocked.cause.contains("`.werkworker`"));
+        assert!(blocked.cause.contains("`werk.fetch_output`"));
+        assert!(blocked.next_step.contains("Choose another path"));
+        assert!(blocked.next_step.contains("Allow once"));
+        assert!(blocked.next_step.contains("outside ww"));
+        let asked = guide("protected_path_approval");
+        assert!(asked.cause.contains("fresh one-time approval"));
+        assert!(asked.next_step.contains("Allow once or Deny"));
+        assert_ne!(blocked.title, guide("capability_denied").title);
+    }
+
+    #[test]
+    fn the_windows_attach_refusal_has_its_own_guide_with_the_way_out() {
+        let attach = guide("attach_sandbox_object");
+        assert_ne!(attach.title, guide("attach_metadata_unsafe").title);
+        assert!(attach.cause.contains("Nothing was attached or recorded"));
+        assert!(attach.cause.contains("`ww sandbox review` lists nothing"));
+        assert!(attach.next_step.contains("`move "));
+        assert!(attach.next_step.contains("Never take ownership"));
+        assert!(
+            attach
+                .next_step
+                .contains("`ww sandbox attach <folder>` again")
+        );
+        // The guides that speak about objects the sandbox wrote give the same way out.
+        for code in [
+            "attach_metadata_unsafe",
+            "review_unresolved",
+            "project_untrusted",
+        ] {
+            let text = guide(code).next_step;
+            assert!(text.contains("`move "), "{code}: {text}");
+            assert!(
+                !text.contains("never take ownership of it)"),
+                "{code}: {text}"
+            );
+        }
+        // review_unresolved is shared with macOS and Linux: the Windows sentence says so.
+        assert!(
+            guide("review_unresolved")
+                .next_step
+                .contains("On Windows, objects owned by")
+        );
+    }
+
+    #[test]
     fn catalog_docs_exist() {
         for group in CATALOG {
             if !group.doc.is_empty() {
@@ -914,6 +1011,14 @@ Caused by: offline mode",
     }
 
     #[test]
+    fn the_busy_guide_covers_macos_and_linux_and_links_the_platform_doc() {
+        let text = render_error(&WorkerError::new("sandbox_busy", "x"));
+        assert!(text.contains("macOS") && text.contains("Linux"), "{text}");
+        assert!(text.contains("same workspace"), "{text}");
+        assert!(text.ends_with(&format!("See: {SANDBOX_DOC}")), "{text}");
+    }
+
+    #[test]
     fn cli_rendering_snapshots() {
         let error = WorkerError::new("sandbox_unavailable", "probe failed");
         assert_eq!(
@@ -930,7 +1035,15 @@ Caused by: offline mode",
         #[cfg(windows)]
         assert!(SANDBOX_NEXT.contains("On Windows `ww sandbox setup`") && SANDBOX_DOC == WIN_DOC);
         #[cfg(not(any(windows, target_os = "linux")))]
-        assert!(!SANDBOX_NEXT.contains("setup"));
+        assert!(SANDBOX_NEXT.contains("`ww sandbox setup`"));
+        assert_eq!(
+            render_error(&WorkerError::new("sandbox_setup_unsupported", "x")),
+            format!(
+                "Error [sandbox_setup_unsupported]: Guided sandbox setup not available here\n  Cause: This sandbox step is not available on this system: `ww sandbox setup`, `remove`, `status` and `review` exist on Windows, Linux and macOS; `attach`, `detach` and `fetch` exist only on Windows.\n  Next step: Use the sandbox mode that fits this system; see `ww sandbox doctor`.\n  Details: x\n  See: {WIN_DOC}"
+            )
+        );
+        let cleanup = render_error(&WorkerError::new("cleanup_required", "x"));
+        assert!(cleanup.contains("`ww sandbox status`") && cleanup.contains("`ww sandbox remove`"));
         let unknown = WorkerError::new("brand_new_code", "something odd");
         assert_eq!(
             render_error(&unknown),

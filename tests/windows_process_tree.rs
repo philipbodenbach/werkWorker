@@ -1162,7 +1162,7 @@ async fn missing_or_malformed_provision_cannot_fall_back_to_single_process() {
             artifacts: None,
             artifact_refs: vec![],
             skills: Default::default(),
-            native_jobs: vec![],
+            native_receipts: vec![],
         };
         for tool in ["process.run", "process.start"] {
             let result = ToolRegistry::builtins()
@@ -2532,7 +2532,7 @@ async fn abrupt_host_death(fixture: &Fixture) {
         artifacts: None,
         artifact_refs: vec![],
         skills: Default::default(),
-        native_jobs: vec![],
+        native_receipts: vec![],
     };
     let tool = ToolRegistry::builtins()
         .unwrap()

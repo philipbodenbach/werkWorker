@@ -2626,6 +2626,7 @@ dependencies = [
  "toml",
  "unicode-segmentation",
  "uuid",
+ "werk-worker",
  "windows-sys 0.61.2",
 ]
 

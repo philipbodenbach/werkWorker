@@ -3,6 +3,7 @@
 from pathlib import Path
 import base64
 import importlib.util
+import json
 import os
 import stat
 import subprocess
@@ -108,12 +109,28 @@ class Scenario(unittest.TestCase):
         source = (ROOT / "scripts/macos-tree-e2e.py").read_text(encoding="utf-8")
         self.assertNotIn("Library/Caches", source)
 
+    def test_grants_policy_approves_the_rust_hosts_only_with_network(self):
+        offline = E2E.grants_policy(False)
+        self.assertNotIn("grants", offline)
+        self.assertEqual(offline["mode"], "full_access")
+        self.assertIs(offline["workspace_writable"], True)
+        self.assertEqual(offline["tool_permissions"],
+                         {"task.plan": "allow", "files.read": "allow", "process.run": "allow"})
+        online = E2E.grants_policy(True)
+        self.assertEqual({k: v for k, v in online.items() if k != "grants"}, offline)
+        self.assertEqual([g["resource"] for g in online["grants"]],
+                         ["index.crates.io:443", "static.crates.io:443", "crates.io:443"])
+        for grant in online["grants"]:
+            self.assertEqual({k: v for k, v in grant.items() if k != "resource"}, {
+                "tool": "net.proxy", "version": "1", "arguments_hash": None,
+                "expires_at_ms": None, "preapproved": True})
+            self.assertEqual(len(grant), 6)
+        self.assertEqual(json.loads(json.dumps(online)), online)
+
     def test_commands_use_the_real_cli_flags_and_the_private_configuration(self):
         self.assertEqual(E2E.setup_command("/x/ww", "/tc", "/dev"),
                          ["/x/ww", "sandbox", "setup", "--yes", "--toolchain", "/tc", "--developer-dir", "/dev"])
         self.assertEqual(E2E.remove_command("/x/ww"), ["/x/ww", "sandbox", "remove", "--yes"])
-        self.assertEqual(E2E.net_command("/x/ww", "/w", "revoke", "crates.io"),
-                         ["/x/ww", "--workspace", "/w", "sandbox", "net", "revoke", "crates.io"])
         env = E2E.config_env("/c", "/h", {"PATH": "/bin", "HOME": "/real"})
         self.assertEqual((env["XDG_CONFIG_HOME"], env["HOME"], env["PATH"]), ("/c", "/h", "/bin"))
         self.assertEqual(E2E.host_config_file("/c"), Path("/c/werkworker/native-sandbox.json"))
@@ -189,11 +206,13 @@ class Observation(unittest.TestCase):
         main = source[source.index("def main()"):]
         self.assertLess(main.index("    try:"), main.index("    finally:"))
         finally_part = main[main.index("    finally:"):]
-        for fragment in ("for host in NETWORK_HOSTS", '"revoke", host', "remove_command(ww)",
+        for fragment in ("grants_files(config_home)", "remove_command(ww)",
                          "shutil.rmtree(workspace", "shutil.rmtree(scratch", "own_processes(",
                          "job_entries(temp_dir) - jobs_before", "after - listeners_before"):
             self.assertIn(fragment, finally_part)
-        self.assertIn('outcome.get("grants_revoked", True)', source)
+        self.assertIn('outcome.get("no_saved_grants", True)', source)
+        for fragment in ("net_command", '"allow", "--preset"', '"revoke"', "grants_revoked"):
+            self.assertNotIn(fragment, source)
         self.assertNotIn("~/.config/werkworker", main[:main.index("    finally:")])
 
 

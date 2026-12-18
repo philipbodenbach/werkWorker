@@ -260,6 +260,7 @@ and `ww sandbox net revoke <host>` withdraws one. Approvals are saved next to th
 permissions (`workspace-access/net-v2-*.json`, written atomically and re-read for every tool
 call, so a `revoke` in another terminal applies at once), appear in `ww data list` as their own kind
 `network-grants` and are removed with `ww data purge --kind network-grants --all` (use `--dry-run` first).
+On macOS `ww sandbox net allow`, `list` and `revoke` refuse with `workspace_identity_unavailable` (there is no durable folder identity, so no saved approvals); a macOS run gets approved hosts only from the session's policy (`net.proxy` grants).
 `ww sandbox net presets` lists suggested groups that are never active on their own:
 `rust` (index.crates.io, static.crates.io, crates.io), `python` (pypi.org, files.pythonhosted.org) and
 `github` (github.com, codeload.github.com, objects.githubusercontent.com). `ww sandbox net allow --preset <name>

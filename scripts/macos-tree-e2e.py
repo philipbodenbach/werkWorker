@@ -11,7 +11,7 @@ confirm the cleanup.
 The profile is configured with `ww sandbox setup --yes` in a private configuration folder
 (XDG_CONFIG_HOME and HOME of the checked commands live in a scratch folder, never in your own
 configuration). The developer directory is read with `xcode-select -p` (read-only). Everything
-the check creates is removed afterwards unless --keep is given: grants are revoked, the saved
+the check creates is removed afterwards unless --keep is given: the saved
 profile is removed with `ww sandbox remove --yes`, the temporary folders go by literal path, and
 the script proves that no process of the job, no `werk_tree` entry of its own and no listener is
 left.
@@ -24,9 +24,12 @@ literal path and the result says `remove step skipped: foreign orphans present`;
 non-fatal locally and fatal only with REQUIRE_MACOS_TREE=1 (the CI runner has no foreign orphans).
 
 With --network the crate also depends on one small registry crate (`itoa`, pinned) and Cargo
-runs online: the script approves the `rust` host group for its own temporary workspace
-(`ww sandbox net allow --preset rust --project --yes`), so the run reaches crates.io only
-through the run's host proxy (needs internet access).
+runs online: the script approves the `rust` hosts for the run's session only, as `net.proxy`
+grants in the policy file it passes with `--grants`, so the run reaches crates.io only through
+the run's host proxy (needs internet access). It does not use `ww sandbox net allow`: that
+command saves approvals per project and refuses on macOS (`workspace_identity_unavailable`,
+there is no durable folder identity). Nothing is saved, which the script proves on disk
+(`no_saved_grants`).
 
 Needs Xcode (or the command line tools) and a self-contained rustup toolchain. Build `ww` and the
 helper first (cargo build --bins). An existing CARGO_TARGET_DIR is honoured when looking for them.
@@ -113,7 +116,7 @@ HELPER = "ww-macos-tree-supervisor"
 MARKERS = ["E2E_GRANDCHILD_OK", "E2E_WORKSPACE_WRITE_OK", "E2E_OUTSIDE_WRITE_DENIED",
            "E2E_NETWORK_DENIED", "test result: ok. 4 passed; 0 failed;"]
 NETWORK_MARKERS = MARKERS[:-1] + ["E2E_CRATE_DOWNLOADED", "test result: ok. 5 passed; 0 failed;"]
-# `ww sandbox net allow --preset rust`: the hosts of the preset, revoked one by one at the end.
+# The hosts of the `rust` preset, approved for the run's session as `net.proxy` grants (port 443).
 NETWORK_HOSTS = ["index.crates.io", "static.crates.io", "crates.io"]
 TOKEN_RE = re.compile(r"run:[0-9a-f]{64}")
 BASE64_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
@@ -191,7 +194,7 @@ def parse_args(argv=None):
                         help="directory with ww and the helper (default: $CARGO_TARGET_DIR/debug)")
     parser.add_argument("--keep", action="store_true", help="Keep the generated crate and run files")
     parser.add_argument("--network", action="store_true",
-                        help="Approve the rust hosts for the test workspace and let Cargo download "
+                        help="Approve the rust hosts for the run's session and let Cargo download "
                              "a pinned crate through the run's proxy (needs internet access)")
     return parser.parse_args(argv)
 
@@ -224,8 +227,15 @@ def host_config_file(config_home):
     return Path(config_home) / "werkworker" / "native-sandbox.json"
 
 
-def net_command(ww, workspace, *action):
-    return [str(ww), "--workspace", str(workspace), "sandbox", "net", *action]
+def grants_policy(network=False):
+    """The session policy written as `grants.json`; with `network` it approves the rust hosts."""
+    policy = {"mode": "full_access", "workspace_writable": True, "tool_permissions": {
+        "task.plan": "allow", "files.read": "allow", "process.run": "allow"}}
+    if network:
+        policy["grants"] = [{"tool": "net.proxy", "version": "1", "resource": host + ":443",
+                             "arguments_hash": None, "expires_at_ms": None, "preapproved": True}
+                            for host in NETWORK_HOSTS]
+    return policy
 
 
 def setup_command(ww, toolchain, developer):
@@ -446,13 +456,6 @@ def main():
         if configured["exit"] != 0 or not host_config_file(config_home).is_file():
             result["error"] = "ww sandbox setup --yes failed: " + configured.get("stderr_tail", "")
             return result
-        if network:
-            allowed = run_quiet(net_command(ww, workspace, "allow", "--preset", "rust", "--project", "--yes"),
-                                env, timeout=60)
-            result["net_allow_exit"] = allowed["exit"]
-            if allowed["exit"] != 0 or len(grants_files(config_home)) != 1:
-                result["error"] = "could not approve the rust hosts: " + allowed.get("stderr_tail", "")
-                return result
         (crate / "src").mkdir(parents=True)
         (crate / "Cargo.toml").write_text(render_cargo_toml(network), encoding="utf-8")
         (crate / "src/lib.rs").write_text(render_lib_rs(outside, network), encoding="utf-8")
@@ -474,8 +477,7 @@ def main():
                               {"type": "finish", "reason": "stop"}, {"type": "done"}], "error": None}]
         files = {
             "script.json": script,
-            "grants.json": {"mode": "full_access", "workspace_writable": True, "tool_permissions": {
-                "task.plan": "allow", "files.read": "allow", "process.run": "allow"}},
+            "grants.json": grants_policy(network),
             "limits.json": {"timeout_ms": 300000, "output_bytes": 1048576, "memory_bytes": 8589934592,
                             "cpu_seconds": 600, "processes": 256, "browser_processes": 512},
         }
@@ -531,13 +533,9 @@ def main():
             Path(path).unlink(missing_ok=True)
         result["probe_files_kept"] = sorted(probes_before)
         if network:
-            # Revoke host by host (also after a failed run or a failed approval), then prove on
-            # disk that no grants file is left. Never assumed from the exit codes.
-            for host in NETWORK_HOSTS:
-                result.setdefault("revokes", {})[host] = run_quiet(
-                    net_command(ww, workspace, "revoke", host), env, timeout=60)
-            result["grants_left"] = grants_files(config_home)
-            result["grants_revoked"] = not result["grants_left"]
+            # The hosts were approved for the session only; prove on disk that nothing was saved.
+            result["saved_grants"] = grants_files(config_home)
+            result["no_saved_grants"] = not result["saved_grants"]
         # Remove the saved profile from the private configuration, then prove it is gone.
         # Re-queried right before the destructive step: orphans that appeared since the start
         # are not ours either.
@@ -588,4 +586,4 @@ if __name__ == "__main__":
     outcome = main()
     print(json.dumps(outcome, indent=2))
     sys.exit(0 if (outcome.get("passed") and outcome.get("cleaned_up", True)
-                   and outcome.get("grants_revoked", True)) else 1)
+                   and outcome.get("no_saved_grants", True)) else 1)

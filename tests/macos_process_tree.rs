@@ -1360,7 +1360,12 @@ fn sysctl_denials(log: &str) -> Vec<SysctlDenial> {
 // and `hw.machine`; the profile denies `kern.hostname` and `hw.machine`. The job's own `clang`
 // (the linker) was denied exactly these, plus `kern.argmax`, in the full suite of 2026-12-16
 // 08:59, and the build passed. The profile stays unchanged.
-const TOLERATED: [&str; 12] = [
+// `kern.secure_kernel` (read at start by `cargo`, `rustc` and `xcodebuild`) and
+// `security.mac.sandbox.sentinel` (read by `xcodebuild` while it introspects the sandbox) were
+// seen in CI on macos-14 with Xcode 16.4 (run 50050612654, 2026-12-17); this Mac never asks for
+// them. The build passed with both denied (`cargo_status` is asserted before this list), so the
+// profile stays unchanged.
+const TOLERATED: [&str; 14] = [
     "kern.bootargs",
     "security.mac.lockdown_mode_state",
     "kern.maxfilesperproc",
@@ -1373,6 +1378,8 @@ const TOLERATED: [&str; 12] = [
     "hw.optional.armv8_2_sha512",
     "hw.machine",
     "kern.hostname",
+    "kern.secure_kernel",
+    "security.mac.sandbox.sentinel",
 ];
 
 /// Whether a toolchain sysctl denial is known and harmless (see `TOLERATED`).
@@ -1416,6 +1423,13 @@ fn xcodebuild_hw_denials_are_tolerated_and_nothing_else_is() {
     );
     assert_eq!(clang.len(), 2);
     assert!(clang.iter().all(tolerated));
+    // The two start-up names seen on macos-14 (Xcode 16.4) are tolerated.
+    let ci = sysctl_denials(
+        "2026-12-17 09:00:00.000 E  kernel[0:1] (Sandbox) Sandbox: cargo(10) deny(1) sysctl-read kern.secure_kernel\n\
+         2026-12-17 09:00:00.001 E  kernel[0:1] (Sandbox) Sandbox: xcodebuild(11) deny(1) sysctl-read security.mac.sandbox.sentinel",
+    );
+    assert_eq!(ci.len(), 2);
+    assert!(ci.iter().all(tolerated));
 }
 
 /// Local time in the format `log show --start/--end` accepts, `offset` seconds from now.

@@ -356,8 +356,8 @@ async fn an_unusable_host_list_refuses_process_run_without_the_path_in_the_sessi
 /// native sandbox configuration is an explicit empty one, so the sandbox is the default
 /// single-process one of the platform whatever the runner has installed (D7-15): it cannot
 /// serve approved hosts on any of the three platforms. Returns the process output and the
-/// stored invocation of the call.
-async fn scripted_process_run(fx: &Fx, args: &[&str]) -> (Output, Value) {
+/// stored invocation of the call. It does not assert that `ww run` succeeded.
+async fn scripted_process_run_unchecked(fx: &Fx, args: &[&str]) -> (Output, Value) {
     use werk_worker::{core::ToolCall, providers::ScriptedTurn};
     let script = fx.write(
         "script.json",
@@ -390,16 +390,28 @@ async fn scripted_process_run(fx: &Fx, args: &[&str]) -> (Output, Value) {
     all.extend_from_slice(args);
     all.extend(["run", "--profile", "coding-basic", "go"]);
     let output = fx.output(&all);
+    let sessions = fx.sessions().await;
+    assert_eq!(
+        sessions.len(),
+        1,
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stored = serde_json::to_value(&sessions[0]).unwrap();
+    (output, stored["runs"][0]["invocations"][0].clone())
+}
+
+/// `scripted_process_run_unchecked` and the assertion that `ww run` itself succeeded.
+async fn scripted_process_run(fx: &Fx, args: &[&str]) -> (Output, Value) {
+    let (output, invocation) = scripted_process_run_unchecked(fx, args).await;
     assert!(
         output.status.success(),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let sessions = fx.sessions().await;
-    assert_eq!(sessions.len(), 1);
-    let stored = serde_json::to_value(&sessions[0]).unwrap();
-    (output, stored["runs"][0]["invocations"][0].clone())
+    (output, invocation)
 }
 
 /// T5 (D13): `ww --net-allow example.com` on a sandbox that cannot serve hosts. The start
@@ -447,13 +459,23 @@ async fn net_off_with_a_user_list_never_fails_with_a_network_code() {
         )],
     )
     .unwrap();
-    let (output, invocation) = scripted_process_run(&fx, &["--net-off"]).await;
+    // Where the sandbox works (Linux CI) `echo` really runs, and `coding-basic` then asks for a
+    // check before it accepts the scripted final answer, which this two-turn script does not
+    // have (`script_exhausted`). The run's own outcome is not what this test is about; the
+    // call's is.
+    let (output, invocation) = scripted_process_run_unchecked(&fx, &["--net-off"]).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let code = invocation["result"]["error_code"].as_str().unwrap_or("");
     assert!(!code.starts_with("network_"), "{code}\n{invocation}");
     assert_ne!(code, "sandbox_network_ca_missing", "{invocation}");
     assert!(!stderr.contains("network_unavailable"), "{stderr}");
     assert!(!stderr.contains("network_hosts_"), "{stderr}");
+    assert_eq!(invocation["call"]["name"], "process.run", "{invocation}");
+    // With a real sandbox the start must really happen: `--net-off` turns the start that fails
+    // below (`network_unavailable`) into a run.
+    if cfg!(target_os = "linux") && std::env::var_os("REQUIRE_SANDBOX").is_some() {
+        assert_eq!(invocation["result"]["status"], "succeeded", "{invocation}");
+    }
     // The same list without the flag is a host, and the same sandbox cannot serve it.
     let again = Fx::new();
     let list = again

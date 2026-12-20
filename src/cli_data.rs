@@ -3862,7 +3862,9 @@ mod tests {
             let report = fx.kind().await;
             assert_eq!(report.kind, DataKind::NetworkHosts);
             assert_eq!(report.items, 3, "{:?}", report.entries.len());
-            assert_eq!(report.path.as_deref(), Some(fx.list.as_path()));
+            // The report shows paths without the Windows `\\?\` prefix (`plain`); the canonical
+            // `fx.list` has it there. On Unix `plain` changes nothing.
+            assert_eq!(report.path, Some(plain(fx.list.clone())));
             let list = by_name(&report, user_hosts::FILE_NAME);
             assert_eq!(list.state, "present");
             assert_eq!(list.detail.as_deref(), Some("loaded with 2 hosts"));

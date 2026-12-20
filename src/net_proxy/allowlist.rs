@@ -727,10 +727,16 @@ mod preset_tests {
             // hosts as test data and is cut off below).
             ("linux_tree.rs", include_str!("../runtime/linux_tree.rs")),
         ] {
-            let source = source.split("\n#[cfg(test)]\n").next().unwrap_or(source);
-            assert!(!source.contains("index.crates.io"), "{name}");
-            assert!(!source.contains("static.crates.io"), "{name}");
-            assert!(!source.contains("fn cargo_online"), "{name}");
+            // A Windows checkout can have CRLF line ends (core.autocrlf): cut at the test module
+            // either way.
+            let normalized = source.replace("\r\n", "\n");
+            let production = normalized
+                .split("\n#[cfg(test)]\n")
+                .next()
+                .unwrap_or(&normalized);
+            assert!(!production.contains("index.crates.io"), "{name}");
+            assert!(!production.contains("static.crates.io"), "{name}");
+            assert!(!production.contains("fn cargo_online"), "{name}");
         }
     }
 }

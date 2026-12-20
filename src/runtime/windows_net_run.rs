@@ -1429,7 +1429,11 @@ mod tests {
             text.contains("UDP datagram from inside the sandbox reached a host decoy"),
             "{text}"
         );
-        assert!(text.contains("no network"), "{text}");
+        // The loud failure rule (design 3.8): the run fails; it never runs without network.
+        assert!(
+            text.contains("did not start") && text.contains("--net-off"),
+            "{text}"
+        );
         // The token may be wrapped in other bytes.
         let text = check(Fake::with_args(|args| {
             send_udp(args.udp_v4, format!("xx{}yy", args.token).as_bytes());

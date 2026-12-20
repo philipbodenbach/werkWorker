@@ -5733,8 +5733,10 @@ mod net_merge_tests {
     /// `prepare` of the process and browser tools refuses first (D-5), the guarantee for callers
     /// outside the engine: the engine refuses even earlier (before the lease, `prepare` and any
     /// approval, also on recovery; see the engine tests below), and again after the approval
-    /// (`a_list_that_breaks_while_an_approval_is_pending_refuses_the_start`). The arguments here
-    /// are invalid on purpose, so the list error must win over every other check of `prepare`.
+    /// (`a_list_that_breaks_while_an_approval_is_pending_refuses_the_start`). The arguments are
+    /// invalid on purpose (an interpreter here-document, which `prepare` rejects on every
+    /// platform before it describes the sandbox), so the list error must win over every other
+    /// check of `prepare`.
     #[tokio::test]
     async fn process_tools_refuse_in_prepare_before_any_other_check() {
         let root = tempfile::tempdir().unwrap();
@@ -5746,12 +5748,13 @@ mod net_merge_tests {
         let context = context(&session).await;
         let wanted = context.sandbox.native.net_setup_error.clone().unwrap();
         let registry = crate::tools::ToolRegistry::builtins().unwrap();
+        let invalid = json!({"argv":["python3","- <<'END'\nprint(1)\nEND"],"stdin":"x"});
         for name in ["process.run", "process.start", "browser.check"] {
             // Invalid on purpose: without the early refusal each tool reports its own error.
             let error = registry
                 .get(name)
                 .unwrap()
-                .prepare(json!({"argv":[],"stdin":"x"}), &context)
+                .prepare(invalid.clone(), &context)
                 .await
                 .err()
                 .unwrap();
@@ -5782,11 +5785,19 @@ mod net_merge_tests {
         let error = registry
             .get("process.run")
             .unwrap()
-            .prepare(json!({"argv":[],"stdin":"x"}), &context2)
+            .prepare(invalid.clone(), &context2)
             .await
             .err()
             .unwrap();
         assert!(!error.code.starts_with("network_hosts_"), "{}", error.code);
+        // On Windows the workspace admission runs before the argument check; the check itself is
+        // pinned on Unix.
+        #[cfg(unix)]
+        assert_eq!(
+            error.code, "invalid_process_invocation",
+            "{}",
+            error.message
+        );
         engine2.close().await.unwrap();
         engine.close().await.unwrap();
     }
@@ -6207,6 +6218,11 @@ mod net_merge_tests {
         let mut plain = context.sandbox.clone();
         plain.native.net_allowlist = Allowlist::default();
         plain.native.net_allowlist_origins = Default::default();
+        // This start really happens where the sandbox works (Linux CI): with its own review store,
+        // never the user's or the runner's (design 16.4).
+        let review = tempfile::tempdir().unwrap();
+        plain.native.review_store =
+            Some(std::fs::canonicalize(review.path()).unwrap().join("store"));
         if let Err(error) = plain
             .run(
                 &context.workspace,
@@ -6352,11 +6368,16 @@ mod net_merge_tests {
         let (engine, session) =
             session_with_list(&list, HostPolicy::default(), workspace.path()).await;
         session.revoke_tool("net.proxy", "cmd-1").await.unwrap();
-        let context = context(&session).await;
+        let mut context = context(&session).await;
         assert!(context.sandbox.native.net_setup_error.is_none());
         assert!(context.sandbox.native.net_allowlist.is_empty());
         // The launch is not refused for the list. Whether a process then starts depends on
         // the sandbox of this machine; only the network-hosts codes must be absent.
+        // Where the sandbox works (Linux CI) the process really starts: with its own review store,
+        // never the user's or the runner's (design 16.4).
+        let review = tempfile::tempdir().unwrap();
+        context.sandbox.native.review_store =
+            Some(std::fs::canonicalize(review.path()).unwrap().join("store"));
         if let Err(error) = run_true(&context).await {
             assert!(!error.code.starts_with("network_hosts_"), "{}", error.code);
         }

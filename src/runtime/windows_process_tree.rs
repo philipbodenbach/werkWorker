@@ -2,9 +2,9 @@
 //! No provisioning, account repair, elevation or backend fallback occurs here.
 use super::redact::{RedactedCapture as Capture, proxy_token_redactor};
 use super::{
-    LiveOutput, NetworkObservation, ProcessOutput, Sandbox, Workspace, windows_git_env,
-    windows_net_probe, windows_net_run, windows_provision, windows_tree_desktop,
-    windows_tree_launcher, windows_tree_members, windows_tree_runner,
+    LiveOutput, ProcessOutput, Sandbox, Workspace, windows_git_env, windows_net_probe,
+    windows_net_run, windows_provision, windows_tree_desktop, windows_tree_launcher,
+    windows_tree_members, windows_tree_runner,
 };
 use crate::{core::*, parallel::WorkspaceLease, policy::relative_path};
 use serde_json::{Value, json};
@@ -175,8 +175,9 @@ pub(super) fn description(
         "limitations":["Dedicated per-workspace account; one active tree per provision", "Workspace-write mode only", "Existing Windows ACL grants to ordinary users remain readable; no inode-deny overlay", "Private temp persists until explicit host cleanup", "No per-file size or handle-count limit", "Native acceptance requires administrative provisioning"]
     });
     // Only with a verified proxy provisioning: with at least one approved host the network is
-    // "only approved hosts through the local proxy" (see execution_description). The count is
-    // part of the approval hash, so a changed allowlist asks again.
+    // "only approved hosts through the local proxy" (see execution_description). The digest of
+    // the exact host set (`hosts_digest`, added in `execution_description`) is part of the
+    // approval hash, so any change of the allowlist asks again.
     if let windows_provision::NetworkAccess::Proxy { ports, .. } = &p.network {
         description["network_proxy"] = json!({
             "ports": format!("{}-{}", ports.start, ports.end),
@@ -1792,7 +1793,15 @@ impl windows_net_run::ProbeRunner for TreeProbe {
             false,
         )
         .await?;
-        if output.exit_code != Some(0) || output.timed_out || output.cancelled {
+        if output.cancelled {
+            // A cancel of the parent (or of the probe) ends the run as `cancelled`: it is no
+            // verdict about the fence and is never cached (plan I-1).
+            return Err(WorkerError::new(
+                "cancelled",
+                "Process was cancelled during the network check",
+            ));
+        }
+        if output.exit_code != Some(0) || output.timed_out {
             return Err(WorkerError::new(
                 "network_probe_failed",
                 format!("The probe ended with {:?}", output.exit_code),
@@ -1842,29 +1851,25 @@ pub(super) async fn run(
     });
     sandbox.admit_windows_workspace(workspace, &lease)?;
     let provision = lease.windows_tree.lock().unwrap().as_ref().cloned();
-    let plan = match provision {
-        Some(p) => {
-            let probe = TreeProbe {
-                sandbox: sandbox.clone(),
-                workspace: workspace.clone(),
-                lease: lease.clone(),
-                cancel: cancel.clone(),
-            };
-            windows_net_run::prepare(
-                &p.network,
-                &p.manifest_digest,
-                &sandbox.native.net_allowlist,
-                &p.workspace,
-                &probe,
-                windows_net_run::global_cache(),
-            )
-            .await
-        }
-        None => windows_net_run::Plan::Off(None),
+    let probe = TreeProbe {
+        sandbox: sandbox.clone(),
+        workspace: workspace.clone(),
+        lease: lease.clone(),
+        cancel: cancel.clone(),
     };
-    let (net_env, run, unavailable) = match plan {
-        windows_net_run::Plan::On(run) => (run.env.clone(), Some(run), None),
-        windows_net_run::Plan::Off(error) => (BTreeMap::new(), None, error),
+    // Every decision lives in `prepare_provision` (unit-tested for each class): approved hosts
+    // that cannot be served fail the run here, before the payload and before the range is held
+    // (design 3.8, D13). This shell only propagates the error.
+    let plan = windows_net_run::prepare_provision(
+        provision.as_deref(),
+        &sandbox.native.net_allowlist,
+        &probe,
+        windows_net_run::global_cache(),
+    )
+    .await?;
+    let (net_env, run) = match plan {
+        windows_net_run::Plan::On(run) => (run.env.clone(), Some(run)),
+        windows_net_run::Plan::Off => (BTreeMap::new(), None),
     };
     let result = run_supervised(
         sandbox,
@@ -1888,15 +1893,7 @@ pub(super) async fn run(
     // The proxy stops here, whatever the run's outcome was, except when the Job's end is
     // unconfirmed: payload processes may still be alive, so it keeps holding the range.
     let released = !matches!(&result, Err(e) if e.code == "cleanup_failed");
-    let observed = match (run, unavailable) {
-        (Some(run), _) => Some(run.finish(released)),
-        (None, Some(error)) => Some(NetworkObservation {
-            hosts_approved: sandbox.native.net_allowlist.len() as u64,
-            unavailable: Some(error.message),
-            ..Default::default()
-        }),
-        (None, None) => None,
-    };
+    let observed = run.map(|run| run.finish(released));
     result.map(|mut output| {
         output.network = observed;
         output
@@ -1947,7 +1944,7 @@ async fn run_supervised(
                     .as_ref()
                     .map(|n| (n.ports.start, n.ports.end))
             });
-        windows_net_run::secure_range(&windows_net_run::Plan::Off(None), ports).await?
+        windows_net_run::secure_range(&windows_net_run::Plan::Off, ports).await?
     } else {
         None
     };
@@ -2123,6 +2120,54 @@ impl Sandbox {
             pinned,
         ))
     }
+}
+
+/// The failure rule for a run with approved hosts, from the lease after the admission: the
+/// provisioning state it recorded (Off, `Unavailable { code, .. }`, Proxy). Without a lease, or
+/// before the admission recorded a provisioning, it passes and the backend decides at launch
+/// (`windows_net_run::prepare_provision`), which stays the authority (D7-12).
+pub(super) fn network_readiness(lease: Option<&WorkspaceLease>) -> Result<()> {
+    let Some(lease) = lease else {
+        return Ok(());
+    };
+    let guard = lease.windows_tree.lock().unwrap();
+    match guard.as_ref() {
+        Some(p) => windows_net_run::access_ready(&p.network),
+        None => Ok(()),
+    }
+}
+
+/// Whether the configured Windows tree was provisioned with the network option, read from its
+/// manifest the way `ww sandbox net allow --global` does (no admission, no verification, no
+/// lease). A manifest that cannot be read passes: the sandbox itself is reported as broken
+/// elsewhere, and the launch decides.
+pub(super) fn network_support(sandbox: &Sandbox) -> Result<()> {
+    let Some(config) = sandbox.native.windows_process_tree.as_ref() else {
+        return Ok(());
+    };
+    let provisioned = std::fs::read(&config.provisioning)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map(|manifest| manifest.get("network_proxy").is_some_and(Value::is_object));
+    match provisioned {
+        Some(false) => windows_net_run::access_ready(&windows_provision::NetworkAccess::Off),
+        _ => Ok(()),
+    }
+}
+
+/// What the doctor reports for `capabilities.network_proxy`: the provisioning's network state
+/// after the launch verification, and a failed fence verdict that this process cached for the
+/// manifest (which stays until `ww` restarts).
+pub(super) async fn network_state(sandbox: &Sandbox) -> Result<()> {
+    let config = sandbox.native.windows_process_tree.as_ref().unwrap();
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&config.provisioning)?)?;
+    let path = manifest["workspace"]
+        .as_str()
+        .ok_or_else(|| WorkerError::new("sandbox_unavailable", "Missing provisioned workspace"))?;
+    let workspace = Workspace::open(path).await?;
+    let p = windows_provision::load(&config.provisioning, &workspace.path)?;
+    windows_net_run::access_ready(&p.network)?;
+    windows_net_run::cached_verdict(&p.manifest_digest, windows_net_run::global_cache())
 }
 
 pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {

@@ -14,7 +14,7 @@
 //! `unset PWD; exec "$@"` to the pipe. A scope that systemd did not create, or created with other
 //! limits, never runs the payload; neither does a host that dies first.
 //! All cgroup management happens here in the host, outside the sandbox.
-use super::linux_net_env::{self, CA_BUNDLE, CA_DIR};
+use super::linux_net_env::{self, CA_DIR};
 use super::linux_netns::{self, PROXY_PORT};
 use super::*;
 use crate::net_proxy::{self, Allowlist, ProxyConfig, ProxyHandle, SystemResolver};
@@ -387,7 +387,7 @@ pub(super) async fn description(
     let workspace_path = workspace.path.clone();
     let launcher = launcher.to_owned();
     let hosts = sandbox.native.net_allowlist.len();
-    let cargo = linux_net_env::cargo_online(&sandbox.native.net_allowlist);
+    let cargo = crate::net_proxy::cargo_online(&sandbox.native.net_allowlist);
     tokio::task::spawn_blocking(move || {
         let session = Session::check(&config)?;
         let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
@@ -414,7 +414,9 @@ pub(super) async fn description(
             "resource_scope":RESOURCE_SCOPE,
             "protected_paths":crate::protected_paths::POLICY_VERSION
         });
-        let network = offers_network(hosts, &linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE)));
+        // A CA problem keeps the descriptor of the offline run (D7-5): such a run never starts,
+        // the failure rule refuses it before approval and again in `prepare`.
+        let network = offers_network(hosts, &linux_net_env::ca_readiness());
         // Every variable the payload gets (design 13.5 M7): these entries, the payload
         // environment, and for a network run the proxy set named under `network_proxy`.
         let mut environment: Vec<String> = vec![
@@ -429,7 +431,7 @@ pub(super) async fn description(
         environment.extend(super::payload_env::descriptor_entries());
         description["environment"] = json!(environment);
         // Only a run that really gets the proxy says so; a host without a trusted CA bundle
-        // offers no network and describes itself as before.
+        // describes itself as before (its run with hosts fails, see `prepare`).
         if network {
             description["network_proxy"] = json!({
                 "hosts":hosts,
@@ -600,13 +602,11 @@ fn offers_network(hosts: usize, ca: &Result<()>) -> bool {
 }
 
 /// A network failure that keeps the payload from running at all.
-fn network_unavailable(detail: impl std::fmt::Display) -> WorkerError {
-    WorkerError::new(
-        "network_unavailable",
-        format!(
-            "The approved network could not be set up for this run; the program did not start: {detail}"
-        ),
-    )
+fn network_unavailable(
+    reason: super::net_failure::Reason,
+    detail: impl std::fmt::Display,
+) -> WorkerError {
+    super::net_failure::unavailable(reason, detail)
 }
 
 /// Everything a launch needs before the process exists.
@@ -627,8 +627,6 @@ pub(super) struct TreePlan {
     net_args: Vec<u8>,
     network: Option<TreeNetwork>,
     allowlist: Allowlist,
-    /// Plain-text reason when approved hosts exist but this run is offline anyway.
-    net_unavailable: Option<String>,
     /// The job scope once the launcher was seen in it: what an unconfirmed cleanup has to wait
     /// for (design 15.3).
     scope_dir: Option<PathBuf>,
@@ -648,31 +646,32 @@ pub(super) fn prepare(sandbox: &Sandbox, workspace: &Workspace) -> Result<TreePl
         .linux_process_tree
         .as_ref()
         .ok_or_else(|| unavailable("The Linux process-tree profile is not selected"))?;
+    let allowlist = sandbox.native.net_allowlist.clone();
+    let hosts = allowlist.len();
+    // Approved hosts whose CA bundle cannot be trusted fail here: `sandbox_network_ca_missing`,
+    // before the review guard began and before anything exists, not even a pipe (design 3.8).
+    // It is the first check, so the outcome does not depend on the systemd session of the host.
+    if hosts > 0 {
+        linux_net_env::ca_readiness()?;
+    }
     require_seccomp()?;
     let session = Session::check(config)?;
     let toolchain = current_toolchain(config, workspace)?;
     let (read, write) = gate_pipe().map_err(|_| unavailable("Cannot create the start gate"))?;
     let (info_read, info_write) =
         info_pipe().map_err(|_| unavailable("Cannot create the sandbox report pipe"))?;
-    let allowlist = sandbox.native.net_allowlist.clone();
-    let hosts = allowlist.len();
-    let ca = linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE));
     let mut net_args = Vec::new();
-    let (network, net_unavailable) = if offers_network(hosts, &ca) {
+    let network = if hosts > 0 {
         let network = TreeNetwork {
             token: net_proxy::server::generate_token(),
             hosts,
-            cargo: linux_net_env::cargo_online(&allowlist),
+            cargo: crate::net_proxy::cargo_online(&allowlist),
         };
         let env = linux_net_env::build(&network.token, PROXY_PORT, network.cargo);
         net_args = linux_net_env::setenv_args(&env);
-        (Some(network), None)
+        Some(network)
     } else {
-        let note = match (hosts, ca) {
-            (0, _) | (_, Ok(())) => None,
-            (_, Err(error)) => Some(format!("{}; the job runs without network", error.message)),
-        };
-        (None, note)
+        None
     };
     Ok(TreePlan {
         unit: format!("ww-job-{}", uuid::Uuid::new_v4().simple()),
@@ -688,7 +687,6 @@ pub(super) fn prepare(sandbox: &Sandbox, workspace: &Workspace) -> Result<TreePl
         net_args,
         network,
         allowlist,
-        net_unavailable,
         scope_dir: None,
     })
 }
@@ -731,16 +729,6 @@ impl TreePlan {
     /// Cargo stays offline unless the run was explicitly offered Cargo access.
     pub(super) fn cargo_offline(&self) -> bool {
         self.network.as_ref().is_none_or(|n| !n.cargo)
-    }
-    /// What the receipt says about a run that has approved hosts but no network (no CA bundle).
-    pub(super) fn offline_observation(&self) -> Option<NetworkObservation> {
-        self.net_unavailable
-            .as_ref()
-            .map(|reason| NetworkObservation {
-                hosts_approved: self.allowlist.len() as u64,
-                unavailable: Some(reason.clone()),
-                ..Default::default()
-            })
     }
     /// Descriptor number of the gate's read end, inherited by bubblewrap.
     pub(super) fn gate_fd(&self) -> Option<RawFd> {
@@ -883,7 +871,7 @@ impl TreePlan {
         let network = self.network.is_some();
         let fail = |error: WorkerError| {
             if network && error.code == "sandbox_unavailable" {
-                network_unavailable(error.message)
+                network_unavailable(super::net_failure::Reason::Listener, error.message)
             } else {
                 error
             }
@@ -917,7 +905,12 @@ impl TreePlan {
             linux_netns::listen_in(pid, PROXY_PORT, Duration::from_secs(3))
         })
         .await
-        .map_err(|_| network_unavailable("the listener worker failed"))??;
+        .map_err(|_| {
+            network_unavailable(
+                super::net_failure::Reason::Listener,
+                "the listener worker failed",
+            )
+        })??;
         let config = ProxyConfig {
             token: Some(net.token.clone()),
             ..Default::default()
@@ -929,7 +922,9 @@ impl TreePlan {
             Arc::new(SystemResolver),
         )
         .await
-        .map_err(|error| network_unavailable(error.message))?;
+        .map_err(|error| {
+            network_unavailable(super::net_failure::Reason::ProxyStart, error.message)
+        })?;
         scope.net = Some(ProxyRun {
             handle,
             hosts: net.hosts,
@@ -2080,14 +2075,65 @@ mod tests {
         assert!(parse_info_pid(&long).is_err());
     }
 
+    /// The descriptor offers the network only with hosts and a trusted CA (it stays as it is,
+    /// D7-5); a run with hosts and an untrusted CA never gets that far (next test).
     #[test]
-    fn the_network_is_offered_only_with_hosts_and_a_trusted_ca() {
+    fn the_descriptor_offers_the_network_only_with_hosts_and_a_trusted_ca() {
         let ok: Result<()> = Ok(());
         let missing: Result<()> = Err(WorkerError::new("sandbox_network_ca_missing", "x"));
         assert!(offers_network(1, &ok));
         assert!(!offers_network(0, &ok));
         assert!(!offers_network(3, &missing));
         assert!(!offers_network(0, &missing));
+    }
+
+    /// Design 3.8: approved hosts whose CA bundle cannot be trusted fail the start in `prepare`
+    /// (before the review guard, before anything exists) and through `Sandbox::run`, with the
+    /// CA code and not as an offline run. Without hosts the CA is not looked at. The CA path is
+    /// overridden under the lock every test with hosts takes (D7-11).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn approved_hosts_without_a_trusted_ca_fail_the_start() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("ws")).unwrap();
+        let workspace = Workspace::open(&base.path().join("ws")).await.unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.linux_process_tree = Some(LinuxProcessTreeConfig::default());
+        sandbox.native.net_allowlist = Allowlist::from_entries(["example.com"]);
+        let _ca = linux_net_env::override_ca(base.path().join("absent-ca.crt"));
+        let error = prepare(&sandbox, &workspace)
+            .err()
+            .expect("hosts without a trusted CA must fail");
+        assert_eq!(
+            error.code, "sandbox_network_ca_missing",
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("ca-certificates"),
+            "{}",
+            error.message
+        );
+        let error = sandbox
+            .run(
+                &workspace,
+                false,
+                &["/bin/true".into()],
+                ".",
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("the run must fail");
+        assert_eq!(
+            error.code, "sandbox_network_ca_missing",
+            "{}",
+            error.message
+        );
+        // Without hosts the CA is not looked at: whatever else fails, it is not the CA.
+        sandbox.native.net_allowlist = Allowlist::default();
+        if let Err(error) = prepare(&sandbox, &workspace) {
+            assert_ne!(error.code, "sandbox_network_ca_missing");
+        }
     }
 
     #[test]
@@ -2310,7 +2356,10 @@ mod tests {
             eprintln!("SKIP parked job: no session or bubblewrap");
             return None;
         }
-        if network && linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE)).is_err() {
+        if network && {
+            let _ca = linux_net_env::ca_test_lock();
+            linux_net_env::ca_readiness().is_err()
+        } {
             assert!(!tree_required(), "no trusted CA bundle on this host");
             eprintln!("SKIP parked network job: no trusted CA bundle");
             return None;
@@ -2323,7 +2372,11 @@ mod tests {
             sandbox.native.net_allowlist = Allowlist::from_entries(hosts.iter().copied());
         }
         let workspace = Workspace::open(&base.path().join("ws")).await.unwrap();
-        let mut plan = prepare(&sandbox, &workspace).unwrap();
+        let mut plan = {
+            // `prepare` reads the CA path: no other test may have it overridden meanwhile.
+            let _ca = network.then(linux_net_env::ca_test_lock);
+            prepare(&sandbox, &workspace).unwrap()
+        };
         let argv = [
             "/bin/sh".to_owned(),
             "-c".to_owned(),

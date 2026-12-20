@@ -2,6 +2,7 @@
 //! tab, the boundary line in process approvals and the per-run sandbox receipt line.
 //!
 //! The rendering functions are pure (JSON in, text out) so they can be snapshot tested.
+use crate::cli_sandbox_net::ListUse;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -16,6 +17,7 @@ const KIB: u64 = 1 << 10;
 const RECEIPT_FILE: &str = "incomplete-run.json";
 
 static HOST_SANDBOX: OnceLock<Sandbox> = OnceLock::new();
+static HOST_LIST_USE: OnceLock<ListUse> = OnceLock::new();
 static OUTSIDE_TREE_WORKSPACE: OnceLock<Option<PathBuf>> = OnceLock::new();
 static OUTSIDE_TREE_MANIFEST: OnceLock<Option<PathBuf>> = OnceLock::new();
 static OUTSIDE_TREE_ATTACHED: OnceLock<Vec<PathBuf>> = OnceLock::new();
@@ -101,6 +103,16 @@ fn host_sandbox() -> Sandbox {
     HOST_SANDBOX.get().cloned().unwrap_or_default()
 }
 
+/// Remember how this process uses the user host list (the one decision of
+/// `cli_net_flags::list_use`), so the TUI panel says what this process does.
+pub fn set_host_list_use(list_use: ListUse) {
+    let _ = HOST_LIST_USE.set(list_use);
+}
+
+fn host_list_use() -> ListUse {
+    HOST_LIST_USE.get().copied().unwrap_or_default()
+}
+
 /// Host facts that the doctor JSON does not contain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DoctorContext {
@@ -128,6 +140,16 @@ pub struct DoctorContext {
     /// folders: repositories the sandbox owns there are then not inert for git. Only looked up
     /// when folders are attached.
     pub git_trust: GitTrust,
+    /// The user host list (path and state), looked up by [`context_for`]; `None` when it was not
+    /// looked up (the section is then left out).
+    pub net_hosts: Option<crate::cli_sandbox_net::HostListView>,
+    /// How the process that shows the list uses it: decides who is said to refuse process
+    /// starts while the list is unusable.
+    pub list_use: ListUse,
+    /// How many hosts the startup view of this process approves (flags, `--grants`, the list as
+    /// this process reads it): with the user list for a command that starts no session, they
+    /// decide whether a sandbox that cannot serve hosts is a problem (design 3.8, D13).
+    pub session_hosts: usize,
 }
 
 /// `safe.directory` as it concerns attached folders: everything (`*`), or these folders (an
@@ -293,9 +315,9 @@ fn git_trust_of(attachments: &[(PathBuf, String, String)]) -> GitTrust {
 }
 
 /// [`context_for`] off the async threads: it scans attached folders (bounded, but disk work).
-pub async fn context_for_blocking(sandbox: &Sandbox) -> DoctorContext {
+pub async fn context_for_blocking(sandbox: &Sandbox, list_use: ListUse) -> DoctorContext {
     let sandbox = sandbox.clone();
-    tokio::task::spawn_blocking(move || context_for(&sandbox))
+    tokio::task::spawn_blocking(move || context_for(&sandbox, list_use))
         .await
         .unwrap_or_default()
 }
@@ -354,7 +376,9 @@ pub fn run_active_refusal(what: &str) -> String {
 }
 
 /// Collect the host facts for `sandbox`; reads the manifest and scans attached folders.
-pub fn context_for(sandbox: &Sandbox) -> DoctorContext {
+/// `list_use` is how the calling process uses the user host list (`NoSession` for the commands
+/// that start no session).
+pub fn context_for(sandbox: &Sandbox, list_use: ListUse) -> DoctorContext {
     let manifest = sandbox
         .native
         .windows_process_tree
@@ -379,6 +403,11 @@ pub fn context_for(sandbox: &Sandbox) -> DoctorContext {
         sandbox_owned_metadata: sandbox_owned_metadata_of(manifest_for_scan.as_deref()),
         git_trust: git_trust_of(&attachments),
         attachments,
+        // Found the one way every command finds it (`user_hosts::default_path`), whatever the
+        // process reads, so the TUI panel and `ww sandbox doctor` show the same file.
+        net_hosts: Some(crate::cli_sandbox_net::HostListView::read_default()),
+        list_use,
+        session_hosts: sandbox.native.net_allowlist.len(),
     }
 }
 
@@ -628,6 +657,57 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
             note: None,
         });
     }
+    // An unusable user host list makes the processes that read it refuse every sandboxed
+    // process start (design D12). A session that does not read it has nothing to fix (no
+    // entry); a command without a session names the processes that do.
+    if let Some(view) = &ctx.net_hosts
+        && let Some(code) = view.refusal_code()
+        && let Some(note) = match ctx.list_use {
+            ListUse::NoSession => Some(
+                "`ww run`, `ww tui`, `ww resume` and `ww rpc --net-user-hosts` refuse every sandboxed process start until the user host list is fixed (the section above names the file and the reason).",
+            ),
+            ListUse::Read => Some(
+                "This session refuses every sandboxed process start until the user host list is fixed (the section above names the file and the reason).",
+            ),
+            ListUse::NotRead(_) => None,
+        }
+    {
+        problems.push(Problem {
+            area: "Network approvals",
+            code: code.into(),
+            detail: view.problem().unwrap_or_default().into(),
+            note: Some(note),
+        });
+    }
+    // The failure rule (design 3.8, D13): a sandbox that cannot serve approved hosts refuses every
+    // process start that carries hosts. It is a problem exactly when hosts exist: the startup
+    // view of this process, or the user list for a command that starts no session (it would
+    // read the list) and for a session that reads it. A process that uses no hosts (`--net-off`,
+    // a `--grants` deny) has nothing to fix.
+    let capability = &report["capabilities"]["network_proxy"];
+    let listed_hosts = match (&ctx.net_hosts, ctx.list_use) {
+        (
+            Some(crate::cli_sandbox_net::HostListView {
+                state: crate::cli_sandbox_net::HostListState::Loaded(hosts),
+                ..
+            }),
+            ListUse::NoSession | ListUse::Read,
+        ) => hosts.len(),
+        _ => 0,
+    };
+    if capability["available"] == false
+        && (ctx.session_hosts > 0 || listed_hosts > 0)
+        && let Some((code, detail)) = error_of(capability)
+    {
+        problems.push(Problem {
+            area: "Network support",
+            code,
+            detail,
+            note: Some(
+                "A process that uses approved hosts refuses every sandboxed process start while this stands. Start it with --net-off to work without them.",
+            ),
+        });
+    }
     // The receipt exists while a run is active: that is no problem, and no recovery applies.
     if ctx.receipt_exists && ctx.run_active != Some(true) {
         problems.push(Problem {
@@ -676,14 +756,48 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
             ),
         };
         out.push_str(&text);
-        if contract["network_proxy"].is_object() && network_state(contract) == NetworkState::Blocked
+        // Whether this sandbox can serve approved hosts at all (the report key is absent in
+        // reports of older versions: then nothing is said).
+        match capability["available"].as_bool() {
+            Some(true) => out.push_str("  This sandbox can serve approved hosts.\n"),
+            Some(false) => out.push_str(
+                "  This sandbox cannot serve approved hosts: a process that uses some refuses every sandboxed start.\n",
+            ),
+            None => {}
+        }
+        let blocked = network_state(contract) == NetworkState::Blocked;
+        // The hosts of the user list, when the list was read and holds some.
+        let listed = match &ctx.net_hosts {
+            Some(crate::cli_sandbox_net::HostListView {
+                state: crate::cli_sandbox_net::HostListState::Loaded(hosts),
+                ..
+            }) => hosts.len(),
+            _ => 0,
+        };
+        if blocked && listed > 0 && ctx.list_use == ListUse::NoSession {
+            // This check starts no session, so it counts none of the list's hosts; saying
+            // "none is approved yet" would contradict the list shown below.
+            out.push_str(&format!(
+                "  This check runs without the user host list, so it counts no approved host. `ww run`, `ww tui`, `ww resume` and `ww rpc --net-user-hosts` add the {listed} {} of that list (see Network approvals below).\n",
+                if listed == 1 { "host" } else { "hosts" }
+            ));
+        } else if contract["network_proxy"].is_object()
+            && blocked
+            && !matches!(ctx.list_use, ListUse::NotRead(_))
         {
             out.push_str(
-                "  A local proxy is set up for approved hosts (git, pip), but none is approved yet.\n  Approve one with: ww sandbox net allow <host>\n",
+                "  A local proxy is set up for approved hosts (git, pip), but none is approved yet.\n  Approve one for every project with: ww sandbox net allow --global <host>\n  or for one run only with: ww run --net-allow <host> / ww tui --net-allow <host>\n",
             );
         }
     } else {
         out.push_str("  Not checked until the sandbox works. Process tools stay off.\n");
+    }
+
+    out.push_str(
+        "\nNetwork approvals\n  Hosts are reachable only when approved. Two routes:\n    This run only:      ww run --net-allow <host> or ww tui --net-allow <host> (also --net-preset <name>; nothing is stored)\n    Every project:      ww sandbox net allow --global <host> (stored in the user host list; asks you to confirm)\n",
+    );
+    if let Some(view) = &ctx.net_hosts {
+        out.push_str(&view.text(werk_worker::now_ms(), ctx.list_use));
     }
 
     out.push_str("\nProcesses and limits\n");
@@ -881,6 +995,77 @@ pub fn boundary_line(sandbox: &Value) -> Option<String> {
     Some(parts.join(crate::cli_console::sep()))
 }
 
+/// The lines both approval prompts (`ww run` and the TUI) print above the request JSON: the
+/// boundary line (from `description["arguments"]["sandbox"]`) and the reachable-hosts block,
+/// joined by a newline. `None` when neither exists. The one place that decides what they show.
+pub fn approval_prompt_lines(description: &Value) -> Option<String> {
+    let parts: Vec<String> = [
+        boundary_line(&description["arguments"]["sandbox"]),
+        reachable_hosts_text(description),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// The reachable hosts of a networked process for the approval dialog (design 3.5, D4-6): one
+/// header line and one line per host with where it came from. Hosts come only from
+/// `description["reachable_hosts"]` of the approval request (not the doctor's `network_hosts`);
+/// the request can come from a stored session, so an entry that is no object with a plain
+/// string `host`, or whose host is not a canonical allowlist entry
+/// ([`crate::net_proxy::is_canonical_entry`]: lower-case, with port, no control or format
+/// characters), is skipped, and `from` values that are not known origins add no label.
+/// At most 20 hosts are listed; the rest is counted. `None` when there is nothing to list.
+pub fn reachable_hosts_text(description: &Value) -> Option<String> {
+    const MAX_LISTED: usize = 20;
+    let entries: Vec<(&str, Vec<&'static str>)> = description["reachable_hosts"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            let host = entry.get("host")?.as_str()?;
+            if !crate::net_proxy::is_canonical_entry(host) {
+                return None;
+            }
+            let labels = entry
+                .get("from")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|origin| match origin.as_str()? {
+                    "user_list" => Some("your user list (every project)"),
+                    "this_process" => Some("this process (--net-allow, --net-preset or --grants)"),
+                    "session_policy" => Some("the session policy"),
+                    _ => None,
+                })
+                .collect();
+            Some((host, labels))
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let listed = &entries[..entries.len().min(MAX_LISTED)];
+    let width = listed
+        .iter()
+        .map(|(host, _)| host.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut text = String::from("Reachable hosts (only these, through the local proxy):");
+    for (host, labels) in listed {
+        let line = format!("  {host:<width$}  {}", labels.join(" + "));
+        text.push('\n');
+        text.push_str(line.trim_end());
+    }
+    if entries.len() > MAX_LISTED {
+        text.push_str(&format!(
+            "\n  ... and {} more (see the JSON below)",
+            entries.len() - MAX_LISTED
+        ));
+    }
+    Some(text)
+}
+
 /// The failed tool's own message (`data.message`: for example the busy proxy port of
 /// `network_range_busy`), cleaned for the console and bounded. It can carry text that came from
 /// outside (paths, OS errors), so control and format characters are removed first.
@@ -971,7 +1156,7 @@ fn receipt_line_with(
         parts.push(part);
     }
     let mut line = format!("sandbox: {}", parts.join(crate::cli_console::sep()));
-    for note in network_notes(data, &hosts) {
+    for note in network_notes(&hosts) {
         line.push_str("\n  ");
         line.push_str(&note);
     }
@@ -1017,15 +1202,9 @@ fn network_part(
 }
 
 /// Local-only lines below the receipt: which hosts were denied (names stay on this machine,
-/// never in metrics) with the way to approve them, or why a provisioned network was not offered.
-fn network_notes(
-    data: &Value,
-    hosts: &[werk_worker::runtime::network_notes::NoteHost],
-) -> Vec<String> {
+/// never in metrics) with the way to approve them.
+fn network_notes(hosts: &[werk_worker::runtime::network_notes::NoteHost]) -> Vec<String> {
     let mut notes = Vec::new();
-    if let Some(reason) = data["net_unavailable"].as_str() {
-        notes.push(format!("network not available: {reason}"));
-    }
     if !hosts.is_empty() {
         // The names come from the sandbox: at most 16 are shown, each already sanitised.
         let shown = &hosts[..hosts.len().min(MAX_DENIED_SHOWN)];
@@ -1040,15 +1219,21 @@ fn network_notes(
         notes.push(format!(
             "denied hosts (requested by the sandbox, not verified): {list}"
         ));
-        // Only a host that survived sanitising unchanged is offered as a command.
+        // The names come from the code in the sandbox, so none of them is ever offered as a
+        // ready-to-paste approval for every project. Only a host that survived sanitising
+        // unchanged is offered, and only with the route that ends with the process.
         let mut exact = shown.iter().filter(|h| h.exact).peekable();
         if exact.peek().is_some() {
             notes.push(
-                "approve with these commands (add --project to keep one), then run the command again:"
+                "to allow one for this run only, start it again with --net-allow (nothing is stored):"
                     .to_owned(),
             );
-            notes.extend(exact.map(|h| format!("  `ww sandbox net allow {}`", h.text)));
+            notes.extend(exact.map(|h| format!("  `ww run --net-allow {}`", h.text)));
         }
+        notes.push(
+            "to approve hosts for every project, see `ww sandbox net allow --global` (check each name first: programs in the sandbox can send data to an approved host)"
+                .to_owned(),
+        );
     }
     notes
 }
@@ -1125,8 +1310,8 @@ pub fn audit(
 }
 
 /// Run the doctor and render the summary; used by the CLI and the TUI.
-pub async fn summary(sandbox: &Sandbox, verbose: bool) -> (String, bool) {
-    let ctx = context_for_blocking(sandbox).await;
+pub async fn summary(sandbox: &Sandbox, verbose: bool, list_use: ListUse) -> (String, bool) {
+    let ctx = context_for_blocking(sandbox, list_use).await;
     match sandbox.doctor().await {
         Ok(report) => (
             render_doctor(&report, &ctx, verbose),
@@ -1185,7 +1370,8 @@ impl SandboxPanel {
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
                     handle.spawn(async move {
-                        let (text, available) = summary(&host_sandbox(), false).await;
+                        let (text, available) =
+                            summary(&host_sandbox(), false, host_list_use()).await;
                         let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                         if state.generation == generation && state.finished.is_none() {
                             state.attention = !available || text.contains("\nProblems\n");
@@ -1335,6 +1521,11 @@ Files
 
 Network
   Blocked for programs started by the agent.
+
+Network approvals
+  Hosts are reachable only when approved. Two routes:
+    This run only:      ww run --net-allow <host> or ww tui --net-allow <host> (also --net-preset <name>; nothing is stored)
+    Every project:      ww sandbox net allow --global <host> (stored in the user host list; asks you to confirm)
 
 Processes and limits
   up to 64 processes, 8 GiB memory, 5 min CPU time, 10 min wall time, 1 MiB output per stream
@@ -1578,6 +1769,152 @@ Use --verbose for identifiers or --json for the full report.
         assert!(run_active_refusal("attach").contains("`sandbox_busy`"));
     }
 
+    fn hosts_description(hosts: Value) -> Value {
+        json!({"tool": "process.run", "reachable_hosts": hosts})
+    }
+
+    #[test]
+    fn the_approval_lists_each_host_with_its_origins() {
+        let text = reachable_hosts_text(&hosts_description(json!([
+            {"host": "github.com:443", "from": ["user_list"]},
+            {"host": "index.crates.io:443", "from": ["this_process"]},
+            {"host": "a.example:8443", "from": ["session_policy"]},
+            {"host": "b.example:443", "from": ["user_list", "this_process", "session_policy"]},
+        ])))
+        .unwrap();
+        assert_eq!(
+            text,
+            "Reachable hosts (only these, through the local proxy):\n  \
+             github.com:443       your user list (every project)\n  \
+             index.crates.io:443  this process (--net-allow, --net-preset or --grants)\n  \
+             a.example:8443       the session policy\n  \
+             b.example:443        your user list (every project) + this process \
+             (--net-allow, --net-preset or --grants) + the session policy"
+        );
+    }
+
+    #[test]
+    fn at_most_twenty_hosts_are_listed_then_a_count() {
+        let hosts: Vec<Value> = (0..23)
+            .map(|n| json!({"host": format!("h{n:02}.example:443"), "from": ["user_list"]}))
+            .collect();
+        let text = reachable_hosts_text(&hosts_description(Value::Array(hosts))).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1 + 20 + 1, "{text}");
+        assert!(lines[20].contains("h19.example:443"));
+        assert_eq!(lines[21], "  ... and 3 more (see the JSON below)");
+        // Exactly twenty: no count line.
+        let hosts: Vec<Value> = (0..20)
+            .map(|n| json!({"host": format!("h{n:02}.example:443"), "from": ["user_list"]}))
+            .collect();
+        let text = reachable_hosts_text(&hosts_description(Value::Array(hosts))).unwrap();
+        assert!(!text.contains("more"), "{text}");
+    }
+
+    /// An approval request as the engine builds it: `arguments.sandbox` and, for a proxy, the
+    /// reachable hosts.
+    fn request_description(sandbox: Value, hosts: Option<Value>) -> Value {
+        let mut description = json!({"tool": "process.run", "arguments": {"sandbox": sandbox}});
+        if let Some(hosts) = hosts {
+            description["reachable_hosts"] = hosts;
+        }
+        description
+    }
+
+    /// Both approval prompts (`ww run` and the TUI) print this text above the JSON.
+    #[test]
+    fn the_approval_prompt_lines_hold_the_boundary_and_the_reachable_hosts() {
+        let sandbox = json!({"backend":"windows-account-job-tree","network":"proxy",
+            "network_proxy":{"hosts":2},"effective_process_limit":8,"limits":{"processes":8}});
+        let description = request_description(
+            sandbox.clone(),
+            Some(json!([
+                {"host": "a.example:443", "from": ["user_list"]},
+                {"host": "b.example:8443", "from": ["this_process"]},
+            ])),
+        );
+        let text = approval_prompt_lines(&description).unwrap();
+        let boundary = boundary_line(&sandbox).unwrap();
+        let hosts = reachable_hosts_text(&description).unwrap();
+        assert_eq!(text, format!("{boundary}\n{hosts}"));
+        assert!(text.contains("(2 hosts approved)"), "{text}");
+        assert!(text.contains("  a.example:443"), "{text}");
+    }
+
+    #[test]
+    fn an_offline_approval_has_only_the_boundary_line() {
+        let sandbox = json!({"backend":"windows-account-job-tree","network":false,
+            "effective_process_limit":8,"limits":{"processes":8}});
+        let description = request_description(sandbox.clone(), None);
+        assert_eq!(approval_prompt_lines(&description), boundary_line(&sandbox));
+        assert!(
+            !approval_prompt_lines(&description)
+                .unwrap()
+                .contains("Reachable hosts")
+        );
+        // Neither a boundary nor hosts: nothing to print.
+        assert_eq!(approval_prompt_lines(&json!({"tool": "files.read"})), None);
+    }
+
+    #[test]
+    fn only_canonical_host_entries_are_listed() {
+        let text = reachable_hosts_text(&hosts_description(json!([
+            {"host": "a.example:443", "from": ["user_list"]},
+            {"host": "[::1]:443", "from": ["user_list"]},
+            {"host": "A.example:443", "from": ["user_list"]},
+            {"host": "a.example", "from": ["user_list"]},
+            {"host": "a.example:443\u{202e}", "from": ["user_list"]},
+            {"host": "a\u{7}.example:443", "from": ["user_list"]},
+            {"host": " a.example:443", "from": ["user_list"]},
+            {"host": "a.example:0443", "from": ["user_list"]},
+        ])))
+        .unwrap();
+        assert_eq!(
+            text,
+            "Reachable hosts (only these, through the local proxy):\n  \
+             a.example:443  your user list (every project)\n  \
+             [::1]:443      your user list (every project)"
+        );
+        // Nothing canonical: no block.
+        let none = hosts_description(json!([{"host": "A.example:443"}, {"host": "a.example"}]));
+        assert_eq!(reachable_hosts_text(&none), None);
+    }
+
+    #[test]
+    fn malformed_network_hosts_are_skipped_without_a_panic() {
+        // Entries that are no object with a plain string `host` are skipped; `from` values that
+        // are not known strings add no label.
+        let text = reachable_hosts_text(&hosts_description(json!([
+            7,
+            null,
+            "bare",
+            {"from": ["user_list"]},
+            {"host": 5, "from": ["user_list"]},
+            {"host": {"x": 1}},
+            {"host": "bad\u{1b}[31m.example:443", "from": ["user_list"]},
+            {"host": "ok.example:443", "from": [1, null, "user_list", "unknown"]},
+            {"host": "bare-host.example:443"},
+        ])))
+        .unwrap();
+        assert_eq!(
+            text,
+            "Reachable hosts (only these, through the local proxy):\n  \
+             ok.example:443         your user list (every project)\n  \
+             bare-host.example:443"
+        );
+        // Nothing usable, or not a list, or absent: no block at all.
+        for description in [
+            hosts_description(json!([1, "x", {}])),
+            hosts_description(json!([])),
+            hosts_description(json!("github.com:443")),
+            hosts_description(json!({"host": "a:1"})),
+            json!({"tool": "process.run"}),
+            Value::Null,
+        ] {
+            assert_eq!(reachable_hosts_text(&description), None, "{description}");
+        }
+    }
+
     #[test]
     fn doctor_summary_for_unconfigured_windows_and_missing_manifest() {
         let text = render_doctor(&tree_report(), &ctx("windows"), false);
@@ -1602,13 +1939,14 @@ Use --verbose for identifiers or --json for the full report.
             Some(werk_worker::runtime::WindowsProcessTreeConfig {
                 provisioning: manifest.clone(),
             });
-        let none = context_for(&sandbox);
+        let none = context_for(&sandbox, ListUse::NoSession);
         assert!(!none.manifest_exists && !none.receipt_exists);
         #[cfg(windows)]
         assert_eq!(none.run_active, Some(false));
         std::fs::write(&manifest, "{}").unwrap();
         std::fs::write(dir.join(RECEIPT_FILE), "{}").unwrap();
-        let some = context_for(&sandbox);
+        let some = context_for(&sandbox, ListUse::NoSession);
+        assert_eq!(some.list_use, ListUse::NoSession);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(some.manifest_exists && some.receipt_exists);
     }
@@ -1921,10 +2259,16 @@ Use --verbose for identifiers or --json for the full report.
             ),
             "{line}"
         );
+        // A name chosen by the sandbox is offered only with the route that ends with the
+        // process; the global route is named without any host name.
         assert!(
-            line.contains("ww sandbox net allow github.com:443"),
+            line.contains("`ww run --net-allow github.com:443`"),
             "{line}"
         );
+        assert!(line.contains("ww sandbox net allow --global"), "{line}");
+        assert!(!line.contains("--global github.com"), "{line}");
+        assert!(!line.contains("net allow github.com"), "{line}");
+        assert!(!line.contains("--project"), "{line}");
         // A name that was changed by sanitising is shown, but never offered as a command.
         let lossy = |id: &str| {
             (id == "note-1")
@@ -1932,12 +2276,17 @@ Use --verbose for identifiers or --json for the full report.
         };
         let line = receipt_line_with(&with_hosts, &lossy).unwrap();
         assert!(line.contains("evil?host.example, pypi.org:443"), "{line}");
-        assert!(line.contains("net allow pypi.org:443"), "{line}");
-        assert!(!line.contains("net allow evil"), "{line}");
+        assert!(line.contains("net-allow pypi.org:443"), "{line}");
+        assert!(!line.contains("net-allow evil"), "{line}");
+        assert!(
+            !line.contains("--global pypi") && !line.contains("--global evil"),
+            "{line}"
+        );
         let only_lossy =
             |id: &str| (id == "note-1").then(|| vec![host("evil?host.example", false)]);
         let line = receipt_line_with(&with_hosts, &only_lossy).unwrap();
-        assert!(!line.contains("approve with"), "{line}");
+        assert!(!line.contains("--net-allow"), "{line}");
+        assert!(!line.contains("--global evil"), "{line}");
         // Every exact host gets its own command; the list is bounded and says what is left.
         let many = |id: &str| {
             (id == "note-1").then(|| {
@@ -1952,29 +2301,31 @@ Use --verbose for identifiers or --json for the full report.
         assert!(line.contains("21 denied hosts"), "{line}");
         assert!(line.contains("and 5 more"), "{line}");
         assert!(
-            line.contains("`ww sandbox net allow h0.example:443`"),
+            line.contains("`ww run --net-allow h0.example:443`"),
             "{line}"
         );
         assert!(
-            line.contains("`ww sandbox net allow h14.example:443`"),
+            line.contains("`ww run --net-allow h14.example:443`"),
             "{line}"
         );
         assert!(
             !line.contains("h15.example") && !line.contains("h19.example"),
             "{line}"
         );
-        assert!(!line.contains("net allow evil"), "{line}");
+        assert!(!line.contains("net-allow evil"), "{line}");
+        assert!(
+            !line.contains("--global h"),
+            "no global approval of a chosen name: {line}"
+        );
         assert!(line.lines().count() <= 2 + 2 * 16, "{line}");
-        // A provisioned but unavailable network says so in plain text.
-        let down = json!({"sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
+        // An old stored result may still carry the removed `net_unavailable` note: nothing
+        // reads it any more (task 7, M3), and no receipt line is made from it.
+        let old = json!({"sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
             "exit_class":"zero","cleanup_confirmed":true},
             "net_unavailable":"A loopback port outside the proxy range was reachable inside the sandbox. This run has no network."});
-        let line = receipt_line(&down).unwrap();
-        assert!(
-            line.contains("network not available: A loopback port"),
-            "{line}"
-        );
-        assert!(!line.contains("network: "), "{line}");
+        let line = receipt_line(&old).unwrap();
+        assert!(!line.contains("network not available"), "{line}");
+        assert!(!line.contains("A loopback port"), "{line}");
         // Runs without the proxy are unchanged.
         let plain =
             json!({"sandbox_receipt":{"schema":1,"backend":"bubblewrap","exit_class":"zero"}});
@@ -2017,7 +2368,314 @@ Use --verbose for identifiers or --json for the full report.
         let report = json!({"capabilities":{"files":{"available":true},"process":{"available":true,"contract":idle}},"resource_limits":limits()});
         let text = render_doctor(&report, &DoctorContext::default(), false);
         assert!(text.contains("Blocked for programs"), "{text}");
-        assert!(text.contains("ww sandbox net allow <host>"), "{text}");
+        assert!(
+            text.contains("ww sandbox net allow --global <host>"),
+            "{text}"
+        );
+        assert!(text.contains("ww run --net-allow <host>"), "{text}");
+        assert!(text.contains("ww tui --net-allow <host>"), "{text}");
+    }
+
+    fn net_ctx(state: crate::cli_sandbox_net::HostListState) -> DoctorContext {
+        DoctorContext {
+            platform: "linux".into(),
+            net_hosts: Some(crate::cli_sandbox_net::HostListView {
+                path: Some(PathBuf::from("/cfg/werkworker/network-hosts.json")),
+                state,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn doctor_names_both_routes_and_the_state_of_the_user_host_list() {
+        use crate::cli_sandbox_net::{HostListState as S, ListedHost};
+        // Both routes, and the resolved path, in every state.
+        for state in [
+            S::Missing,
+            S::Loaded(vec![ListedHost {
+                resource: "github.com:443".into(),
+                expires_at_ms: None,
+            }]),
+        ] {
+            let text = render_doctor(&tree_report(), &net_ctx(state), false);
+            assert!(text.contains("\nNetwork approvals\n"), "{text}");
+            for route in [
+                "ww sandbox net allow --global <host>",
+                "ww run --net-allow <host>",
+                "ww tui --net-allow <host>",
+            ] {
+                assert!(text.contains(route), "{route}\n{text}");
+            }
+            assert!(
+                text.contains("/cfg/werkworker/network-hosts.json"),
+                "{text}"
+            );
+            assert!(!text.contains("\nProblems\n"), "{text}");
+        }
+        let text = render_doctor(&tree_report(), &net_ctx(S::Missing), false);
+        assert!(text.contains("State: missing"), "{text}");
+        let text = render_doctor(
+            &tree_report(),
+            &net_ctx(S::Loaded(vec![ListedHost {
+                resource: "github.com:443".into(),
+                expires_at_ms: None,
+            }])),
+            false,
+        );
+        assert!(text.contains("State: loaded, 1 host approved"), "{text}");
+        assert!(text.contains("github.com:443  until revoked"), "{text}");
+        // An unusable list: the full reason, the consequence, the fix, and a problem entry (so
+        // the TUI panel asks for attention).
+        for (state, code, word) in [
+            (
+                S::Untrusted("/cfg/werkworker/network-hosts.json is writable by others".into()),
+                "network_hosts_untrusted",
+                "writable by others",
+            ),
+            (
+                S::Invalid("/cfg/werkworker/network-hosts.json: version 9 is not supported".into()),
+                "network_hosts_invalid",
+                "version 9 is not supported",
+            ),
+        ] {
+            let text = render_doctor(&tree_report(), &net_ctx(state), false);
+            assert!(text.contains("Sandbox: ready, with open issues"), "{text}");
+            assert!(text.contains(word), "{text}");
+            // The doctor starts no session: it names the processes that read the list.
+            assert!(
+                text.contains(&format!(
+                    "`ww run`, `ww tui`, `ww resume` and `ww rpc --net-user-hosts` refuse every sandboxed process start ({code}), even one that needs no network"
+                )),
+                "{text}"
+            );
+            assert!(text.contains("Fix:"), "{text}");
+            assert!(text.contains("\nProblems\n"), "{text}");
+            assert!(text.contains(&format!("[{code}]")), "{text}");
+            assert!(
+                text.contains("`ww run`, `ww tui`, `ww resume` and `ww rpc --net-user-hosts` refuse every sandboxed process start until the user host list is fixed (the section above names the file and the reason)."),
+                "{text}"
+            );
+        }
+        // No bare environment: with no absolute configuration folder the list is unavailable.
+        let text = render_doctor(&tree_report(), &net_ctx(S::Unavailable), false);
+        assert!(text.contains("State: unavailable"), "{text}");
+        assert!(!text.contains("\nProblems\n"), "{text}");
+        // A context that did not look the list up shows the routes but no list state.
+        let text = render_doctor(&tree_report(), &DoctorContext::default(), false);
+        assert!(
+            text.contains("ww sandbox net allow --global <host>"),
+            "{text}"
+        );
+        assert!(!text.contains("User host list"), "{text}");
+    }
+
+    /// Review net-3 I-1: the Problem entry and the section say who refuses; a session that does
+    /// not read the list has no Problem entry and says why.
+    #[test]
+    fn the_problem_entry_follows_how_the_process_uses_the_list() {
+        use crate::cli_sandbox_net::HostListState as S;
+        let broken = || S::Invalid("/cfg/werkworker/network-hosts.json: it does not parse".into());
+        let with = |list_use| DoctorContext {
+            list_use,
+            ..net_ctx(broken())
+        };
+        // This session reads the list.
+        let text = render_doctor(&tree_report(), &with(ListUse::Read), false);
+        assert!(text.contains("Sandbox: ready, with open issues"), "{text}");
+        assert!(text.contains("\nProblems\n"), "{text}");
+        assert!(
+            text.contains("This session refuses every sandboxed process start until the user host list is fixed (the section above names the file and the reason)."),
+            "{text}"
+        );
+        assert!(
+            text.contains("this session refuses every sandboxed process start (network_hosts_invalid), even one that needs no network."),
+            "{text}"
+        );
+        assert!(!text.contains("does not read the list"), "{text}");
+        // This session does not read it: the reason, no consequence for it, no Problem entry.
+        let why = "its --grants file denies net.proxy";
+        let text = render_doctor(&tree_report(), &with(ListUse::NotRead(why)), false);
+        assert!(text.contains("Sandbox: ready\n"), "{text}");
+        assert!(!text.contains("\nProblems\n"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "This session does not read the list ({why}): it neither adds hosts nor refuses process starts here."
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("Processes that read it (`ww run`, `ww tui`, `ww resume`, `ww rpc --net-user-hosts`) refuse every sandboxed process start (network_hosts_invalid) while it is in this state."),
+            "{text}"
+        );
+        assert!(!text.contains("[network_hosts_invalid]"), "{text}");
+        // The line is also there for a list that loaded.
+        let loaded = DoctorContext {
+            list_use: ListUse::NotRead(why),
+            ..net_ctx(S::Loaded(vec![crate::cli_sandbox_net::ListedHost {
+                resource: "github.com:443".into(),
+                expires_at_ms: None,
+            }]))
+        };
+        let text = render_doctor(&tree_report(), &loaded, false);
+        assert!(
+            text.contains("This session does not read the list"),
+            "{text}"
+        );
+        assert!(text.contains("github.com:443"), "{text}");
+    }
+
+    // T7 (D13, M4): the doctor's "Network support" problem exists exactly when approved hosts
+    // exist and the sandbox cannot serve them.
+
+    fn without_support() -> Value {
+        let mut report = tree_report();
+        report["capabilities"]["network_proxy"] = json!({
+            "available": false,
+            "error": {"code": "network_unavailable", "message": "The approved network could not be set up for this run; the program did not start: this sandbox cannot serve approved hosts. Use --net-off."}
+        });
+        report
+    }
+
+    #[test]
+    fn a_sandbox_that_cannot_serve_hosts_is_a_problem_only_when_hosts_exist() {
+        let session = |n| DoctorContext {
+            session_hosts: n,
+            ..Default::default()
+        };
+        // Session hosts exist: a Problem with its own area, the code, the fix and the way out.
+        let text = render_doctor(&without_support(), &session(2), false);
+        assert!(text.contains("\nProblems\n"), "{text}");
+        assert!(text.contains("Network support"), "{text}");
+        assert!(text.contains("[network_unavailable]"), "{text}");
+        assert!(text.contains("--net-off"), "{text}");
+        assert!(text.contains("Sandbox: ready, with open issues"), "{text}");
+        assert!(
+            text.contains("cannot serve approved hosts"),
+            "the network section says it: {text}"
+        );
+        // No host anywhere: nothing to fix, no Problem.
+        let text = render_doctor(&without_support(), &session(0), false);
+        assert!(!text.contains("\nProblems\n"), "{text}");
+        assert!(!text.contains("[network_unavailable]"), "{text}");
+        // A sandbox that can serve hosts has no Problem, with hosts or not.
+        let mut served = tree_report();
+        served["capabilities"]["network_proxy"] = json!({"available": true});
+        let text = render_doctor(&served, &session(2), false);
+        assert!(!text.contains("\nProblems\n"), "{text}");
+        assert!(text.contains("can serve approved hosts"), "{text}");
+        // A report without the key (an older host) says nothing about it.
+        let text = render_doctor(&tree_report(), &session(2), false);
+        assert!(!text.contains("approved hosts"), "{text}");
+        assert!(!text.contains("Network support"), "{text}");
+    }
+
+    /// The user list counts when this process would read it (no session or a session that
+    /// reads it), and not when the process does not (`--net-off`, a deny, `rpc`).
+    #[test]
+    fn listed_hosts_make_the_missing_support_a_problem_only_for_a_process_that_reads_them() {
+        for (list_use, problem) in [
+            (ListUse::NoSession, true),
+            (ListUse::Read, true),
+            (
+                ListUse::NotRead(crate::cli_net_flags::REASON_NET_OFF),
+                false,
+            ),
+            (ListUse::NotRead(crate::cli_net_flags::REASON_DENY), false),
+            (ListUse::NotRead(crate::cli_net_flags::REASON_RPC), false),
+        ] {
+            let ctx = listed_ctx("linux", 1, list_use);
+            let text = render_doctor(&without_support(), &ctx, false);
+            assert_eq!(
+                text.contains("[network_unavailable]"),
+                problem,
+                "{list_use:?}\n{text}"
+            );
+        }
+        // `--net-off` is named as the reason the list is not read.
+        let ctx = listed_ctx(
+            "linux",
+            1,
+            ListUse::NotRead(crate::cli_net_flags::REASON_NET_OFF),
+        );
+        let text = render_doctor(&without_support(), &ctx, false);
+        assert!(
+            text.contains("This session does not read the list (it was started with --net-off)"),
+            "{text}"
+        );
+    }
+
+    fn proxy_tree(hosts: u64) -> Value {
+        json!({"capabilities":{"files":{"available":true},"process":{"available":true,
+            "contract":{"backend":"windows-account-job-tree","version":4,
+                "network_enforcement":"zero-capability AppContainer with account-scoped WFP filters",
+                "network_proxy":{"hosts":hosts,"ports":"47820-47829"},
+                "effective_process_limit":64}}},
+            "resource_limits":limits()})
+    }
+
+    fn macos_tree() -> Value {
+        json!({"capabilities":{"files":{"available":true},"process":{"available":true,
+            "contract":{"backend":"seatbelt-tree","network":false,
+                "effective_process_limit":64}}},
+            "resource_limits":limits()})
+    }
+
+    fn listed_ctx(platform: &str, count: usize, list_use: ListUse) -> DoctorContext {
+        use crate::cli_sandbox_net::{HostListState, HostListView, ListedHost};
+        DoctorContext {
+            platform: platform.into(),
+            list_use,
+            net_hosts: Some(HostListView {
+                path: Some(PathBuf::from("/cfg/werkworker/network-hosts.json")),
+                state: HostListState::Loaded(
+                    (0..count)
+                        .map(|i| ListedHost {
+                            resource: format!("h{i}.example.com:443"),
+                            expires_at_ms: None,
+                        })
+                        .collect(),
+                ),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Review net-3 M-1: the doctor runs without the user list, so it must not say that no host
+    /// is approved while the list holds some.
+    #[test]
+    fn the_doctor_counts_no_host_while_the_list_has_some() {
+        let said = "This check runs without the user host list, so it counts no approved host. `ww run`, `ww tui`, `ww resume` and `ww rpc --net-user-hosts` add the 2 hosts of that list (see Network approvals below).";
+        for (report, platform) in [(proxy_tree(0), "windows"), (macos_tree(), "macos")] {
+            let text = render_doctor(&report, &listed_ctx(platform, 2, ListUse::NoSession), false);
+            assert!(text.contains(said), "{platform}: {text}");
+            assert!(!text.contains("none is approved yet"), "{platform}: {text}");
+            // One host is singular.
+            let text = render_doctor(&report, &listed_ctx(platform, 1, ListUse::NoSession), false);
+            assert!(text.contains("add the 1 host of that list"), "{text}");
+            // An empty list: the old output.
+            let empty = render_doctor(&report, &listed_ctx(platform, 0, ListUse::NoSession), false);
+            assert!(!empty.contains("counts no approved host"), "{empty}");
+            assert_eq!(
+                empty.contains("none is approved yet"),
+                platform == "windows",
+                "{platform}: {empty}"
+            );
+            // A session that reads the list is not told this.
+            let text = render_doctor(&report, &listed_ctx(platform, 2, ListUse::Read), false);
+            assert!(!text.contains("counts no approved host"), "{text}");
+        }
+        // A session that does not read the list never gets the hint about approving.
+        let text = render_doctor(
+            &proxy_tree(0),
+            &listed_ctx(
+                "windows",
+                0,
+                ListUse::NotRead("its --grants file denies net.proxy"),
+            ),
+            false,
+        );
+        assert!(!text.contains("none is approved yet"), "{text}");
     }
 
     #[test]

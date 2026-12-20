@@ -1414,8 +1414,8 @@ fn draw_request(frame: &mut Frame, view: &mut View, area: Rect) {
                 "Agent: {}\nTool: {}\n{}{}\n\nAllow once approves this action. Session/project choices remember the displayed scope. Sandbox and hard denies still apply.",
                 view.request_owner,
                 request.description["tool"].as_str().unwrap_or("unknown"),
-                crate::cli_sandbox::boundary_line(&request.description["arguments"]["sandbox"])
-                    .map(|line| format!("{line}\n"))
+                crate::cli_sandbox::approval_prompt_lines(&request.description)
+                    .map(|lines| format!("{lines}\n\n"))
                     .unwrap_or_default(),
                 serde_json::to_string_pretty(&request.description).unwrap_or_default()
             ),

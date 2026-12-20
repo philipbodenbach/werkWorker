@@ -97,32 +97,104 @@ class NetworkMode(unittest.TestCase):
             self.assertFalse(E2E.receipt_ok({**good, "network": network}, network=True), network)
         self.assertTrue(E2E.receipt_ok({**good, "network": {"allowed_connections": 2}}, network=True))
 
-    def test_net_commands_use_the_real_cli_flags_and_the_rust_hosts(self):
-        command = E2E.net_command("/x/ww", "/w", "allow", "--preset", "rust", "--project", "--yes")
-        self.assertEqual(command, ["/x/ww", "--workspace", "/w", "sandbox", "net", "allow",
-                                   "--preset", "rust", "--project", "--yes"])
-        self.assertEqual(E2E.NETWORK_HOSTS, ["index.crates.io", "static.crates.io", "crates.io"])
+    def test_the_network_receipt_names_the_two_listed_hosts_when_it_names_a_count(self):
+        good = {"backend": "bubblewrap-tree", "exit_class": "zero", "total_processes": 3,
+                "cleanup_confirmed": True}
+        net = {"allowed_connections": 2, "hosts_approved": 2}
+        self.assertTrue(E2E.receipt_ok({**good, "network": net}, network=True))
+        for count in (0, 1, 3, 4, None):
+            self.assertFalse(E2E.receipt_ok({**good, "network": {**net, "hosts_approved": count}},
+                                            network=True), count)
 
-    def test_grants_are_looked_up_in_the_private_configuration_folder(self):
+    def test_net_commands_use_the_real_cli_flags_and_the_rust_hosts(self):
+        self.assertEqual(E2E.approve_command("/x/ww"),
+                         ["/x/ww", "sandbox", "net", "allow", "--global", "--preset", "rust", "--yes"])
+        self.assertEqual(E2E.revoke_command("/x/ww", "h.example"),
+                         ["/x/ww", "sandbox", "net", "revoke", "--global", "h.example"])
+        self.assertEqual(E2E.purge_command("/x/ww"),
+                         ["/x/ww", "data", "purge", "--kind", "network-hosts", "--orphaned"])
+        # The `rust` preset: the two download hosts, not the API host `crates.io`.
+        self.assertEqual(E2E.NETWORK_HOSTS, ["index.crates.io", "static.crates.io"])
+
+    def test_the_proof_on_disk_counts_the_list_its_lock_and_its_temporary_files_only(self):
         home = Path(tempfile.mkdtemp(prefix="ww-e2e-test-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
-        self.assertEqual(E2E.grants_files(home), [])
-        folder = home / "werkworker" / "workspace-access"
-        folder.mkdir(parents=True)
-        (folder / "net-v2-abc.json").write_text("{}", encoding="utf-8")
-        (folder / "other.json").write_text("{}", encoding="utf-8")
-        self.assertEqual(E2E.grants_files(home), [str(folder / "net-v2-abc.json")])
         self.assertEqual(E2E.config_env(home)["XDG_CONFIG_HOME"], str(home))
+        # No folder at all: nothing is left.
+        self.assertEqual(E2E.network_hosts_files(home), [])
+        folder = home / "werkworker"
+        folder.mkdir(parents=True)
+        for other in ("native-sandbox.json", "config.json", "network-hosts.json.bak",
+                      "network-hosts.tmp", "network-hosts.lock.old", "xnetwork-hosts.json"):
+            (folder / other).write_text("{}", encoding="utf-8")
+        (folder / "workspace-access").mkdir()
+        (folder / "workspace-access" / "network-hosts.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(E2E.network_hosts_files(home), [])
+        for counted in ("network-hosts.json", "network-hosts.lock",
+                        "network-hosts.json." + "0123456789abcdef" * 2 + ".tmp"):
+            (folder / counted).write_text("", encoding="utf-8")
+            self.assertIn(str(folder / counted), E2E.network_hosts_files(home), counted)
+        self.assertEqual(len(E2E.network_hosts_files(home)), 3)
 
-    def test_the_revoke_runs_in_a_finally_block_and_is_proven_on_disk(self):
+    def test_an_unreadable_folder_is_not_a_proof(self):
+        home = Path(tempfile.mkdtemp(prefix="ww-e2e-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        # `werkworker` is a file, not a folder: it cannot be listed, so the proof must fail.
+        (home / "werkworker").write_text("", encoding="utf-8")
+        self.assertEqual(len(E2E.network_hosts_files(home)), 1)
+
+    def test_the_withdrawal_revokes_each_host_then_purges_then_proves(self):
+        home = Path(tempfile.mkdtemp(prefix="ww-e2e-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        folder = home / "werkworker"
+        folder.mkdir()
+        calls = []
+
+        def fake(command, env, cwd=None, timeout=None):
+            calls.append(command)
+            # The proof is taken after the last command: the lock file goes with the purge.
+            if command[1:3] == ["data", "purge"]:
+                (folder / "network-hosts.lock").unlink()
+            return {"exit": 0, "stdout_tail": "", "stderr_tail": ""}
+
+        (folder / "network-hosts.lock").write_text("", encoding="utf-8")
+        steps = E2E.withdraw_network_hosts("/x/ww", {}, home, run=fake)
+        self.assertEqual(calls, [E2E.revoke_command("/x/ww", h) for h in E2E.NETWORK_HOSTS]
+                         + [E2E.purge_command("/x/ww")])
+        self.assertEqual(list(steps["revokes"]), E2E.NETWORK_HOSTS)
+        self.assertEqual(steps["purge"]["exit"], 0)
+        self.assertEqual(steps["files_left"], [])
+        self.assertIs(steps["network_hosts_gone"], True)
+
+    def test_a_leftover_fails_the_proof_whatever_the_exit_codes_say(self):
+        home = Path(tempfile.mkdtemp(prefix="ww-e2e-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        folder = home / "werkworker"
+        folder.mkdir()
+        (folder / "network-hosts.json").write_text("{}", encoding="utf-8")
+        ok = lambda command, env, cwd=None, timeout=None: {"exit": 0, "stderr_tail": ""}
+        steps = E2E.withdraw_network_hosts("/x/ww", {}, home, run=ok)
+        self.assertIs(steps["network_hosts_gone"], False)
+        self.assertEqual(steps["files_left"], [str(folder / "network-hosts.json")])
+        # Failing steps do not make a clean folder look dirty either: the proof is on disk.
+        folder.joinpath("network-hosts.json").unlink()
+        bad = lambda command, env, cwd=None, timeout=None: {"exit": 1, "stderr_tail": "boom"}
+        steps = E2E.withdraw_network_hosts("/x/ww", {}, home, run=bad)
+        self.assertIs(steps["network_hosts_gone"], True)
+        self.assertEqual({h: s["exit"] for h, s in steps["revokes"].items()},
+                         {h: 1 for h in E2E.NETWORK_HOSTS})
+
+    def test_the_withdrawal_runs_in_a_finally_block_and_is_proven_on_disk(self):
         source = (ROOT / "scripts/linux-tree-e2e.py").read_text(encoding="utf-8")
         main = source[source.index("def main()"):]
         self.assertLess(main.index("    try:"), main.index("    finally:"))
         finally_part = main[main.index("    finally:"):]
-        for fragment in ("for host in NETWORK_HOSTS", '"revoke", host', "grants_files(config_home)",
-                         '"grants_revoked"'):
+        for fragment in ("withdraw_network_hosts(ww, env, config_home", '"network_hosts_gone"'):
             self.assertIn(fragment, finally_part)
-        self.assertIn('outcome.get("grants_revoked", True)', source)
+        self.assertIn('outcome.get("network_hosts_gone", True)', source)
+        # No saved per-folder approvals and no `--project` route any more.
+        for fragment in ("grants_files", "net-v2", "grants_revoked", '"--project"', '"--session"'):
+            self.assertNotIn(fragment, source)
 
 
 class LinuxCiStep(unittest.TestCase):

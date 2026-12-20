@@ -53,6 +53,21 @@ does not mean completion. Events are notifications:
 
 Approval decisions serialize as `allow_once`, `deny`, `allow_same_arguments`.
 
+### Approval requests
+
+An approval request event carries a `description` of the prepared action. For `process.run` and
+`process.start` with approved network hosts, `description.arguments.sandbox` holds
+`network: "proxy"`, `network_proxy` and `hosts_digest` (a SHA-256 over the sorted `host:port` entries; the
+approval binds the exact host set, so a changed set needs a new request), and `description.reachable_hosts`
+names them: an array of `{"host": "<host>:<port>", "from": [...]}` where `from` lists the origins
+`session_policy`, `this_process` (`--net-allow`, `--net-preset`, `--grants`) and `user_list`. The field is
+additive and display only; it is not part of `arguments_hash`, and its names are stored with the session, so
+they reach exports and events. It is not the `network_hosts` object of `ww sandbox doctor --json`, which
+describes the user host list. A resumed action whose approved hosts changed since the request ends with
+`sandbox_contract_changed` and no new request is made. A process tool that fails because approved hosts cannot
+be served ends `failed` with `executed: false` (`network_unavailable` or `sandbox_network_ca_missing`), never
+as a validation error; a failed `process.start` job status carries the `message` of these two codes.
+
 Session deletion is a host operation, never a model tool. It returns deleted
 session IDs and removes their cached handles. Project files, independent forks
 and shared artifact blobs remain. Repeating deletion of an absent session

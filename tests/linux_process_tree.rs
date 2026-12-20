@@ -1285,7 +1285,6 @@ async fn proxy_answers_inside_the_job() {
         network.denied_connections
     );
     assert_eq!(network.hosts_approved, 1);
-    assert!(network.unavailable.is_none());
     // Host names stay in the local note: the tool result carries an opaque id only.
     assert!(!format!("{:?}", output.local_notes()).contains("denied.invalid"));
     let description = sandbox
@@ -1337,6 +1336,229 @@ async fn a_private_address_is_refused_with_its_own_reason() {
         "{}",
         output.stdout
     );
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+// ---- The user host list through the production merge (network approvals, design 4) ----
+
+/// Writes a list file the way a user's editor or a tamperer might: private folders, `mode` for
+/// the file. Not the production writer, so it can hold content the writer refuses.
+fn write_raw_list(path: &Path, bytes: &[u8], mode: u32) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().unwrap())
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The user list of a test: a private folder tree below its own temporary folder, written with
+/// the production writer (`user_hosts::add`).
+fn list_in(config: &Path) -> PathBuf {
+    config.join("werkworker/network-hosts.json")
+}
+
+fn write_list(config: &Path, hosts: &[&str]) -> PathBuf {
+    let path = list_in(config);
+    let grants: Vec<_> = hosts
+        .iter()
+        .map(|h| werk_worker::net_proxy::allowlist::grant_for(h))
+        .collect();
+    werk_worker::net_proxy::user_hosts::add(&path, &grants).unwrap();
+    path
+}
+
+/// The allowlist of a tool call: the production merge of the policy, no session hosts and the
+/// list at `list`, applied through the one helper every caller uses.
+fn with_list(sandbox: &mut Sandbox, policy: &werk_worker::policy::HostPolicy, list: &Path) {
+    let view = werk_worker::net_proxy::effective_hosts_from_files(
+        policy,
+        &[],
+        Some(list),
+        werk_worker::core::now_ms(),
+    );
+    sandbox.native.apply_effective_hosts(view);
+}
+
+fn hard_deny() -> werk_worker::policy::HostPolicy {
+    werk_worker::policy::HostPolicy {
+        hard_denied_tools: vec![werk_worker::net_proxy::TOOL.to_owned()],
+        ..Default::default()
+    }
+}
+
+/// The probe asks for `localhost:443` too (`private:` line) and for `denied.invalid:443`
+/// (`token:` line).
+fn ask_localhost() -> String {
+    format!("import os\nos.environ['ASK_LOCALHOST'] = '1'\n{PROXY_PROBE}")
+}
+
+#[tokio::test]
+async fn a_host_of_the_user_list_is_admitted() {
+    let Some(f) = fixture().await else { return };
+    let config = tempfile::tempdir().unwrap();
+    let list = write_list(config.path(), &["localhost:443"]);
+    let mut sandbox = f.sandbox(limits(64, 1 << 30, 20_000));
+    with_list(&mut sandbox, &Default::default(), &list);
+    assert_eq!(sandbox.native.net_allowlist.len(), 1);
+    assert!(sandbox.native.net_setup_error.is_none());
+    let output = run_python(&f, &sandbox, &ask_localhost()).await.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    // The host passed the allowlist; the address guard refused the loopback address.
+    assert!(
+        output.stdout.contains("private: HTTP/1.1 403"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .to_lowercase()
+            .contains("x-werk-proxy-error: proxy_private_address"),
+        "{}",
+        output.stdout
+    );
+    let network = output.network.as_ref().expect("network observation");
+    assert_eq!(network.hosts_approved, 1, "{network:?}");
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+#[tokio::test]
+async fn a_host_that_is_not_in_the_user_list_is_refused() {
+    let Some(f) = fixture().await else { return };
+    let config = tempfile::tempdir().unwrap();
+    let list = write_list(config.path(), &["localhost:443"]);
+    let mut sandbox = f.sandbox(limits(64, 1 << 30, 20_000));
+    with_list(&mut sandbox, &Default::default(), &list);
+    let output = run_python(&f, &sandbox, PROXY_PROBE).await.unwrap();
+    assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+    assert!(
+        output.stdout.contains("token: HTTP/1.1 403"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .to_lowercase()
+            .contains("x-werk-proxy-error: proxy_host_denied"),
+        "{}",
+        output.stdout
+    );
+    let network = output.network.as_ref().expect("network observation");
+    assert!(network.denied_connections >= 1, "{network:?}");
+    assert_eq!(network.allowed_connections, 0, "{network:?}");
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+#[tokio::test]
+async fn a_hard_deny_of_the_network_wins_over_the_user_list() {
+    let Some(f) = fixture().await else { return };
+    let config = tempfile::tempdir().unwrap();
+    let list = write_list(config.path(), &["localhost:443", "example.com:443"]);
+    let script = r#"
+import os, socket
+print("proxy:", "HTTPS_PROXY" in os.environ, "HTTP_PROXY" in os.environ, "SSL_CERT_FILE" in os.environ)
+try:
+    socket.create_connection(("127.0.0.1", 47820), 2)
+    print("listener: connected")
+except OSError as e:
+    print("listener:", type(e).__name__)
+"#;
+    let mut sandbox = f.sandbox(limits(64, 1 << 30, 20_000));
+    with_list(&mut sandbox, &hard_deny(), &list);
+    assert!(sandbox.native.net_allowlist.is_empty());
+    assert!(sandbox.native.net_allowlist_origins.is_empty());
+    assert!(sandbox.native.net_setup_error.is_none());
+    for round in ["valid list", "invalid list"] {
+        if round == "invalid list" {
+            // Under a hard deny the list is not even read.
+            write_raw_list(&list, b"{ not json", 0o600);
+            with_list(&mut sandbox, &hard_deny(), &list);
+            assert!(sandbox.native.net_setup_error.is_none());
+        }
+        let output = run_python(&f, &sandbox, script).await.unwrap();
+        assert_eq!(output.exit_code, Some(0), "{round}: {}", output.stderr);
+        assert!(
+            output.stdout.contains("proxy: False False False"),
+            "{round}: {}",
+            output.stdout
+        );
+        assert!(
+            output.stdout.contains("listener: ConnectionRefusedError"),
+            "{round}: {}",
+            output.stdout
+        );
+        assert!(output.network.is_none(), "{round}");
+        let description = sandbox
+            .execution_description(&f.workspace, true)
+            .await
+            .unwrap();
+        assert_eq!(description["network"], json!(false), "{round}");
+    }
+    drop(f);
+    wait_for_no_scopes().await;
+}
+
+#[tokio::test]
+async fn an_unusable_user_list_refuses_the_start_before_the_payload() {
+    let Some(f) = fixture().await else { return };
+    let config = tempfile::tempdir().unwrap();
+    let list = write_list(config.path(), &["example.com:443"]);
+    let valid = std::fs::read(&list).unwrap();
+    let marker = f.path().join("marker");
+    let argv = ["/bin/sh".to_owned(), "-c".into(), "touch marker".into()];
+    let cases: [(&str, &str, Vec<u8>, u32); 3] = [
+        (
+            "unparsable JSON",
+            "network_hosts_invalid",
+            b"{ not json".to_vec(),
+            0o600,
+        ),
+        (
+            "unsupported version",
+            "network_hosts_invalid",
+            br#"{"version":99,"grants":[]}"#.to_vec(),
+            0o600,
+        ),
+        (
+            "group- and world-writable",
+            "network_hosts_untrusted",
+            valid,
+            0o666,
+        ),
+    ];
+    let mut sandbox = f.sandbox(limits(64, 1 << 30, 20_000));
+    for (what, code, bytes, mode) in cases {
+        write_raw_list(&list, &bytes, mode);
+        with_list(&mut sandbox, &Default::default(), &list);
+        assert_eq!(
+            sandbox
+                .native
+                .net_setup_error
+                .as_ref()
+                .map(|e| e.code.as_str()),
+            Some(code),
+            "{what}"
+        );
+        let error = sandbox
+            .run(&f.workspace, true, &argv, ".", CancellationToken::new())
+            .await
+            .expect_err(what);
+        assert_eq!(error.code, code, "{what}: {}", error.message);
+        assert!(
+            !error.message.contains(list.to_str().unwrap())
+                && !error.message.contains("werkworker/"),
+            "{what}: the error names the list's path: {}",
+            error.message
+        );
+        assert!(!marker.exists(), "{what}: the payload started");
+    }
     drop(f);
     wait_for_no_scopes().await;
 }

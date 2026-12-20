@@ -106,6 +106,40 @@ const SANDBOX_DOC: &str = LINUX_DOC;
 #[cfg(not(any(windows, target_os = "linux")))]
 const SANDBOX_DOC: &str = SEC;
 
+// The network failure rule (design 3.8, D13): a start with approved hosts that the sandbox cannot
+// serve fails before the program runs. The cause and the next step differ per platform; the
+// way out (`--net-off`, revoking the hosts) is the same everywhere.
+#[cfg(windows)]
+const NET_UNAVAILABLE_CAUSE: &str = "The run carries approved hosts, but the sandbox could not provide the network, so the program did not start. The message names the reason: the sandbox was set up without the network option, its filters, exemption or setup files no longer match, the network check failed, or the proxy could not start. This folder may also use the single-process profile, which has no network at all.";
+#[cfg(target_os = "linux")]
+const NET_UNAVAILABLE_CAUSE: &str = "The run carries approved hosts, but the sandbox could not provide the network, so the program did not start. The message names the reason: the single bubblewrap profile has no network, or the host proxy or its listener in the job's network namespace could not start.";
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_UNAVAILABLE_CAUSE: &str = "The run carries approved hosts, but the sandbox could not provide the network, so the program did not start. The message names the reason: the single Seatbelt profile has no network, or the host proxy or its loopback listeners could not start.";
+#[cfg(windows)]
+const NET_UNAVAILABLE_NEXT: &str = "Run `ww sandbox doctor`. If the sandbox was set up without the network option or its setup changed, run `ww sandbox remove`, then `ww sandbox setup --network`. To work without the approved hosts, start ww with --net-off or revoke them (`ww sandbox net revoke --global <host>`).";
+#[cfg(target_os = "linux")]
+const NET_UNAVAILABLE_NEXT: &str = "Select the process-tree profile with `ww sandbox setup --toolchain <dir>` (the single profile has no network) or run `ww sandbox doctor`. To work without the approved hosts, start ww with --net-off or revoke them (`ww sandbox net revoke --global <host>`).";
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_UNAVAILABLE_NEXT: &str = "Select the process-tree profile with `ww sandbox setup` (the single profile has no network) or run `ww sandbox doctor`. To work without the approved hosts, start ww with --net-off or revoke them (`ww sandbox net revoke --global <host>`).";
+#[cfg(windows)]
+const NET_CA_CAUSE: &str = "The network option copies a bundle of trusted certificate authorities into the sandbox at setup. That copy is missing or changed since, or none was found in the Git for Windows folder of Program Files when the sandbox was set up. A run with approved hosts did not start.";
+#[cfg(target_os = "linux")]
+const NET_CA_CAUSE: &str = "A run with approved hosts needs the system bundle of trusted certificate authorities (/etc/ssl/certs/ca-certificates.crt), owned by root and not writable by others, and it is missing or not trusted. The run did not start.";
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_CA_CAUSE: &str = "A run with approved hosts needs the system bundle of trusted certificate authorities (/private/etc/ssl/cert.pem), owned by root and not writable by others, and it is missing or not trusted. The run did not start.";
+#[cfg(windows)]
+const NET_CA_NEXT: &str = "Run `ww sandbox remove`, then `ww sandbox setup --network` (install Git for Windows or pass `--ca-bundle <file.pem>` if none is found). To work without the approved hosts, start ww with --net-off.";
+#[cfg(target_os = "linux")]
+const NET_CA_NEXT: &str = "Install the `ca-certificates` package so that /etc/ssl/certs/ca-certificates.crt exists, owned by root. To work without the approved hosts, start ww with --net-off.";
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_CA_NEXT: &str = "Restore /private/etc/ssl/cert.pem, owned by root and not writable by others. To work without the approved hosts, start ww with --net-off.";
+#[cfg(windows)]
+const NET_DOC: &str = WIN_DOC;
+#[cfg(target_os = "linux")]
+const NET_DOC: &str = LINUX_DOC;
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_DOC: &str = SEC;
+
 #[rustfmt::skip]
 static CATALOG: &[Group] = &[
     // Sandbox and setup
@@ -168,8 +202,8 @@ static CATALOG: &[Group] = &[
         "The run reached the proxy limit for open connections or total transferred bytes.",
         "Retry after running connections finish, or start a new run.", SEC),
     g!(["proxy_bind_failed"], C::SandboxDeniedNetwork, "Network proxy could not start",
-        "The loopback port or socket for the allowlist proxy was not available.",
-        "Free the port or choose another port range, then retry.", SEC),
+        "The loopback port or socket for the allowlist proxy was not available, so a run with approved hosts did not start.",
+        "Free the port or choose another port range, then retry. To work without the approved hosts, start ww with --net-off.", SEC),
     g!(["network_range_busy"], C::SandboxDeniedNetwork, "Sandbox proxy port is in use, run not started",
         "The sandbox is allowed to reach the local proxy ports on this computer, so werkWorker holds all of them during every run. Another program is already using one of those ports (the message names it), so the run was not started rather than let the sandbox reach that program. This also happens while another werkWorker process, or a networked run of another sandbox with the same or an overlapping port range, is running: those runs hold the ports too and refuse each other.",
         "Find the program with `netstat -ano | findstr :<port>` (the port is in the message) and stop it, or wait for the other run to end, or run `ww sandbox doctor`; then retry. If the message shows os error 10013 (common with Hyper-V, WSL or Docker), Windows reserved the port: check `netsh interface ipv4 show excludedportrange protocol=tcp` and `netsh interface ipv6 show excludedportrange protocol=tcp`, then choose a proxy range outside those ranges.", WIN_DOC),
@@ -179,21 +213,46 @@ static CATALOG: &[Group] = &[
     g!(["sandbox_reprovision_required"], C::SetupRequired, "Sandbox must be set up again, run not started",
         "This sandbox was set up by an older version of werkWorker whose setup (filters or runner) no longer matches this version (the details name the reason), so the sandbox was not used.",
         "Run `ww sandbox remove` (it detaches attached folders itself), then `ww sandbox setup` again (add `--network` if you used it), and attach your folders again with `ww sandbox attach`.", WIN_DOC),
-    g!(["network_probe_failed"], C::SandboxDeniedNetwork, "Network check failed, no network for this run",
-        "Before the first networked run werkWorker checks from inside the sandbox that external addresses and other local ports stay blocked and that the proxy port works. That check failed, so the run started without network.",
-        "Run `ww sandbox doctor`; if it persists, remove the sandbox and set it up again with `ww sandbox setup --network`.", WIN_DOC),
-    g!(["network_unavailable"], C::SandboxDeniedNetwork, "Network not available for this run",
-        "The sandbox has the network option, but its filters, exemption or CA bundle no longer match what was set up, or this folder has no parent folder to use as the git ceiling. The run started without network.",
-        "Run `ww sandbox doctor`; remove the sandbox and set it up again with `ww sandbox setup --network` if the check keeps failing.", WIN_DOC),
+    g!(["network_probe_failed"], C::SandboxDeniedNetwork, "Network check failed, the run did not start",
+        "Before the first run with approved hosts werkWorker checks from inside the sandbox that external addresses and other local ports stay blocked and that the proxy port works. That check failed or could not run, so the run did not start. A failed result is kept until ww restarts.",
+        "Run `ww sandbox doctor`; if it persists, remove the sandbox and set it up again with `ww sandbox setup --network`. To work without the approved hosts, start ww with --net-off.", WIN_DOC),
+    g!(["network_unavailable"], C::SandboxDeniedNetwork, "Approved hosts cannot be served, the run did not start",
+        NET_UNAVAILABLE_CAUSE, NET_UNAVAILABLE_NEXT, NET_DOC),
     g!(["net_grant_invalid"], C::InvalidInput, "Host cannot be approved",
         "An approved host must be one exact name with an optional port, for example github.com or github.com:443. URLs, paths and wildcards are not accepted.",
-        "Give a plain host name, for example `ww sandbox net allow github.com`.", SEC),
+        "Give a plain host name, for example `ww sandbox net allow --global github.com` (every project) or `ww run --net-allow github.com` (this run only).", SEC),
+    g!(["net_scope_required"], C::InvalidInput, "Say where a host approval applies",
+        "A host approval has no default scope, so that a habitual command never becomes a global approval. Saved per-project approvals (`--project`, `--session`) no longer exist. The two routes are: `ww sandbox net allow --global <host>` (stored in your user list; applies to every project, including repositories you do not trust; asks for confirmation) and `--net-allow <host>` or `--net-preset <name>` on `ww run`, `ww tui`, `ww resume` or `ww rpc` (this process only, nothing is stored).",
+        "For this run only, start it with `ww run --net-allow <host>` or `ww tui --net-allow <host>`. For every project, run `ww sandbox net allow --global <host>`.", SEC),
+    g!(["network_hosts_unavailable"], C::SetupRequired, "No place for the approved hosts list",
+        "The list of hosts you approved for every project is stored in the werkworker folder of your configuration folder, and no absolute configuration folder was found (XDG_CONFIG_HOME is empty or relative and HOME is not set or not absolute; on Windows APPDATA is not set or not absolute). Nothing was changed, and no host counts as approved for every project.",
+        "Set XDG_CONFIG_HOME or HOME to an absolute path (on Windows: APPDATA), then try again. For one run only, `--net-allow <host>` on `ww run` or `ww tui` needs no list.", SEC),
+    g!(["network_hosts_read_failed"], C::Internal, "Approved hosts could not be read",
+        "Reading the approved hosts for this tool call stopped unexpectedly, so the call was not started.",
+        "Retry the call. If it keeps failing, run `ww sandbox doctor`.", SEC),
+    g!(["network_hosts_untrusted"], C::InvalidInput, "Approved hosts list is not trusted",
+        "The list of hosts you approved for every project (network-hosts.json in the werkworker folder of your configuration folder) was not used because it failed a safety check: it is a link, is owned by another user, can be written by others, lies in a folder that others can write, or cannot be opened (the same checks apply to its lock file network-hosts.lock, which must be an ordinary file). The message names the file and the reason. No host from this list is allowed until it is fixed.",
+        "Make the file the message names and its folder writable only by you (on macOS and Linux for example `chmod 600` on the file and `chmod 700` on the folder), or delete that file (the list or its lock file). The list is not rewritten for you.", SEC),
+    g!(["network_hosts_invalid"], C::InvalidInput, "Approved hosts list is invalid",
+        "The list of hosts you approved for every project (network-hosts.json) does not parse, has an unsupported version, has more than 256 entries, is larger than 64 KiB, or holds an entry that is not one exact host name with an optional port. The message names the file and the reason. No host from this list is allowed until it is fixed.",
+        "Fix or delete the file; it is not rewritten.", SEC),
+    g!(["network_hosts_limit"], C::InvalidInput, "Approved hosts list would be too long",
+        "The list of hosts you approved for every project holds at most 256 entries and 64 KiB. The change you asked for would go over that, so nothing was changed.",
+        "Remove hosts that you no longer need, then try again.", SEC),
+    g!(["network_hosts_lock_timeout"], C::Workspace, "Approved hosts list is busy",
+        "Another werkWorker process was changing the list of approved hosts and did not finish within the time limit, so nothing was changed.",
+        "Try again in a moment. If it keeps happening, check that no stuck werkWorker process is running.", SEC),
+    g!(["trusted_file_untrusted"], C::InvalidInput, "Host file failed a safety check",
+        "A small host-owned file (for example native-sandbox.json or network-hosts.json) is a link, is owned by another user, can be written by others, lies in a folder that others can write, or could not be opened as a plain file. The message names the file.",
+        "Make the file and its folder writable only by you, or delete the file and create it again.", SEC),
+    g!(["trusted_file_too_large"], C::InvalidInput, "Host file is too large",
+        "A small host-owned file is larger than the limit for that file. The message names the file and the limit.",
+        "Delete the file and create it again, or remove entries from it.", SEC),
     g!(["net_preset_unknown"], C::InvalidInput, "Unknown host preset",
         "A preset is a fixed, named group of hosts. The name you gave is not one of them.",
-        "Run `ww sandbox net presets` to see the groups, then `ww sandbox net allow --preset <name>`.", SEC),
-    g!(["sandbox_network_ca_missing"], C::SetupRequired, "No CA bundle found for the network option",
-        "The network option copies a bundle of trusted certificate authorities into the sandbox, and none was found in the Git for Windows folder of Program Files.",
-        "Install Git for Windows or pass `--ca-bundle <file.pem>` to `ww sandbox setup --network`.", WIN_DOC),
+        "Run `ww sandbox net presets` to see the groups, then `ww sandbox net allow --global --preset <name>` (every project) or `--net-preset <name>` on `ww run` or `ww tui` (this run only).", SEC),
+    g!(["sandbox_network_ca_missing"], C::SetupRequired, "No trusted CA bundle for the network option",
+        NET_CA_CAUSE, NET_CA_NEXT, NET_DOC),
     // Attached project folders
     g!(["attach_refused"], C::InvalidInput, "Folder cannot be attached",
         "The folder is not allowed or not suitable for the sandbox (for example a drive root, your profile folder, AppData, a network or cloud folder, or not owned by you), or a deny file was given for a folder that is already attached (a repeated attach never changes its protections).",
@@ -298,8 +357,8 @@ static CATALOG: &[Group] = &[
         "The configuration demands a sandbox guarantee this machine cannot provide.",
         "Run `ww sandbox doctor`, then relax the requirement or provision the missing feature.", WIN_DOC),
     g!(["sandbox_contract_changed"], C::SetupRequired, "Sandbox setup changed",
-        "The sandbox configuration or provisioning no longer matches what was approved.",
-        "Run `ww sandbox doctor` and approve the new configuration again.", WIN_DOC),
+        "The sandbox configuration, its provisioning or the reachable hosts (user host list, --net-allow, --net-preset, --grants) no longer match what was prepared or approved. Nothing ran.",
+        "Run the action again to see and approve the current setup; if the backend changed unexpectedly, run `ww sandbox doctor`.", WIN_DOC),
     g!(["sandbox_workspace_unprepared"], C::SetupRequired, "Workspace not prepared for the sandbox",
         "The workspace has not been prepared so the sandbox account can use it.",
         "Prepare it with `ww sandbox create-workspace` or use a workspace created that way.", WIN_DOC),
@@ -388,8 +447,8 @@ static CATALOG: &[Group] = &[
         "The workspace file system lacks features werkWorker needs to isolate it safely.",
         "Move the workspace to a local NTFS, APFS or ext4 drive.", WIN_DOC),
     g!(["workspace_identity_unavailable"], C::Workspace, "Workspace identity unavailable",
-        "The workspace could not be identified reliably, so safety checks cannot be applied.",
-        "Make sure the directory exists and is readable, then retry."),
+        "This folder has no durable identity, so the features that remember a folder cannot work here: saved tool permissions (\"save access\") and session resume. This is a fixed limit of the file system, not a temporary error: it is always the case on macOS and on Linux on every file system except ext4 with file birth times (ext4 created with 256-byte inodes, the default; ext2 and ext3 mounted through the ext4 driver have none), while Windows NTFS provides a durable identity.",
+        "Retrying does not help. Work in this folder without saved permissions and session resume (permissions are asked again each session), or use a folder on a file system that provides a durable identity."),
     g!(["workspace_busy", "busy", "session_busy"], C::Workspace, "Already in use",
         "Another run or session currently owns this workspace or session.",
         "Wait for it to finish, or stop it with `ww sessions` before continuing."),
@@ -826,6 +885,52 @@ mod tests {
             for code in group.codes {
                 assert!(seen.insert(*code), "duplicate catalog code {code}");
             }
+        }
+    }
+
+    /// The failure rule (design 3.8, D13): the network codes name a run that did not start, give a
+    /// way out that exists on every platform, and never say the run went on without network.
+    #[test]
+    fn the_network_failure_codes_describe_a_run_that_did_not_start() {
+        for code in [
+            "network_unavailable",
+            "sandbox_network_ca_missing",
+            "network_probe_failed",
+            "proxy_bind_failed",
+        ] {
+            let guide = guide(code);
+            assert!(guide.known, "{code}");
+            let text =
+                format!("{} {} {}", guide.title, guide.cause, guide.next_step).to_lowercase();
+            for stale in [
+                "started without network",
+                "without network",
+                "has no network for this run",
+            ] {
+                assert!(!text.contains(stale), "{code}: {stale}");
+            }
+            assert!(text.contains("did not start"), "{code}: {text}");
+            assert!(guide.next_step.contains("--net-off"), "{code}");
+        }
+        // This platform's cause and fix, not another one's.
+        let unavailable = guide("network_unavailable");
+        let ca = guide("sandbox_network_ca_missing");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(unavailable.cause.contains("Seatbelt"));
+            assert!(ca.cause.contains("/private/etc/ssl/cert.pem"));
+            assert!(!unavailable.next_step.contains("--network"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(unavailable.cause.contains("bubblewrap"));
+            assert!(ca.next_step.contains("ca-certificates"));
+            assert!(!unavailable.next_step.contains("--network"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(unavailable.next_step.contains("ww sandbox setup --network"));
+            assert!(ca.next_step.contains("--ca-bundle"));
         }
     }
 

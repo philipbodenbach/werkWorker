@@ -302,429 +302,53 @@ fn finish_removal(path: &Path, config: HostConfig) -> Result<bool> {
     }
 }
 
-/// Owner is the current user or root, and group and others cannot write.
-#[cfg(unix)]
-fn trusted_mode(owner: u32, mode: u32, euid: u32) -> bool {
-    (owner == euid || owner == 0) && mode & 0o022 == 0
+/// The error codes of this file, as before the shared trusted-file model
+/// (`crate::trusted_file`): a pure I/O failure (`io_error`) stays one; every trust failure,
+/// an oversized or unopenable file and a missing file are `invalid_sandbox_config`.
+fn host_error(error: WorkerError) -> WorkerError {
+    if error.code == crate::trusted_file::IO {
+        error
+    } else {
+        invalid(error.message)
+    }
 }
 
-#[cfg(unix)]
+/// A missing file is an error here (callers check for existence first where it may be absent).
 fn read_trusted(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    // SAFETY: geteuid has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    let untrusted = |what: &str| {
-        invalid(format!(
-            "{} {what}; it must be owned by this user or root and not writable by group or others",
-            path.display()
-        ))
-    };
-    // Never follow a link: the file is opened with O_NOFOLLOW and checked by descriptor, so
-    // nothing can be swapped between the check and the read.
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| {
-            invalid(format!(
-                "{} cannot be opened as a plain file (links are refused)",
-                path.display()
-            ))
-        })?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES {
-        return Err(invalid(
-            "Host sandbox configuration must be a bounded plain file",
-        ));
+    match crate::trusted_file::read_trusted(path, MAX_BYTES) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(invalid(format!("{} does not exist", path.display()))),
+        Err(error) => Err(host_error(error)),
     }
-    if !trusted_mode(metadata.uid(), metadata.mode(), euid) {
-        return Err(untrusted("is not trusted"));
-    }
-    if let Some(parent) = path.parent() {
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        let directory = std::fs::metadata(parent)?;
-        if !trusted_mode(directory.uid(), directory.mode(), euid) {
-            return Err(untrusted("lies in a directory that is not trusted"));
-        }
-    }
-    let mut bytes = Vec::new();
-    file.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(invalid("Host sandbox configuration exceeds 16 KiB"));
-    }
-    Ok(bytes)
 }
 
-#[cfg(not(any(unix, windows)))]
-fn read_trusted(path: &Path) -> Result<Vec<u8>> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES {
-        return Err(invalid(
-            "Host sandbox configuration must be a bounded plain file",
-        ));
-    }
-    Ok(std::fs::read(path)?)
-}
-
-#[cfg(not(windows))]
 fn write_protected(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    if let Some(parent) = path.parent() {
-        // A new folder is private, so the file passes the trust check on the next read even
-        // under a group-writable umask.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-    }
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    std::io::Write::write_all(&mut file, bytes)?;
-    drop(file);
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    crate::trusted_file::write_trusted(path, bytes).map_err(host_error)
 }
 
+/// SID of the current process user.
 #[cfg(windows)]
-pub use acl::{create_protected_file, current_sid_string, verify_trusted_file};
-
-#[cfg(windows)]
-fn read_trusted(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut file = acl::open_verified(path)?;
-    if file.metadata()?.len() > MAX_BYTES {
-        return Err(invalid("Host sandbox configuration exceeds 16 KiB"));
-    }
-    let mut bytes = Vec::new();
-    file.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok(bytes)
+pub fn current_sid_string() -> Result<String> {
+    crate::trusted_file::acl::current_sid_string().map_err(host_error)
 }
 
+/// New file (never replaces) readable and writable by SYSTEM, Administrators and the current
+/// user only.
 #[cfg(windows)]
-fn write_protected(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid("Configuration path has no directory"))?;
-    acl::ensure_protected_directory(parent)?;
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = (|| {
-        let mut file = acl::create_protected_file(&temp, false)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        drop(file);
-        std::fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+pub fn create_protected_file(path: &Path, share_read: bool) -> Result<std::fs::File> {
+    crate::trusted_file::acl::create_protected_file(path, share_read).map_err(host_error)
 }
 
+/// Verify an opened file and its directory against the trust rules.
 #[cfg(windows)]
-mod acl {
-    use super::*;
-    use std::{
-        fs::{File, OpenOptions},
-        os::windows::{
-            fs::{MetadataExt, OpenOptionsExt},
-            io::{AsRawHandle, FromRawHandle},
-        },
-        ptr::null_mut,
-    };
-    use windows_sys::Win32::{
-        Foundation::*,
-        Security::{Authorization::*, *},
-        Storage::FileSystem::*,
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-
-    const ADMIN: &str = "S-1-5-32-544";
-    const SYSTEM: &str = "S-1-5-18";
-    const CREATOR_OWNER: &str = "S-1-3-0";
-    const ALLOW_ACE: u8 = 0;
-    // Anything that lets a principal change content, delete, or rewrite the ACL/owner.
-    const WRITE_MASK: u32 = FILE_WRITE_DATA
-        | FILE_APPEND_DATA
-        | FILE_WRITE_EA
-        | FILE_DELETE_CHILD
-        | FILE_WRITE_ATTRIBUTES
-        | DELETE
-        | WRITE_DAC
-        | WRITE_OWNER
-        | GENERIC_WRITE
-        | GENERIC_ALL;
-
-    fn wide(path: &Path) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str().encode_wide().chain([0]).collect()
-    }
-
-    fn sid_to_string(sid: PSID) -> Result<String> {
-        let mut text = null_mut();
-        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-            return Err(invalid("Cannot read a security identifier"));
-        }
-        let mut len = 0;
-        while unsafe { *text.add(len) } != 0 {
-            len += 1;
-        }
-        let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
-        unsafe {
-            LocalFree(text.cast());
-        }
-        Ok(value)
-    }
-
-    /// SID of the current process user.
-    pub fn current_sid_string() -> Result<String> {
-        let mut token = null_mut();
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(invalid("Cannot open the current user token"));
-        }
-        let mut size = 0u32;
-        unsafe {
-            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut size);
-        }
-        let mut buffer = vec![0u8; size.max(1) as usize];
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buffer.as_mut_ptr().cast(),
-                size,
-                &mut size,
-            )
-        };
-        unsafe {
-            CloseHandle(token);
-        }
-        if ok == 0 {
-            return Err(invalid("Cannot read the current user SID"));
-        }
-        let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-        sid_to_string(user.User.Sid)
-    }
-
-    struct Descriptor(PSECURITY_DESCRIPTOR);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
-    }
-
-    /// Check owner (optional) and every allow ACE of an open handle.
-    fn check_handle(handle: HANDLE, user: &str, what: &str, require_owner: bool) -> Result<()> {
-        let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
-        let code = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut dacl,
-                null_mut(),
-                &mut sd,
-            )
-        };
-        if code != 0 {
-            return Err(invalid(format!("Cannot read the permissions of {what}")));
-        }
-        let _sd = Descriptor(sd);
-        let trusted = |sid: &str| sid == user || sid == ADMIN || sid == SYSTEM;
-        if require_owner && !trusted(&sid_to_string(owner)?) {
-            return Err(invalid(format!(
-                "{what} is owned by an untrusted account; only you, Administrators or SYSTEM may own it"
-            )));
-        }
-        if dacl.is_null() {
-            return Err(invalid(format!(
-                "{what} has no access list (everyone can write)"
-            )));
-        }
-        for index in 0..unsafe { (*dacl).AceCount } as u32 {
-            let mut ace = null_mut();
-            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-                return Err(invalid(format!("Cannot read the access list of {what}")));
-            }
-            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-            // Deny, audit and alarm entries cannot widen access.
-            let is_allow_variant = matches!(header.AceType, 0 | 5 | 9 | 0x0d);
-            if !is_allow_variant {
-                continue;
-            }
-            if header.AceType != ALLOW_ACE {
-                return Err(invalid(format!(
-                    "{what} has an access entry of an unsupported kind"
-                )));
-            }
-            if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
-                continue;
-            }
-            let allow = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-            let principal = sid_to_string(std::ptr::addr_of!(allow.SidStart).cast_mut().cast())?;
-            if allow.Mask & WRITE_MASK != 0 && !trusted(&principal) && principal != CREATOR_OWNER {
-                return Err(invalid(format!(
-                    "{what} grants write access to {principal}; only you, Administrators and SYSTEM may write it"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Verify an opened file and its directory against the trust rules.
-    pub fn verify_trusted_file(file: &File, path: &Path) -> Result<()> {
-        let user = current_sid_string()?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(invalid(format!(
-                "{} must be an ordinary file, not a link",
-                path.display()
-            )));
-        }
-        check_handle(
-            file.as_raw_handle(),
-            &user,
-            "The host sandbox configuration",
-            true,
-        )?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| invalid("Configuration path has no directory"))?;
-        let directory = OpenOptions::new()
-            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(parent)
-            .map_err(|e| invalid(format!("Cannot open the configuration directory: {e}")))?;
-        let metadata = directory.metadata()?;
-        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(invalid(
-                "The configuration directory must be an ordinary directory, not a link",
-            ));
-        }
-        check_handle(
-            directory.as_raw_handle(),
-            &user,
-            "The configuration directory",
-            false,
-        )
-    }
-
-    /// Open without following links and verify on the held handle.
-    pub fn open_verified(path: &Path) -> Result<File> {
-        let file = OpenOptions::new()
-            .access_mode(FILE_GENERIC_READ | READ_CONTROL)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|e| invalid(format!("Cannot open {}: {e}", path.display())))?;
-        verify_trusted_file(&file, path)?;
-        Ok(file)
-    }
-
-    fn security_attributes(sddl: &str) -> Result<(SECURITY_ATTRIBUTES, Descriptor)> {
-        let wide_sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
-        let mut descriptor = null_mut();
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(invalid("Cannot build the protected access list"));
-        }
-        Ok((
-            SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor,
-                bInheritHandle: 0,
-            },
-            Descriptor(descriptor),
-        ))
-    }
-
-    pub(super) fn protected_sddl(inherit: bool) -> Result<String> {
-        let user = current_sid_string()?;
-        let flags = if inherit { "OICI" } else { "" };
-        Ok(format!(
-            "D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{user})"
-        ))
-    }
-
-    /// New file (never replaces) readable and writable by SYSTEM, Administrators and the
-    /// current user only. Other processes cannot open it for writing while it is held.
-    pub fn create_protected_file(path: &Path, share_read: bool) -> Result<File> {
-        create_file_with_sddl(path, &protected_sddl(false)?, share_read)
-    }
-
-    pub fn create_file_with_sddl(path: &Path, sddl: &str, share_read: bool) -> Result<File> {
-        let (attributes, _descriptor) = security_attributes(sddl)?;
-        let handle = unsafe {
-            CreateFileW(
-                wide(path).as_ptr(),
-                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
-                if share_read { FILE_SHARE_READ } else { 0 },
-                &attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(invalid(format!(
-                "Cannot create {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(unsafe { File::from_raw_handle(handle) })
-    }
-
-    pub fn create_directory_with_sddl(path: &Path, sddl: &str) -> Result<()> {
-        let (attributes, _descriptor) = security_attributes(sddl)?;
-        if unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes) } == 0 {
-            return Err(invalid(format!(
-                "Cannot create {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(())
-    }
-
-    /// Create the directory with a protected, inheritable DACL when it is missing;
-    /// an existing directory keeps its permissions and is checked on every load.
-    pub fn ensure_protected_directory(path: &Path) -> Result<()> {
-        if path.symlink_metadata().is_ok() {
-            return Ok(());
-        }
-        if let Some(parent) = path.parent().filter(|p| !p.exists()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        create_directory_with_sddl(path, &protected_sddl(true)?)
-    }
+pub fn verify_trusted_file(file: &std::fs::File, path: &Path) -> Result<()> {
+    crate::trusted_file::acl::verify_trusted_file(file, path).map_err(host_error)
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::trusted_file::acl;
 
     /// The machine temp directory can carry extra ACEs (for example tool sandboxes), which the
     /// directory check rightly rejects; tests use a protected directory of their own.
@@ -1024,6 +648,62 @@ mod unix_tests {
         // Gone.
         std::fs::remove_file(&path).unwrap();
         assert!(load(&path).is_err());
+    }
+
+    /// The codes are those of the release before the shared trusted-file model: trust
+    /// failures, a bad size and an unopenable or missing file are `invalid_sandbox_config`;
+    /// a pure I/O failure stays `io_error` (the error guide shows different advice for each).
+    #[test]
+    fn the_error_codes_are_those_of_the_old_reader_and_writer() {
+        let dir = private_dir();
+        let path = dir.path().join("native-sandbox.json");
+        // A missing file.
+        assert_eq!(load(&path).unwrap_err().code, "invalid_sandbox_config");
+        // A file that cannot be opened (unless the tests run as root, which ignores the mode).
+        save(&path, &linux_config()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(load(&path).unwrap_err().code, "invalid_sandbox_config");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A symlink, an oversized file and a group-writable file.
+        let link = dir.path().join("link.json");
+        symlink(&path, &link).unwrap();
+        assert_eq!(load(&link).unwrap_err().code, "invalid_sandbox_config");
+        let big = dir.path().join("big.json");
+        crate::trusted_file::write_trusted(&big, &vec![b' '; (MAX_BYTES + 1) as usize]).unwrap();
+        assert_eq!(load(&big).unwrap_err().code, "invalid_sandbox_config");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
+        assert_eq!(load(&path).unwrap_err().code, "invalid_sandbox_config");
+        // A folder that is not trusted, for reading and for writing.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(load(&path).unwrap_err().code, "invalid_sandbox_config");
+        assert_eq!(
+            save(&path, &linux_config()).unwrap_err().code,
+            "invalid_sandbox_config"
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Pure I/O failures of the writer: the folder cannot be created (a file is in the
+        // way), the final rename fails (a folder is in the way).
+        let below_a_file = path.join("inside").join("native-sandbox.json");
+        assert_eq!(
+            save(&below_a_file, &linux_config()).unwrap_err().code,
+            "io_error"
+        );
+        let in_the_way = dir.path().join("directory.json");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert_eq!(
+            save(&in_the_way, &linux_config()).unwrap_err().code,
+            "io_error"
+        );
+        // The wrappers leave no temporary file behind.
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
     }
 
     fn macos_config() -> HostConfig {

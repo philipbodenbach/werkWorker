@@ -39,16 +39,31 @@ On Linux, an opt-in process-tree profile (`bubblewrap-tree`) replaces the UID-wi
 RLIMIT_NPROC and RLIMIT_AS with a per-job cgroup v2 scope (`pids.max`,
 `memory.max`, no swap), mounts the Rust toolchain read-only and ends the whole
 scope with `cgroup.kill`. It needs a systemd user session and is selected with
-`ww sandbox setup`; see [Linux process-tree profile](linux-process-tree.md). With hosts approved
-by `ww sandbox net allow` it offers the network only through a per-run host proxy. Both Linux
+`ww sandbox setup`; see [Linux process-tree profile](linux-process-tree.md). With approved hosts
+(see [Approved hosts on every platform](#approved-hosts-on-every-platform)) it offers the network only
+through a per-run host proxy. Both Linux
 process profiles load a seccomp filter (nested namespaces, mount API, `AF_VSOCK` and other unused
 socket families denied); the browser launch does not yet.
 
 On macOS, the opt-in tree profile (`seatbelt-tree`) lets a program start further programs in one inherited
 Seatbelt boundary, owned by a per-job helper that ends the whole tree by a fingerprint scan. Its process
-budget is `RLIMIT_NPROC` per real user (not per job) and its memory limit is sampled; with hosts approved by
-`ww sandbox net allow` it reaches the network only through a per-run host proxy. It is selected with
+budget is `RLIMIT_NPROC` per real user (not per job) and its memory limit is sampled; with approved hosts
+it reaches the network only through a per-run host proxy. It is selected with
 `ww sandbox setup`; see [macOS process-tree profile](macos-process-tree.md).
+
+### Approved hosts on every platform
+
+Approved hosts are one model on macOS, Linux and Windows, on every filesystem: the user host list
+(`ww sandbox net allow --global`), the hosts of one process (`--net-allow`, `--net-preset`, `--grants`)
+and the switch `--net-off`, merged for each tool call. Commands, data and codes are in the
+[CLI reference](cli.md#network-approvals), the guarantees in [Network approvals](security.md#network-approvals)
+and the decisions in [Network approvals: design](network-approvals-design.md). One failure rule applies
+everywhere: when approved hosts exist and the sandbox cannot serve them, the process start fails before the
+program starts with `network_unavailable` or `sandbox_network_ca_missing`; there is no offline fallback.
+Only the macOS process tree, the Linux process tree (each with a trusted CA bundle) and the Windows process
+tree set up with `--network` can serve hosts; the single profiles, LPAC and a Windows tree without
+`--network` fail every start that carries hosts, and `--net-off` is the per-process way out. Approved hosts
+are for process tools only; the browser never uses them.
 
 Implementation is not evidence of native conformance. The macOS mode has a
 narrower path, IPC and lifecycle contract than the Linux backend and does not

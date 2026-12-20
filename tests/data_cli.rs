@@ -292,6 +292,7 @@ async fn list_reports_every_kind_with_path_size_count_and_state() {
             "connections",
             "access",
             "network-grants",
+            "network-hosts",
             "stray",
             "tools",
             "host-config",
@@ -658,11 +659,12 @@ async fn approved_network_hosts_are_their_own_listed_kind_and_purged_with_it() {
         .iter()
         .find(|e| e["path"].as_str().unwrap_or_default().contains("net-v2-"))
         .expect("the grants file is listed as network-grants");
+    // The old per-folder files are no longer read; the entry says so.
     assert!(
         entry["detail"]
             .as_str()
             .unwrap()
-            .contains("2 approved network hosts"),
+            .ends_with("· names 2 hosts, not used"),
         "{entry}"
     );
     assert_eq!(entry["state"], "present");
@@ -686,6 +688,218 @@ async fn approved_network_hosts_are_their_own_listed_kind_and_purged_with_it() {
         "--json",
     ]);
     assert!(!file.exists());
+}
+
+fn entry_names(kind: &Value) -> Vec<String> {
+    let mut names: Vec<String> = kind["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            Path::new(e["path"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The user host list, its lock file and the temporary files of its writes are the kind
+/// `network-hosts` (task 5, M-5): listed, checked with a dry run and deletable, and the list
+/// itself only with `--include-config`.
+#[test]
+fn network_hosts_kind_lists_gates_and_purges_the_list_its_lock_and_temp_files() {
+    let fx = Fx::new();
+    let list = fx.cfg().join("network-hosts.json");
+    let lock = fx.cfg().join("network-hosts.lock");
+    let tmp = fx
+        .cfg()
+        .join("network-hosts.json.0123456789abcdef0123456789abcdef.tmp");
+    // Nothing yet.
+    assert_eq!(fx.kind("network-hosts")["state"], "absent");
+    // Written by the real command, exactly like a user's approval.
+    let output = fx
+        .command()
+        .args(["sandbox", "net", "allow", "--global", "--yes", "github.com"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    fs::write(&tmp, "x").unwrap();
+
+    let kind = fx.kind("network-hosts");
+    assert_eq!(
+        entry_names(&kind),
+        [
+            "network-hosts.json",
+            "network-hosts.json.0123456789abcdef0123456789abcdef.tmp",
+            "network-hosts.lock"
+        ]
+    );
+    // The listing shows the canonical spelling of the folder (a temp folder may sit behind a link).
+    let shown = fs::canonicalize(&list).unwrap();
+    assert!(
+        kind["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&*shown.file_name().unwrap().to_string_lossy()),
+        "{kind}"
+    );
+    assert_eq!(
+        fs::canonicalize(kind["path"].as_str().unwrap()).unwrap(),
+        shown
+    );
+    assert!(
+        kind["remove_with"]
+            .as_str()
+            .unwrap()
+            .contains("--kind network-hosts --orphaned"),
+        "{kind}"
+    );
+    let state_of = |name: &str| -> String {
+        kind["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"].as_str().unwrap().ends_with(name))
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(state_of("network-hosts.json"), "present");
+    assert_eq!(state_of("network-hosts.lock"), "present");
+    assert_eq!(state_of(".tmp"), "stray");
+    // The legacy kind and the stray kind do not list them.
+    assert_eq!(fx.kind("network-grants")["items"], 0);
+    assert_eq!(fx.kind("stray")["items"], 0);
+    // The text form names the kind too.
+    let text = String::from_utf8(
+        fx.output(&["data", "list", "--kind", "network-hosts"])
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        text.contains("network-hosts") && text.contains("loaded with 1 host"),
+        "{text}"
+    );
+
+    // The list needs `--include-config`, with or without a dry run, and nothing is deleted.
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let mut args = vec!["data", "purge", "--kind", "network-hosts", "--all"];
+        args.extend_from_slice(extra);
+        let message = fx.failure(&args);
+        assert!(
+            message.contains("data_include_config") || message.contains("--include-config"),
+            "{message}"
+        );
+        assert!(list.exists() && lock.exists() && tmp.exists());
+    }
+    // `--kind all --all` keeps the list and its lock, removes the stray file, and says so.
+    let report = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "all",
+        "--all",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        report["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap().starts_with("network-hosts:")),
+        "{report}"
+    );
+    assert!(list.exists() && lock.exists() && tmp.exists());
+    fx.json(&["data", "purge", "--kind", "all", "--all", "--json"]);
+    assert!(list.exists() && lock.exists());
+    assert!(!tmp.exists());
+    // `--orphaned` finds nothing while a list exists.
+    let report = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "network-hosts",
+        "--orphaned",
+        "--json",
+    ]);
+    assert!(report["entries"].as_array().unwrap().is_empty(), "{report}");
+    // A dry run with the confirmation names all it would remove, and removes nothing.
+    let report = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "network-hosts",
+        "--all",
+        "--include-config",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(report["entries"].as_array().unwrap().len(), 2, "{report}");
+    assert!(
+        report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["action"] == "would remove")
+    );
+    assert!(report["removed"].as_array().unwrap().is_empty());
+    assert!(list.exists() && lock.exists());
+
+    // The last revoke leaves the lock file: orphaned, and removed without `--include-config`.
+    let output = fx
+        .command()
+        .args(["sandbox", "net", "revoke", "--global", "github.com"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!list.exists() && lock.exists());
+    let kind = fx.kind("network-hosts");
+    assert_eq!(kind["state"], "orphaned");
+    fs::write(&tmp, "x").unwrap();
+    let report = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "network-hosts",
+        "--orphaned",
+        "--json",
+    ]);
+    assert_eq!(report["entries"].as_array().unwrap().len(), 2, "{report}");
+    assert!(!lock.exists() && !tmp.exists());
+    assert_eq!(fx.kind("network-hosts")["state"], "absent");
+    assert_eq!(
+        fx.remaining("appdata"),
+        Vec::<PathBuf>::new(),
+        "the empty folder is tidied"
+    );
+
+    // With the confirmation the list itself is deleted, then its lock.
+    let output = fx
+        .command()
+        .args(["sandbox", "net", "allow", "--global", "--yes", "pypi.org"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = fx.json(&[
+        "data",
+        "purge",
+        "--kind",
+        "network-hosts",
+        "--all",
+        "--include-config",
+        "--json",
+    ]);
+    assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
+    assert!(!list.exists() && !lock.exists());
+    // A list that is in the way of nothing else: the approvals are really gone.
+    let text = String::from_utf8(fx.output(&["sandbox", "net", "list"]).stdout).unwrap();
+    assert!(text.contains("State: missing"), "{text}");
 }
 
 #[cfg(windows)]

@@ -632,6 +632,57 @@ pub async fn run(args: &UninstallArgs, store: Option<PathBuf>) -> Result<()> {
     execute(&env, &loc, args, &plan, user_path.map(|(_, kind)| kind)).await
 }
 
+/// What `ww uninstall` prints for the data part, and the failures it adds. Every entry is shown
+/// with what really happened to it (`Removed`, `Would remove`, `Kept`, `Protected`, `Failed`,
+/// with the reason), and every skipped line is shown. The failures are the errors of the purge
+/// plus, in a real run, one failure when a `network-hosts` entry was not removed or the kind was
+/// skipped: that list holds approvals for every project, and they may still be in effect. Only
+/// that kind carries authority; leftovers of other kinds are shown but do not fail the run. The
+/// decision uses the entry's kind and disposition, never message text.
+fn render_data_report(report: &cli_data::PurgeReport, dry: bool) -> (Vec<String>, Vec<String>) {
+    use cli_data::Disposition;
+    let mut lines = Vec::new();
+    for entry in &report.entries {
+        let what = format!("{} ({})", entry.item.path.display(), entry.item.kind.name());
+        let reason = entry.reason();
+        let with_reason = |label: &str| {
+            if reason.is_empty() {
+                format!("{label} {what}")
+            } else {
+                format!("{label} {what}: {reason}")
+            }
+        };
+        lines.push(match entry.disposition() {
+            Disposition::Removed => format!("Removed {what}"),
+            Disposition::WouldRemove => format!("Would remove {what}"),
+            Disposition::Kept => with_reason("Kept"),
+            Disposition::Protected => with_reason("Protected"),
+            Disposition::Failed => with_reason("Failed"),
+        });
+    }
+    for line in &report.skipped {
+        lines.push(format!("Skipped {line}"));
+    }
+    let mut failures = report.errors.clone();
+    if !dry {
+        let hosts_left = report.entries.iter().any(|entry| {
+            entry.item.kind == DataKind::NetworkHosts
+                && !matches!(
+                    entry.disposition(),
+                    Disposition::Removed | Disposition::WouldRemove
+                )
+        }) || report.skipped_kinds.contains(&DataKind::NetworkHosts);
+        if hosts_left {
+            failures.push(
+                "the global network approvals (network-hosts) may still be in effect; \
+                 `ww data list --kind network-hosts` shows what is left"
+                    .to_owned(),
+            );
+        }
+    }
+    (lines, failures)
+}
+
 async fn execute(
     env: &Env,
     loc: &Locations,
@@ -640,7 +691,6 @@ async fn execute(
     path_kind: Option<u32>,
 ) -> Result<()> {
     let dry = args.dry_run;
-    let verb = |done: &'static str, would: &'static str| if dry { would } else { done };
     if !confirm(args, plan)? {
         println!("Cancelled; nothing was changed.");
         return Ok(());
@@ -655,15 +705,11 @@ async fn execute(
             orphaned: false,
         };
         let report = cli_data::run_purge(loc, DataKind::All, &selector, true, dry).await?;
-        for entry in &report.entries {
-            println!(
-                "{} {} ({})",
-                verb("Removed", "Would remove"),
-                entry.item.path.display(),
-                entry.item.kind.name()
-            );
+        let (lines, data_failures) = render_data_report(&report, dry);
+        for line in &lines {
+            println!("{line}");
         }
-        failures.extend(report.errors);
+        failures.extend(data_failures);
         if report.entries.is_empty() {
             println!("No stored data found.");
         }
@@ -938,5 +984,177 @@ mod tests {
         assert!(script.contains("\r\n"));
         let percent = delayed_delete_script(&[PathBuf::from("C:\\50%\\ww.exe")], &[]);
         assert!(percent.contains("50%%"));
+    }
+
+    /// Review net-5 M-4: what `ww uninstall` prints for the data part is what the purge did,
+    /// and a global approval that was not removed ends the run with an error.
+    mod data_report {
+        use super::*;
+        use crate::cli_data::{Item, Outcome, PurgeReport};
+
+        fn outcome(kind: DataKind, name: &str, action: &str) -> Outcome {
+            Outcome {
+                item: Item::for_test(kind, PathBuf::from(name)),
+                action: action.to_owned(),
+            }
+        }
+
+        fn report(entries: Vec<Outcome>) -> PurgeReport {
+            PurgeReport {
+                entries,
+                ..Default::default()
+            }
+        }
+
+        const HINT: &str = "ww data list --kind network-hosts";
+
+        #[test]
+        fn removed_and_would_remove_lines_say_what_the_purge_did() {
+            let entries = || {
+                vec![
+                    outcome(DataKind::NetworkHosts, "network-hosts.json", "removed"),
+                    outcome(DataKind::Stray, "a.tmp", "would remove"),
+                ]
+            };
+            let (lines, failures) = render_data_report(&report(entries()), false);
+            assert_eq!(
+                lines,
+                [
+                    "Removed network-hosts.json (network-hosts)",
+                    "Would remove a.tmp (stray)"
+                ]
+            );
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        #[test]
+        fn a_protected_list_and_a_kept_lock_are_shown_and_fail_a_real_run_only() {
+            let entries = || {
+                vec![
+                    outcome(
+                        DataKind::NetworkHosts,
+                        "network-hosts.json",
+                        "protected: it is a link",
+                    ),
+                    outcome(
+                        DataKind::NetworkHosts,
+                        "network-hosts.lock",
+                        "kept: the host list exists",
+                    ),
+                ]
+            };
+            let (lines, failures) = render_data_report(&report(entries()), false);
+            assert_eq!(
+                lines,
+                [
+                    "Protected network-hosts.json (network-hosts): it is a link",
+                    "Kept network-hosts.lock (network-hosts): the host list exists"
+                ]
+            );
+            assert_eq!(
+                failures.len(),
+                1,
+                "one summary, not one per entry: {failures:?}"
+            );
+            assert!(failures[0].contains(HINT), "{failures:?}");
+            assert!(
+                failures[0].contains("may still be in effect"),
+                "{failures:?}"
+            );
+            // A dry run reports and fails nothing.
+            let (lines, failures) = render_data_report(&report(entries()), true);
+            assert_eq!(lines.len(), 2);
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        #[test]
+        fn a_failed_delete_of_the_list_fails_with_the_reason_shown() {
+            let failed = outcome(DataKind::NetworkHosts, "network-hosts.json", "failed: busy");
+            let (lines, failures) = render_data_report(&report(vec![failed]), false);
+            assert_eq!(lines, ["Failed network-hosts.json (network-hosts): busy"]);
+            assert!(failures.iter().any(|f| f.contains(HINT)), "{failures:?}");
+        }
+
+        #[test]
+        fn a_skipped_network_hosts_kind_is_shown_and_fails_a_real_run() {
+            let skipped = |kind: DataKind, line: &str| PurgeReport {
+                skipped: vec![line.to_owned()],
+                skipped_kinds: vec![kind],
+                ..Default::default()
+            };
+            let hosts = skipped(
+                DataKind::NetworkHosts,
+                "network-hosts: in use: another process is changing the host list",
+            );
+            let (lines, failures) = render_data_report(&hosts, false);
+            assert_eq!(
+                lines,
+                ["Skipped network-hosts: in use: another process is changing the host list"]
+            );
+            assert!(failures.iter().any(|f| f.contains(HINT)), "{failures:?}");
+            assert!(render_data_report(&hosts, true).1.is_empty());
+            // Another kind that was skipped is shown and fails nothing here.
+            let other = skipped(DataKind::SandboxCargoCache, "sandbox-cargo-cache: busy");
+            let (lines, failures) = render_data_report(&other, false);
+            assert_eq!(lines, ["Skipped sandbox-cargo-cache: busy"]);
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        #[test]
+        fn a_protected_entry_of_another_kind_is_shown_without_a_failure() {
+            let entries = vec![outcome(
+                DataKind::Stray,
+                "left.tmp",
+                "protected: it is a link",
+            )];
+            let (lines, failures) = render_data_report(&report(entries), false);
+            assert_eq!(lines, ["Protected left.tmp (stray): it is a link"]);
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        /// The real purge of a symlinked list (a stow-style setup): the list is protected and
+        /// stays, the rendering says so and the run fails; nothing says "Removed".
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_symlinked_list_is_reported_as_protected_and_fails_the_uninstall() {
+            use crate::cli_data::{Locations, Selector};
+            use std::time::Duration;
+            use werk_worker::net_proxy::{allowlist::grant_for, user_hosts};
+            let dir = tempfile::tempdir().unwrap();
+            let folder = fs::canonicalize(dir.path()).unwrap().join("cfg/werkworker");
+            let list = folder.join(user_hosts::FILE_NAME);
+            let mut grant = grant_for("github.com");
+            grant.preapproved = true;
+            user_hosts::add(&list, &[grant]).unwrap();
+            let target = folder.join("target.json");
+            fs::rename(&list, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &list).unwrap();
+            let loc = Locations {
+                config_dir: Some(folder.clone()),
+                network_hosts: Some(list.clone()),
+                network_hosts_wait: Some(Duration::from_millis(300)),
+                ..Default::default()
+            };
+            let selector = Selector {
+                id: None,
+                all: true,
+                expired: false,
+                orphaned: false,
+            };
+            let report = cli_data::run_purge(&loc, DataKind::All, &selector, true, false)
+                .await
+                .unwrap();
+            let (lines, failures) = render_data_report(&report, false);
+            assert!(fs::symlink_metadata(&list).is_ok() && target.exists());
+            let shown = lines.join("\n");
+            assert!(shown.contains("Protected"), "{shown}");
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.starts_with("Removed") && l.contains("network-hosts.json")),
+                "{shown}"
+            );
+            assert!(failures.iter().any(|f| f.contains(HINT)), "{failures:?}");
+        }
     }
 }

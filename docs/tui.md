@@ -143,7 +143,11 @@ When the input contains text, Enter sends that text instead of the highlighted
 choice. Questions and submitted answers remain in the visible chat history.
 Approval cards offer **Allow once** and **Deny** (initial selection); use Up/Down
 and Enter or Ctrl-Y/Ctrl-N. Approval details include file differences and actual
-process rights; Alt-Up/Down scrolls them independently of the choice list.
+process rights; for a process with approved network hosts they also list "Reachable hosts (only
+these, through the local proxy)", one line per host with its origin ("your user list (every project)",
+"this process (--net-allow, --net-preset or --grants)", "the session policy"), at most 20 hosts, then
+"... and N more (see the JSON below)". The approval binds the exact host set, so a changed set asks again.
+Alt-Up/Down scrolls the details independently of the choice list.
 On an approval card, typing **ja/yes/y/allow/erlauben** and Enter allows that
 prepared action once; **nein/no/n/deny/ablehnen** rejects it. Other chat text is
 not an approval. Inspectors do not accept approval keystrokes
@@ -187,7 +191,11 @@ Page Up/Down scrolls the details.
 
 The **Sandbox** tab shows the same summary as `ww sandbox doctor`: profile, file
 and network boundary, limits, provisioning state and problems with their next
-step. It is checked once on first view (in the background, since the check may
+step, including the "Network approvals" section (the user host list and why this
+session does or does not read it, for example "it was started with --net-off") and the Problems "Network
+approvals" and "Network support" (approved hosts that the sandbox cannot serve: every process start that
+carries them fails until you start with `--net-off` or revoke them). The panel title reads "Sandbox · needs attention"
+while a problem is open. It is checked once on first view (in the background, since the check may
 start a test process) and again when you press Enter. Approval cards for
 `process.run` and `process.start` begin with the effective boundary, for example
 `Runs as sandbox account · no network · max 64 processes · 8 GiB · 10 min`.

@@ -265,8 +265,10 @@ listeners are up.
   `PIP_PROXY`, empty `NO_PROXY`, `GIT_*`, `PIP_DISABLE_PIP_VERSION_CHECK`), with
   `SSL_CERT_FILE`/`GIT_SSL_CAINFO`/`CARGO_HTTP_CAINFO` = `/private/etc/ssl/cert.pem` after the
   Linux-equivalent ownership checks (root-owned, not writable by group or others, inside
-  `/private/etc/ssl` after resolving links). If the check fails, the run goes ahead offline
-  with the note `net_unavailable`.
+  `/private/etc/ssl` after resolving links). If the check fails, the run does not start and
+  ends with `sandbox_network_ca_missing` (superseded: this section first said the run goes ahead
+  offline with the note `net_unavailable`; design record [3.8](network-approvals-design.md) replaced
+  that with one failure rule on every platform, and the note no longer exists).
 - Cargo online only when `index.crates.io:443` and `static.crates.io:443` are both approved
   (`CARGO_HTTP_PROXY`, no `CARGO_NET_OFFLINE`), the existing `cargo_online` rule.
 - Token path: host → helper stdin → `execve` environment. Never in an argv, a log, a receipt
@@ -330,7 +332,8 @@ single-process mode), `task_access_exception` (as in the single-process mode),
 `memory: "sampled phys_footprint, 250 ms (50 ms above 75 % of the limit)"`, `descendants: "helper: killpg, then fingerprint
 scan until two empty scans; host fallback: fingerprint scan only"`, `host_exit_cleanup: true`, `helper_loss_cleanup: "host fallback scan"`,
 `network: false` or `network_proxy {hosts, listener: "host-owned 127.0.0.1 and [::1], ephemeral
-port", cargo}`, `output_redaction: "proxy token"`, `resource_limits`.
+port", cargo}` with `network: "proxy"` and `hosts_digest` (a digest of the exact approved host set, so
+a changed set asks again), `output_redaction: "proxy token"`, `resource_limits`.
 
 It enters the approval hash through the existing `execution_description`. The new
 `NativeSandboxConfig` field is `skip_serializing_if = "Option::is_none"`, so the serialized
@@ -372,8 +375,11 @@ pass.
 private `XDG_CONFIG_HOME`, scripted `process.run cargo test [--offline]`, receipt checks
 (`backend == "seatbelt-tree"`, exit zero, `total_processes >= 3` from 100 ms scans of a
 multi-second build, `cleanup_confirmed`), token search in output, receipt and session store;
-with `--network` the pinned `itoa = "=1.0.11"` and `allowed_connections >= 1`; in `finally`
-revoke grants, remove its temporary folders and verify that no job process, no `werk_tree`
+with `--network` the pinned `itoa = "=1.0.11"` and `allowed_connections >= 1`, the `rust` hosts approved
+in the user host list of the private configuration folder (superseded: an earlier revision used
+`net.proxy` grants of a `--grants` file); in `finally`
+revoke the hosts (`ww sandbox net revoke --global`, then `ww data purge --kind network-hosts --orphaned`),
+remove its temporary folders and verify that no job process, no `werk_tree`
 entry of its own and no listener is left.
 
 **CI**: a step "Test the macOS process-tree profile" in the existing macOS job with
@@ -511,7 +517,7 @@ Decisions made during the implementation that change what a user sees:
 | D17 | The host file is now read on macOS and stays fail-closed: a foreign-platform tree section or a host file that fails the trust checks aborts native runs | Same trust model as Linux | A user with synced dotfiles sees failures until the file is fixed or both `--native-sandbox-config` and `--process-limits` are passed |
 | D18 | `ww sandbox remove` also clears both acceptances; saved limits are removed only when equal to the ones setup writes | A removed setup must leave no opt-in behind; edited limits are the user's | Single-process mode needs the acceptances passed again (fails closed) |
 | D19 | Orphan removal (`ww sandbox remove`, `ww tmp purge`) deletes only entries named like a job (id pattern) with a takeable lock, ends matching processes by stop/re-check/kill (never a group), and deletes nothing when the membership function is missing, a scan fails or a process survives; a directory without fingerprint files is deleted with a note | A live job must never be touched; a directory without fingerprint cannot be scanned | A leftover directory stays until the blocker is gone |
-| D20 | Output redaction covers the token and `base64("run:" + token)` only, in the shared drain of Linux tree and macOS tree; Windows network runs stay unredacted | Accidental printing is the realistic case; Windows uses its own proxy flow | A re-encoding payload can still print its token; a Windows payload sees its token in its own output |
+| D20 | Output redaction covers the token and `base64("run:" + token)` only, in the shared drain of Linux tree and macOS tree (superseded: Windows network runs are redacted too, with the same redactor) | Accidental printing is the realistic case | A re-encoding payload can still print its token |
 | D21 | Single-process profile: `(deny process-info*)` before the self allow, version 7 to 8 | Measured leak of `proc_pidinfo`, `kern.procargs2` and `kern.proc.pid` of other processes | Existing single-process approvals are asked for again once |
 | D22 | `(deny iokit-get-properties)` in both profiles; `file-read-metadata` on the literal `/dev/null` in the tree profile | The registry exposed the hardware serial number and UUID; `cat f > /dev/null` needs the metadata | A toolchain needing the registry would be reverted and reported; none was found |
 | D23 | The single-process supervisor removes its private temporary directory on every exit path (`rmdir` before each `_exit`); the directory is created right before the fork and only removed if this run created it | A host killed at that moment left `werk_process_*` behind (measured) | An empty directory can still remain if the host dies between creation and fork; `ww tmp purge` clears it |

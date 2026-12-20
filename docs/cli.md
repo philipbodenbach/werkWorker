@@ -38,6 +38,14 @@ Options:
           [default: .]
       --grants <GRANTS>
 
+      --net-allow <HOST[:PORT]>
+          Allow the sandbox network to reach this exact host (default port 443; no wildcards) in this process only; nothing is stored. Repeatable
+      --net-preset <NAME>
+          Allow the hosts of a suggested group (`rust`, `python`, `github`; see `ww sandbox net presets`) in this process only; nothing is stored. Repeatable
+      --net-user-hosts
+          Let `ww rpc` also use your own approved host list (network-hosts.json). `tui`, `run` and `resume` always do; a host that wants exact control of its sessions leaves this off
+      --net-off
+          Use no approved network hosts in this process: not your host list, no `--net-allow`, and no `net.proxy` grant of `--grants` or of a session. Nothing is stored. The way out when the sandbox cannot serve approved hosts and you want to work without them
       --execution-config <EXECUTION_CONFIG>
           Host-owned inference and subagent limits JSON
       --continuous
@@ -77,10 +85,14 @@ Arguments:
   <INPUT>
 
 Options:
-      --plain              Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
-      --profile <PROFILE>  [default: general-readonly]
+      --plain                    Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+      --profile <PROFILE>        [default: general-readonly]
       --demo
-  -h, --help               Print help
+      --net-allow <HOST[:PORT]>  Allow the sandbox network to reach this exact host (default port 443; no wildcards) in this process only; nothing is stored. Repeatable
+      --net-preset <NAME>        Allow the hosts of a suggested group (`rust`, `python`, `github`; see `ww sandbox net presets`) in this process only; nothing is stored. Repeatable
+      --net-user-hosts           Let `ww rpc` also use your own approved host list (network-hosts.json). `tui`, `run` and `resume` always do; a host that wants exact control of its sessions leaves this off
+      --net-off                  Use no approved network hosts in this process: not your host list, no `--net-allow`, and no `net.proxy` grant of `--grants` or of a session. Nothing is stored. The way out when the sandbox cannot serve approved hosts and you want to work without them
+  -h, --help                     Print help
 ```
 
 ## tui
@@ -94,12 +106,16 @@ Arguments:
   [INPUT]
 
 Options:
-      --plain              Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
-      --profile <PROFILE>  [default: general-readonly]
+      --plain                    Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+      --profile <PROFILE>        [default: general-readonly]
       --demo
-      --session <SESSION>  Open a saved conversation; optionally resume a specific interrupted run
+      --session <SESSION>        Open a saved conversation; optionally resume a specific interrupted run
       --run-id <RUN_ID>
-  -h, --help               Print help
+      --net-allow <HOST[:PORT]>  Allow the sandbox network to reach this exact host (default port 443; no wildcards) in this process only; nothing is stored. Repeatable
+      --net-preset <NAME>        Allow the hosts of a suggested group (`rust`, `python`, `github`; see `ww sandbox net presets`) in this process only; nothing is stored. Repeatable
+      --net-user-hosts           Let `ww rpc` also use your own approved host list (network-hosts.json). `tui`, `run` and `resume` always do; a host that wants exact control of its sessions leaves this off
+      --net-off                  Use no approved network hosts in this process: not your host list, no `--net-allow`, and no `net.proxy` grant of `--grants` or of a session. Nothing is stored. The way out when the sandbox cannot serve approved hosts and you want to work without them
+  -h, --help                     Print help
 ```
 
 ## resume
@@ -112,8 +128,12 @@ Arguments:
   <RUN_ID>
 
 Options:
-      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
-  -h, --help   Print help
+      --net-allow <HOST[:PORT]>  Allow the sandbox network to reach this exact host (default port 443; no wildcards) in this process only; nothing is stored. Repeatable
+      --plain                    Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+      --net-preset <NAME>        Allow the hosts of a suggested group (`rust`, `python`, `github`; see `ww sandbox net presets`) in this process only; nothing is stored. Repeatable
+      --net-user-hosts           Let `ww rpc` also use your own approved host list (network-hosts.json). `tui`, `run` and `resume` always do; a host that wants exact control of its sessions leaves this off
+      --net-off                  Use no approved network hosts in this process: not your host list, no `--net-allow`, and no `net.proxy` grant of `--grants` or of a session. Nothing is stored. The way out when the sandbox cannot serve approved hosts and you want to work without them
+  -h, --help                     Print help
 ```
 
 ## sessions
@@ -182,7 +202,7 @@ Commands:
   detach                     Windows: restore an attached project folder's original permissions (one administrator prompt)
   review                     List the protected files, folders and links that a sandboxed run created or that a launch could not protect (blocks further runs in that folder until reviewed); `--accept-id <id>` or `--accept <path>` marks one as reviewed. Windows, macOS and Linux
   fetch                      Windows: load the project's dependencies into the sandbox's offline cargo cache (runs `cargo fetch --locked` outside the sandbox; copies only manifests; no project code runs)
-  net                        Approve, list or revoke the exact hosts the sandbox's local proxy may reach (git, pip)
+  net                        Approve, list or revoke the exact hosts the sandbox's local proxy may reach (git, pip) for every project (`allow --global`). For one run only, use `--net-allow` on `ww run` or `ww tui`
   help                       Print this message or the help of the given subcommand(s)
 
 Options:
@@ -199,10 +219,10 @@ ww sandbox status [--json]
 ww sandbox attach <FOLDER> [--deny-file FILE] [--yes] [--dry-run] [--json]
 ww sandbox detach <FOLDER> [--yes] [--dry-run] [--json]
 ww sandbox fetch  [--workspace DIR] [--dry-run] [--yes]
-ww sandbox net allow (<HOST[:PORT]> | --preset <NAME> [--yes]) [--project | --session]
+ww sandbox net allow --global (<HOST[:PORT]> | --preset <NAME>) [--yes]
 ww sandbox net presets
 ww sandbox net list
-ww sandbox net revoke <HOST[:PORT]>
+ww sandbox net revoke --global <HOST[:PORT]>
 ww sandbox list   [--json]
 ```
 
@@ -253,28 +273,9 @@ proxy; everything else stays blocked and cargo stays offline on Windows. It need
 `ww sandbox remove` first if a sandbox without the option exists. See
 [Network for approved hosts](windows-process-tree-provisioning.md#network-for-approved-hosts-optional).
 
-`ww sandbox net allow <host[:port]>` approves one exact host (default port 443; no URLs, paths
-or wildcards) for the current project. Without a flag the approval lasts eight hours
-(`--session`); `--project` keeps it until revoked. `ww sandbox net list` shows the approved hosts
-and `ww sandbox net revoke <host>` withdraws one. Approvals are saved next to the project's
-permissions (`workspace-access/net-v2-*.json`, written atomically and re-read for every tool
-call, so a `revoke` in another terminal applies at once), appear in `ww data list` as their own kind
-`network-grants` and are removed with `ww data purge --kind network-grants --all` (use `--dry-run` first).
-On macOS `ww sandbox net allow`, `list` and `revoke` refuse with `workspace_identity_unavailable` (there is no durable folder identity, so no saved approvals); a macOS run gets approved hosts only from the session's policy (`net.proxy` grants).
-`ww sandbox net presets` lists suggested groups that are never active on their own:
-`rust` (index.crates.io, static.crates.io, crates.io), `python` (pypi.org, files.pythonhosted.org) and
-`github` (github.com, codeload.github.com, objects.githubusercontent.com). `ww sandbox net allow --preset <name>
-[--project|--session]` shows the exact hosts (port 443, no wildcards) and asks before approving them (`--yes` skips
-the question). On Windows the `rust` group is for tools with their own TLS, not for cargo: cargo stays offline in the
-sandbox, so use `ww sandbox fetch` for dependencies. In the Linux process-tree profile cargo downloads go through the
-run's proxy while `index.crates.io` and `static.crates.io` are approved (the `rust` preset approves both); without them
-cargo stays offline. When a run's receipt reports
-`network: N allowed · M denied hosts`, the refused hosts are listed on your console (at most 16, as "requested by the
-sandbox"; only the ones that are plain host names come with a ready `ww sandbox net allow <host>` command);
-run the command again afterwards. A denial the proxy cannot attribute to a host (for example a request without the run's proxy
-credentials) is only counted: the line then reads `N denied connections (host names not recorded)` and no host list follows.
-The doctor and the approval
-line say "Network: only approved hosts through the local proxy (N hosts approved)".
+`ww sandbox net` works the same on every platform and needs no workspace and no durable folder
+identity. Approved hosts are one model on macOS, Linux and Windows; it is described in
+[Network approvals](#network-approvals) below.
 
 `ww sandbox remove` reads that configuration, shows what will be removed and asks for
 confirmation. The workspace is user data and is kept by default: after the removal
@@ -384,10 +385,11 @@ untouched. If `~/.config/werkworker` is yours and writable by group or others (u
 removes those bits so the file is trusted, and reports it (also with `--dry-run`); a folder that is
 not yours is never changed. `remove` deletes the entry (and the file and folder when nothing else
 remains); saved process limits are removed only when they are exactly the ones setup wrote. `status` shows the profile, the toolchain and the session
-check. Job scopes are transient, so nothing else is persisted. Hosts approved with
-`ww sandbox net allow` (also on Linux; the approval is saved per project, see above) give a
-tree-profile run network only through the run's host proxy; the default Linux profile has no
-network. Details: [Linux process-tree profile](linux-process-tree.md).
+check. Job scopes are transient, so nothing else is persisted. Approved hosts (see
+[Network approvals](#network-approvals)) give a tree-profile run network only through the run's
+host proxy. The default Linux profile has no network: a process start that carries approved hosts
+fails there with `network_unavailable` before the program starts. Details:
+[Linux process-tree profile](linux-process-tree.md).
 
 ### sandbox setup, remove and status (macOS)
 
@@ -470,7 +472,181 @@ After each process tool result, `ww run` prints one stderr line such as
 `sandbox: process tree - 3.1 s - exit 0 - 7 processes - cleaned up` (or
 `... - stopped at process limit`). Approval prompts for process tools start with
 the effective boundary, for example `Runs as sandbox account - no network - max
-64 processes - 8 GiB - 10 min`.
+64 processes - 8 GiB - 10 min`. A run that carries approved hosts also gets the block
+"Reachable hosts" (see [Network approvals](#network-approvals)).
+
+The doctor reports the network in four places:
+
+- The `Network` section says what the profile allows; with approved hosts it reads "Network: only
+  approved hosts through the local proxy (N hosts approved)". One more line says whether this sandbox
+  can serve approved hosts at all ("This sandbox can serve approved hosts." or "This sandbox cannot
+  serve approved hosts: a process that uses some refuses every sandboxed start.").
+- The `Network approvals` section names the two routes (`--net-allow` for one run,
+  `ww sandbox net allow --global` for every project), the resolved path of the user host list, and
+  its state.
+- The Problem "Network approvals" appears when the user host list is untrusted or invalid and the
+  process reads it (code `network_hosts_untrusted` or `network_hosts_invalid`).
+- The Problem "Network support" (code `network_unavailable`) appears when hosts exist (hosts of
+  this process, or the hosts of the user list for a process that would read it) and the sandbox
+  cannot serve them. A process started with `--net-off` or with a `net.proxy` deny in `--grants`
+  uses no hosts, so it has no such problem.
+
+`ww sandbox doctor --json` adds two keys (`schema_version` stays 2): the top-level object
+`network_hosts` (`path`, `state`, `hosts` with `resource` and `expires_at_ms`, `routes`,
+`readers_refuse_sandboxed_starts` and `refusal_code`) and `capabilities.network_proxy` =
+`{"available": true}` or `{"available": false, "error": {...}}` with the usual error object (`code`,
+`message`, `retryable`, `retry_after_ms`). The doctor's own probe run carries no hosts, so the
+probe result does not depend on the approved hosts. `network_hosts` is not the approval field
+`description.reachable_hosts` (see [protocol](protocol.md#approval-requests)).
+
+### Network approvals
+
+Approved hosts let a program in the sandbox reach the network through one local proxy of the run: exact
+`host:port` entries (default port 443; no URLs, paths or wildcards), nothing else, with the same rules on
+macOS, Linux and Windows. They are for process tools only (`process.run`, `process.start`); the browser
+tools never use them. Design record: [Network approvals: design](network-approvals-design.md).
+
+**One model.** Three inputs are merged for every tool call:
+
+1. **The user host list.** `ww sandbox net allow --global <host[:port]>` or
+   `ww sandbox net allow --global --preset <name>` stores hosts for every project in
+   `<config>/werkworker/network-hosts.json`, where `<config>` is `XDG_CONFIG_HOME` when it is absolute,
+   else `$HOME/.config` (Windows: `%APPDATA%`). `ww sandbox net list` and `ww sandbox doctor` print the
+   resolved path; a process with another `XDG_CONFIG_HOME` reads another file. The list holds at most
+   256 entries and 64 KiB and is trusted like `native-sandbox.json` (a link, a foreign owner or a
+   group- or world-writable file or folder is refused).
+2. **Hosts of this process.** `--net-allow <host[:port]>` (repeatable), `--net-preset <name>` and the
+   `net.proxy` grants of a `--grants` file. They live in memory, apply to every session the process
+   creates or reopens, end with the process and are never stored with a session. The flags are accepted
+   by `ww tui`, `ww run`, `ww resume` and `ww rpc`, before or after the command (both places are
+   merged); every other command refuses them with `invalid_arguments`.
+3. **The session policy** that a host (the RPC host, an SDK program) chose.
+
+A `net.proxy` deny or hard-deny, in `--grants` or in a session policy, switches the network off for
+what it covers and nothing adds hosts back; `--net-allow`, `--net-preset` or `--net-user-hosts`
+together with a deny in `--grants` is refused as contradictory. Invalid hosts fail at startup
+(`net_grant_invalid`, `net_preset_unknown`), also in a `--grants` file; a malformed `net.proxy` entry in
+`--grants` stops startup with `net_grant_invalid` (it used to be skipped).
+
+**Which processes read the user host list.** `ww run`, `ww tui` and `ww resume` read it by default.
+`ww rpc` reads it only with `--net-user-hosts`, so that a host keeps exact control of what its sessions
+may reach (`--net-user-hosts` without an absolute configuration folder fails with
+`network_hosts_unavailable`). No process reads it when its `--grants` file denies `net.proxy`, or when it
+was started with `--net-off`. Without an absolute configuration folder the list does not exist for a
+process that reads it by default (no approvals; the doctor says so). A call that has not started yet uses
+the hosts current at its start: a revoke (also a `net.proxy` deny) applies to every such call, including one
+that waits for an approval or for the browser operator. The engine computes the hosts again after the wait
+and before the start. A call whose host set changed during the dialog ends `failed` with
+`sandbox_contract_changed` and `executed: false` (on a sandbox that cannot serve hosts, a host added during
+the dialog ends with `network_unavailable` instead, also with `executed: false`, because the failure rule
+runs first) and has to be requested again; it never runs with the hosts the dialog showed. Browser tools
+never use the approved hosts; for them only the list rule below applies. A running job keeps the hosts it
+started with. The exact rule: a policy change (a revoke, a `net.proxy` deny) applies to every call whose
+start is not announced yet, and the list file counts as it was at its last read, just before the start.
+
+**`--net-off`** (on `ww tui`, `run`, `resume` and `rpc`, before or after the command; every other command
+refuses it) makes this process use no approved host from any source: the user list is not read, session
+hosts are empty, the `net.proxy` grants of `--grants` are dropped, and the session policy of an RPC
+host yields none. It is process state only: nothing is stored, and a session reopened later without the
+flag gets its hosts back. Together with `--net-allow`, `--net-preset` or `--net-user-hosts` it is refused
+with `invalid_arguments`. The doctor and the TUI say "it was started with --net-off", and an untrusted
+list causes no refusal under it. It is the per-run way out when the sandbox cannot serve approved hosts.
+
+**`ww sandbox net`.**
+
+- `allow --global <host[:port]>` and `allow --global --preset <name>` show the hosts, the resolved path and
+  the scope ("every project, including repositories you do not trust"), name hosts that accept uploads
+  (`github.com` accepts pushes), and ask `[y/N]` every time, also for one host. The question is asked
+  only when standard input and output are both terminals; otherwise `--yes` is required
+  (`invalid_arguments`). `allow` refuses an untrusted or invalid list before it asks.
+- `revoke --global <host[:port]>` withdraws one host. The last revoke deletes the list file; the lock file
+  `network-hosts.lock` stays until `ww data purge --kind network-hosts --orphaned`. A revoke without a
+  list changes nothing.
+- `list` shows the path and one of five states: missing, loaded, untrusted, invalid, or unavailable (no
+  absolute configuration folder), with the hosts. It exits 0 for an unusable list; the refusal happens at
+  the start. It names leftover files of the old per-project approvals (`net-v2-*.json`, no longer read) and
+  the commands that show and remove them.
+- `presets` lists suggested groups that are never active on their own: `rust` (`index.crates.io`,
+  `static.crates.io`; not `crates.io`, the API host of `cargo publish`, which you can approve on its own),
+  `python` (`pypi.org`, `files.pythonhosted.org`) and `github` (`github.com`, `codeload.github.com`,
+  `objects.githubusercontent.com`). On Windows the `rust` hosts are for tools with their own TLS, not for
+  cargo (cargo stays offline in the sandbox; use `ww sandbox fetch`). In the macOS and Linux process-tree
+  profiles cargo downloads go through the run's proxy while both `rust` hosts are approved; without them
+  cargo stays offline.
+- `allow` without `--global`, `revoke` without `--global`, and the removed flags `--project` and
+  `--session` fail with `net_scope_required`; the text names `--global` and the per-process flags.
+  Approvals saved per project by older versions are not read any more; the runs that relied on them
+  have no network now.
+- Without an absolute configuration folder `allow` and `revoke` fail with `network_hosts_unavailable`.
+
+**After a denial.** When a run's receipt reports `network: N allowed · M denied hosts`, the refused hosts
+are listed on your console (at most 16, as "requested by the sandbox, not verified"). Only a host that is a
+plain name comes with a ready command, and it is the per-run form (`ww run --net-allow <host>`); the text
+points to `ww sandbox net allow --global` without a host name, so no paste-ready global approval of a name
+that the sandbox chose appears. A denial the proxy cannot attribute to a host (for example a request
+without the run's proxy credentials) is only counted: the line then reads `N denied connections (host
+names not recorded)`.
+
+**Approval dialogs.** The approval of a networked process tool is bound to the exact host set: the sandbox
+description carries `hosts_digest` (a SHA-256 over the sorted `host:port` entries), so a changed host set
+(added, removed or replaced, from any source) asks again, not only a changed count. The prompt of `ww run`
+and the TUI list the hosts above the request JSON:
+
+```text
+Reachable hosts (only these, through the local proxy):
+  files.pythonhosted.org:443  your user list (every project)
+  github.com:443              this process (--net-allow, --net-preset or --grants)
+```
+
+The origins are "your user list (every project)", "this process (--net-allow, --net-preset or
+--grants)" and "the session policy"; a host from several sources shows the labels joined with " + ". At
+most 20 hosts are listed, then "... and N more (see the JSON below)". The names are display only
+(`description.reachable_hosts`, not part of `arguments_hash`). A resumed action whose hosts changed
+meanwhile ends with `sandbox_contract_changed` and no new dialog.
+
+**The user host list must be usable (D12).** If the list is read and exists but fails a trust check, or does
+not parse, every tool call that would start a sandboxed process fails before the program starts with
+`network_hosts_untrusted` or `network_hosts_invalid`, even when no other host is approved and even in an
+offline run. The status is `failed` with `executed: false`; the text reaches the model without the path.
+The full reason with the path appears at startup, in `ww sandbox net list` and in the doctor. A list that
+breaks while an approval is pending refuses the start: the engine reads the list again after the approval
+and before the program starts, so the call ends `failed` with `executed: false` and the same code, and
+nothing runs. A missing list or a missing configuration folder means "no approvals", not an error.
+
+**One failure rule.** When the effective allowlist is not empty and the sandbox cannot serve it, the process
+start fails before the program starts, on every platform; it never runs "without network" instead.
+
+- Which sandboxes can serve approved hosts: the macOS process-tree profile and the Linux process-tree
+  profile (each needs a trusted CA bundle: `/private/etc/ssl/cert.pem` on macOS and
+  `/etc/ssl/certs/ca-certificates.crt` on Linux, owned by root and not writable by others), and the Windows
+  process tree set up with `ww sandbox setup --network`. Every other sandbox fails every process start that
+  carries hosts: the single macOS and Linux profiles, the Windows LPAC profile, and the Windows tree without
+  `--network`.
+- The two codes: `network_unavailable` (the message gives the reason, the fix for the platform and the way
+  out: `--net-off` for this process, or `ww sandbox net revoke --global <host>`) and
+  `sandbox_network_ca_missing`. The reasons include: no network support in the profile, a setup without the
+  network option, a setup that changed, a proxy or loopback listener that could not start, and on Windows a
+  failed or unconfirmed network fence check (`network_probe_failed` and `proxy_bind_failed` are now reported
+  as `network_unavailable`; `network_range_busy` and `network_permit_changed` stay).
+- Where it is checked: before any approval prompt, at preparation, at execution and at launch. The outcome is
+  `failed` with `executed: false`, never a validation error, and the program never started; a failure at
+  execution or launch (a proxy, a listener or the fence check) carries `executed: false` too, as does
+  `sandbox_contract_changed` (a host set that changed after the preparation). A failed
+  `process.start` job status carries the `message` of these two codes. Messages hold no host name and no
+  path below your home folder.
+- Empty allowlist: unchanged, the run is offline with no proxy.
+- Windows: only a real verdict of the fence check (a parsed and evaluated report) is cached until `ww`
+  restarts. A cancel, or a check that could not run, is not cached and the next run checks again. A check
+  whose cleanup cannot be confirmed fails with `cleanup_failed` and engages the cleanup gate.
+- At startup of `ww run`, `ww tui`, `ww resume` and `ww rpc`, one notice appears when hosts exist and the
+  sandbox cannot serve them. `ww sandbox net allow --global` and `ww sandbox net list` end with one hint on
+  every platform when the sandbox of the saved profile cannot serve hosts. The doctor shows the Problem
+  "Network support" (see above).
+
+**Data.** The list, its lock file and its temporary files are the `ww data` kind `network-hosts`; deleting
+the list needs `--include-config`, `--orphaned` selects a lock file without a list and temporary files, and
+`ww uninstall` removes the list and fails with `uninstall_failed` when it cannot. The legacy per-project
+files are the kind `network-grants`. Details: [Cleanup and uninstall](cleanup.md#network-approvals).
 
 ### sandbox review
 
@@ -488,8 +664,12 @@ ww sandbox review --accept <PATH>
 Usage: ww rpc [OPTIONS]
 
 Options:
-      --plain  Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
-  -h, --help   Print help
+      --net-allow <HOST[:PORT]>  Allow the sandbox network to reach this exact host (default port 443; no wildcards) in this process only; nothing is stored. Repeatable
+      --plain                    Plain output: ASCII separators instead of typographic characters (also set by NO_COLOR)
+      --net-preset <NAME>        Allow the hosts of a suggested group (`rust`, `python`, `github`; see `ww sandbox net presets`) in this process only; nothing is stored. Repeatable
+      --net-user-hosts           Let `ww rpc` also use your own approved host list (network-hosts.json). `tui`, `run` and `resume` always do; a host that wants exact control of its sessions leaves this off
+      --net-off                  Use no approved network hosts in this process: not your host list, no `--net-allow`, and no `net.proxy` grant of `--grants` or of a session. Nothing is stored. The way out when the sandbox cannot serve approved hosts and you want to work without them
+  -h, --help                     Print help
 ```
 
 ## tmp
@@ -657,7 +837,8 @@ Options:
           - config:              The saved connection settings (config.json)
           - connections:         Remembered connection per workspace
           - access:              Saved workspace permissions
-          - network-grants:      Hosts approved for the sandbox's local proxy (`ww sandbox net allow`)
+          - network-grants:      Legacy per-folder host approvals of older versions (no longer read; the hosts for every project are in the user host list, see `ww sandbox net list`)
+          - network-hosts:       The user host list (`network-hosts.json`: the hosts approved for every project), its lock file and the temporary files of its writes. The list is configuration that carries authority: removing it needs `--include-config`
           - stray:               Leftover *.tmp files of failed settings saves; selected by name (`--kind stray`), also interrupted writes in the workspaces of stored sessions
           - tools:               Per-user browser runtime and bubblewrap
           - host-config:         Saved sandbox host configuration (native-sandbox.json)
@@ -698,7 +879,8 @@ Options:
           - config:              The saved connection settings (config.json)
           - connections:         Remembered connection per workspace
           - access:              Saved workspace permissions
-          - network-grants:      Hosts approved for the sandbox's local proxy (`ww sandbox net allow`)
+          - network-grants:      Legacy per-folder host approvals of older versions (no longer read; the hosts for every project are in the user host list, see `ww sandbox net list`)
+          - network-hosts:       The user host list (`network-hosts.json`: the hosts approved for every project), its lock file and the temporary files of its writes. The list is configuration that carries authority: removing it needs `--include-config`
           - stray:               Leftover *.tmp files of failed settings saves; selected by name (`--kind stray`), also interrupted writes in the workspaces of stored sessions
           - tools:               Per-user browser runtime and bubblewrap
           - host-config:         Saved sandbox host configuration (native-sandbox.json)
@@ -724,10 +906,10 @@ Options:
           Artifacts only: select just the expired ones
 
       --orphaned
-          Connections and workspace access only: select just entries whose workspace is gone
+          Connections, workspace access and network grants: select just entries whose workspace is gone. `network-hosts`: the lock file that is left without a list, and temporary files
 
       --include-config
-          Required to remove the settings (`config`, `access`, `host-config`, `observe-key`)
+          Required to remove the settings (`config`, `access`, `host-config`, `observe-key`) and the user host list (`network-hosts`)
 
       --dry-run
           Show what would be removed without deleting anything

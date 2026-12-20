@@ -98,8 +98,10 @@ carries the network for approved hosts described below; see
 [Linux process-tree profile](linux-process-tree.md).
 
 By default no network is provided to processes; the exception is the tree profile on Linux and
-macOS and the Windows tree profile with the network option, where only hosts approved with
-`ww sandbox net allow` are reachable, through a per-run host proxy. A fixed approved program/argv can execute
+macOS and the Windows tree profile with the network option, where only approved hosts are reachable
+(`ww sandbox net allow --global`, `--net-allow`, `--net-preset`; see
+[Network approvals](#network-approvals)), through a per-run host proxy. A process start that carries
+approved hosts on any other sandbox fails before the program starts. A fixed approved program/argv can execute
 arbitrary code from its workspace; the approval UI therefore shows actual mount,
 write and network rights, not a claim to understand subprocess semantics.
 Shell execution is possible only as explicitly requested program/argv (for
@@ -143,7 +145,7 @@ The opt-in `seatbelt-tree` profile (`ww sandbox setup`, see [macOS process-tree 
 - **Start gate and membership.** A fixed shell gate reads `go` from a pipe; the host writes it only after checking the gate process from outside. A job's processes are identified by a fingerprint: `sandbox_check` for the sandbox itself, writable canary and not writable fence in a host-only directory. The payload can neither drop the sandbox nor remove or replace the fingerprint files. The host side never calls `killpg`.
 - **Teardown.** Helper: `killpg`, then stop/re-check/kill of every member until two consecutive scans are empty. An unconfirmed cleanup keeps the workspace lease. Details and limits of the guarantee: [macOS process-tree profile](macos-process-tree.md#lifecycle-and-cleanup).
 - **Limits.** `RLIMIT_NPROC` is charged to the real user, so the kernel's process bound is per user, not per job and only approximate even per job (the kernel's per-user count differs from `proc_listpids` by a host-dependent offset, about 12 looser on the development machine); the helper adds a sampled per-job bound (more live members than the budget at a scan ends the job with `limit: process`; a burst between scans can exceed it), and the host refuses to start when the user's headroom below `kern.maxprocperuid` is smaller than the budget. Memory is sampled (`phys_footprint`, 250 ms, 50 ms above 75 % of the limit), not kernel-enforced. `limit: cpu` is reported only when the payload root itself is ended by `SIGXCPU`. This is weaker than the Linux cgroup and the Windows Job Object. If host and helper both die with payload processes alive, the next run in the same workspace is refused with `cleanup_required` until `ww sandbox remove` ended them. That check does not cover a single loss while the helper still holds `owner.lock` during a failing teardown, two separate `ww` processes in one workspace, or nested workspaces (the match is by root device and inode only).
-- **Network.** Only hosts approved with `ww sandbox net allow`, only through the per-run host proxy on `127.0.0.1` and `[::1]` (both are bound, otherwise `network_unavailable`); direct TCP, UDP and DNS fail.
+- **Network.** Only approved hosts ([Network approvals](#network-approvals)), only through the per-run host proxy on `127.0.0.1` and `[::1]` (both are bound, otherwise `network_unavailable`; a missing or untrusted `/private/etc/ssl/cert.pem` gives `sandbox_network_ca_missing`; either way the program does not start); direct TCP, UDP and DNS fail.
 - **Opt-in toolchain directories.** `ww sandbox setup --toolchain-dir DIR` (host file key `macos_toolchain_dirs`, for Homebrew the subdirectories `/opt/homebrew/bin`, `Cellar`, `opt`, `lib`, `include`, `share` rather than the whole prefix, because `var` and `etc` hold service data) adds read and map-executable access (running a program needs no grant of its own, exec is allowed globally) to those directories in the tree profile; it **widens the read and exec surface** of every sandboxed job to everything below them, so it is user opt-in only, never implied, never writable and never read from a workspace. The list is validated and fails closed (an allowlist: absolute, existing, canonical, and equal to or below `/opt`, `/usr/local`, `/nix`, `/Applications`, `/Library/Developer` or `/Library/Java`; volume aliases such as `/System/Volumes/...` and `/.nofollow`, `/Users`, `/private/var`, `/private/tmp` and `/Volumes` are refused explicitly, and nothing in or above the home directory can ever be granted; at most 16; at launch not overlapping the workspace or the job directory area), is passed as `-D` parameters only and is part of the approval descriptor. The directories need not be root-owned, so keep them writable only by trusted accounts. See [Toolchain directories](macos-process-tree.md#toolchain-directories-homebrew-and-others).
 - **Descriptor.** Backend `seatbelt-tree`, `PROFILE_VERSION` 3 (the protected-path table, see [Protected paths](#protected-paths)). The single-process descriptor is unchanged by it (the descriptor and limits of single-process runs do not depend on saved tree limits; a test compares them byte for byte).
 - **Host file.** On macOS `native-sandbox.json` is now read (trust checks as on Linux). A foreign-platform tree section or a host file that fails the trust checks makes macOS process runs fail, and if `native-sandbox.json` exists and fails its checks, ww stops `run`, `tui`, `rpc`, `resume`, `diagnose`, `sandbox doctor`, `sandbox create-workspace` and `sandbox remove-workspace-profiles` at startup (every command that reaches the load; it is skipped only when both `--native-sandbox-config` and `--process-limits` are given), as on Linux and Windows; see [the host file on macOS](macos-process-tree.md#the-host-file-on-macos).
@@ -180,7 +182,10 @@ explicit creation of a new dedicated workspace; ordinary project ACLs are never
 silently rewritten. See [contracts, setup and actual validation results](cross-platform-sandbox.md).
 Neither backend exposes user home/cache trees as a toolchain convenience.
 Approvals bind the actual backend, workspace identity, write access and limits;
-changing that contract requires preparation and approval again.
+changing that contract requires preparation and approval again. The approval of a networked run also
+binds the exact set of approved hosts through `hosts_digest` (not only their number): adding, removing
+or replacing a host, from any source, asks again, and a resumed action whose hosts changed meanwhile ends
+with `sandbox_contract_changed`.
 
 File operations remain available when process prerequisites are missing.
 `sandbox doctor` reports implementation, host availability, active probe scope
@@ -275,8 +280,9 @@ ephemeral port per run); the default Linux profile, the single-process macOS pro
 - No TLS interception. The proxy relays bytes; with the optional SNI check it
   parses only the first ClientHello record (bounded, no TLS library) and closes
   the tunnel if the server name differs from the CONNECT host.
-- Allowlist: exact `host:port` entries from `net.proxy` grants (policy and
-  remembered grants, expired ones skipped). No wildcards or suffixes. Hosts are
+- Allowlist: exact `host:port` entries, merged for every tool call from the session policy,
+  the hosts of the process and the user host list (see [Network approvals](#network-approvals);
+  expired entries are skipped). No wildcards or suffixes. Hosts are
   lowercased, one trailing dot is stripped, non-ASCII names are rejected,
   userinfo is rejected, IP literals only when listed explicitly. Default port is
   443; the port must be in the grant. Unknown hosts are denied immediately.
@@ -285,9 +291,11 @@ ephemeral port per run); the default Linux profile, the single-process macOS pro
 - Limits: concurrent connections, total bytes per run, idle timeout.
 - Telemetry is counters only (allowed, denied by reason `not_allowed`,
   `private_address`, `bad_auth`, `limit`, `sni_mismatch`, bytes up/down). Host
-  names appear only in the local run receipt (at most 32 denied and 32 used
-  hosts) and never in metrics. Presets (Rust, Python, GitHub) are suggestions
-  and grant nothing until approved.
+  names of the proxy's own denials and uses appear only in the local run receipt
+  (at most 32 denied and 32 used hosts) and never in metrics. The names of the
+  hosts that are approved appear in the approval request (`description.reachable_hosts`), so they are
+  stored with the session and reach exports and RPC/SDK events. Presets (Rust,
+  Python, GitHub) are suggestions and grant nothing until approved.
 
 Limits of the guarantees: the proxy pins the CONNECT host, the SNI and the
 resolved IPs, but it cannot see the inner TLS or HTTP `Host`. Tunnels whose
@@ -404,10 +412,13 @@ run there; for the payload's git the host sets `credential.helper` empty.
 
 Error codes: `proxy_host_denied`, `proxy_private_address`, `proxy_auth_failed`,
 `proxy_limit`, `proxy_bind_failed`, `network_probe_failed`, `network_unavailable`
-(category `sandbox_denied_network`).
+(category `sandbox_denied_network`). A run that carries approved hosts and cannot get the network does
+not start: `network_probe_failed`, `proxy_bind_failed` and every other run-time reason are reported as
+`network_unavailable` (see [Network approvals](#network-approvals); the guide entries of the first two
+stay).
 
 Windows wiring (N2): the proxy is started only for a run of a provisioning that has the
-network option and only with approved hosts; the sandbox reaches it through four TCP loopback permit
+network option and only with approved hosts (a run with approved hosts on a provisioning without the option does not start: `network_unavailable`); the sandbox reaches it through four TCP loopback permit
 filters (no receive permit), two listen blocks and a package loopback exemption; the proxy holds
 every range port exclusively (`SO_EXCLUSIVEADDRUSE`, IPv4 and IPv6), a startup probe checks the fence from inside, the
 runner accepts exactly the host-set proxy variables, and refused host names stay in a local,
@@ -429,10 +440,82 @@ payload starts, and the scope is killed and confirmed empty. The per-run token a
 variables reach bubblewrap through `--args` from a sealed memfd, never a command line, and the
 systemd scope has the fixed description `werkWorker job`. `/etc/ssl/certs` is mounted read-only
 after the bundle was checked (owned by root, not writable by others, all directories above
-likewise); without a trusted bundle the run goes ahead offline. Cargo is online only when both
+likewise); without a trusted bundle a run with approved hosts does not start
+(`sandbox_network_ca_missing`). Cargo is online only when both
 `index.crates.io:443` and `static.crates.io:443` are approved (`CARGO_HTTP_PROXY`,
 `CARGO_HTTP_CAINFO`); otherwise `CARGO_NET_OFFLINE=true`. An unapproved host gets `403` with
 `proxy_host_denied`, a request without the token `407`. The same limits as above apply.
+
+### Network approvals
+
+Approved hosts follow one model on macOS, Linux and Windows, on every filesystem. The design record,
+with the decisions and their costs, is [Network approvals: design](network-approvals-design.md); the
+commands are in the [CLI reference](cli.md#network-approvals).
+
+- **Inputs.** The allowlist of a tool call is built in one place from: the session policy (chosen by
+  the host; a `net.proxy` deny or hard-deny empties everything), the hosts of the process
+  (`--net-allow`, `--net-preset`, the `net.proxy` grants of `--grants`; in memory, never stored with a
+  session, gone with the process) and the user host list `network-hosts.json`
+  (`ww sandbox net allow --global`). `ww run`, `ww tui` and `ww resume` read the list by default; `ww rpc`
+  only with `--net-user-hosts`, so a trusted host keeps exact control of its sessions; SDK hosts opt in by
+  setting `NativeSandboxConfig::net_user_hosts_file`. `--net-off` makes one process use no approved host
+  from any source and is never stored. Nothing in a repository grants a host; per-project approvals of
+  older versions are not read.
+- **The list is trusted like `native-sandbox.json`.** It is opened without following links, must be owned
+  by you (on Unix also root; on Windows also Administrators and SYSTEM) and not writable by others, at
+  most 256 entries and 64 KiB. Only the immediate parent folder is
+  checked, and the rule differs by platform today. Unix: a link at the parent folder is followed, and the
+  target folder must be owned by you or root and not writable by group or others. Windows: a parent folder
+  that is a reparse point (junction) is refused, the folder's access list must grant write to nobody but
+  you, Administrators and SYSTEM, and the folder owner is not checked; the list is written with a protected
+  ACL. Both fail closed. The two folder rules are to be made one in the hardening round
+  ([design, section 7](network-approvals-design.md#7-pre-existing-finding-outside-this-design-security-relevant)). It lives in the
+  hard-protected configuration folder, so no backend lets a sandboxed workspace contain or lie inside it.
+  Writers take a separate lock after the confirmation and rename a temporary file over the list. A list
+  that fails the checks is never used and never rewritten.
+- **An untrusted list stops every sandboxed start (D12).** A list that exists but fails a trust check
+  (`network_hosts_untrusted`) or does not parse (`network_hosts_invalid`) makes every process start of a
+  process that reads the list fail before the program starts, even with an empty allowlist: a tampered
+  file is a signal, not something to swallow. A process that switched the network off (a `net.proxy` deny
+  in `--grants`, or `--net-off`) does not read the list and fails nothing. The refusal that reaches the
+  model and the stored session carries the code and a fixed text without the path; the path and reason
+  appear locally. A list that breaks while an approval is pending refuses the start too: the engine
+  computes the hosts of a gated call again after every wait (approval, browser operator) and before the
+  start, with the same merge as at the beginning of the call, so a broken list, a revoke or a
+  `net.proxy` deny is never overtaken by a dialog that was already open. A call that has not started uses
+  the hosts current at its start; if its host set differs from the one the dialog showed, it ends with
+  `sandbox_contract_changed` and `executed: false` (on a sandbox that cannot serve hosts, a host added
+  meanwhile ends with `network_unavailable` instead, also `executed: false`: the failure rule runs
+  first). Browser tools never use the approved hosts; for them only this refusal applies. A running job
+  keeps the hosts it started with. The exact rule: a policy change (a revoke, a `net.proxy` deny) applies
+  to every call whose start is not announced yet, and the list file counts as it was at its last read,
+  just before the start.
+- **Every approval is visible.** `ww sandbox net list` and the doctor show the list and its path; the
+  approval dialog lists the effective hosts with their origin ("your user list (every project)", "this
+  process (--net-allow, --net-preset or --grants)", "the session policy"). The approval binds the exact
+  host set through `hosts_digest`.
+- **Every approval is revocable and deletable.** `ww sandbox net revoke --global <host>`, `ww data purge
+  --kind network-hosts` (the list needs `--include-config`) and `ww uninstall` ([cleanup](cleanup.md#network-approvals)).
+- **Global scope is explicit.** `allow` has no default scope (`net_scope_required`); `--global` asks `[y/N]`
+  every time, shows the scope ("every project, including repositories you do not trust") and names hosts
+  that accept uploads (`github.com` accepts pushes; the `rust` preset holds only the two download hosts of
+  cargo, not `crates.io`, the API host of `cargo publish`). Programs in the sandbox can send data to every
+  approved host, not only download from it.
+- **The failure rule.** When the allowlist is not empty and the sandbox cannot serve it, the process start
+  fails before the program starts with `network_unavailable` (the message holds the reason, the fix for the
+  platform and the way out: `--net-off` or `ww sandbox net revoke --global <host>`) or
+  `sandbox_network_ca_missing`. There is no offline fallback. Sandboxes that can serve hosts: the macOS and
+  Linux process-tree profiles with a trusted CA bundle, and the Windows process tree set up with
+  `--network`; every other profile fails. It is checked in the engine before any approval, at preparation,
+  at execution and at launch (`failed` with `executed: false`, also for a failure that only shows at
+  execution or launch, such as a listener, a proxy or the fence check, and for
+  `sandbox_contract_changed`, a host set that changed after the preparation). Messages carry no host names and no paths
+  below your home folder. Browser tools never use approved hosts.
+- **Known differences (documented, not closed).** The trust source of the CA bundle differs (a root-owned
+  system file on macOS and Linux, a hash-pinned copy made at setup on Windows); cargo is always offline on
+  Windows (`ww sandbox fetch` loads dependencies); Windows needs `ww sandbox setup --network`. Other network
+  approvals of the saved tool policy (`http.fetch` origins, connectors, browser site rules) still depend on
+  a durable workspace identity and diverge by platform; they belong to a later round.
 
 ## Delegated workers
 

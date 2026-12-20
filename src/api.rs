@@ -583,6 +583,9 @@ impl WorkerEngine {
         }
         let inference = self.inference_for(&data.metadata).await?;
         let previous = data.revision;
+        // Network approvals are never restored from storage (design 3.1): the host supplies
+        // them again (`configure`, the process session hosts). Denies stay.
+        crate::net_proxy::strip_net_proxy_grants(&mut data.policy);
         crate::harness::migrate(&mut data)?;
         self.inner.skills.ensure_browser(&mut data);
         let mut recovery_events = Vec::new();
@@ -3028,20 +3031,14 @@ impl SessionHandle {
             writable: data.policy.workspace_writable,
             cancel,
             sandbox: {
-                // Hosts approved through `net.proxy` grants of this session's policy; the proxy
-                // (if provisioned) serves exactly these and nothing else.
+                // Hosts approved for this call: the session policy, the process session hosts,
+                // and the user host list, merged in one place ([`merged_network_view`]). The
+                // list is read per call on a blocking thread; the proxy (if provisioned)
+                // serves exactly this list and nothing else. The engine computes the view
+                // again after every wait and before dispatch ([`Self::refresh_network_view`]).
                 let mut sandbox = self.engine.inner.sandbox.clone();
-                let mut policy = data.policy.clone();
-                if let Some((file, identity)) = &sandbox.native.net_grants_file {
-                    // Read per call: a revoke from another terminal applies immediately.
-                    policy.grants.extend(crate::net_proxy::grants::active(
-                        file,
-                        identity,
-                        now_ms(),
-                    ));
-                }
-                sandbox.native.net_allowlist =
-                    crate::net_proxy::Allowlist::from_policy(&policy, now_ms());
+                let view = merged_network_view(&sandbox, &data.policy).await?;
+                sandbox.native.apply_effective_hosts(view);
                 sandbox
             },
             jobs: self.engine.inner.jobs.clone(),
@@ -3063,6 +3060,29 @@ impl SessionHandle {
                 .collect(),
             workspace_lease: None,
         })
+    }
+    /// The network view of a gated call, computed again just before dispatch (design 3.8, D12):
+    /// the context of a call is built when it starts, and an approval or the browser operator
+    /// can hold it for a long time. A revoke, a `net.proxy` deny or a list that broke meanwhile
+    /// must not be overtaken by a dialog that was already open. It takes a fresh session
+    /// snapshot, runs [`merged_network_view`] (the merge `context_for` uses) and applies the
+    /// view to `context.sandbox.native`. [`NetworkRefresh::Refused`] holds the refusal to store
+    /// when the view has a D12 error (the fixed text without the path, `failed`,
+    /// `executed: false`). [`NetworkRefresh::Applied`] holds the policy snapshot the view was
+    /// merged with: the pre-dispatch update compares it with the current policy under the
+    /// session lock ([`same_network_policy`]), which closes the window up to the start
+    /// announcement. Any change of the host set makes `verify_execution_description` end the
+    /// call with `sandbox_contract_changed`. A running job keeps the hosts it started with.
+    async fn refresh_network_view(&self, context: &mut ToolContext) -> Result<NetworkRefresh> {
+        let policy = self.snapshot().await?.policy;
+        let view = merged_network_view(&self.engine.inner.sandbox, &policy).await?;
+        context.sandbox.native.apply_effective_hosts(view);
+        Ok(
+            match context.sandbox.refuse_unusable_network_hosts().err() {
+                Some(error) => NetworkRefresh::Refused(network_hosts_refusal(&error)),
+                None => NetworkRefresh::Applied(Box::new(policy)),
+            },
+        )
     }
     async fn outcome(
         &self,
@@ -3110,15 +3130,10 @@ impl SessionHandle {
         // Small, content-free fields the local console renders next to the result (the sandbox
         // receipt and the opaque ids of the local denied-host and launch-scan notes). A bounded
         // excerpt of an oversized result must not drop them.
-        let local_keys: Vec<(&str, Value)> = [
-            "sandbox_receipt",
-            "net_note",
-            "attach_note",
-            "net_unavailable",
-        ]
-        .into_iter()
-        .filter_map(|key| result.data.get(key).map(|value| (key, value.clone())))
-        .collect();
+        let local_keys: Vec<(&str, Value)> = ["sandbox_receipt", "net_note", "attach_note"]
+            .into_iter()
+            .filter_map(|key| result.data.get(key).map(|value| (key, value.clone())))
+            .collect();
         let bytes = serde_json::to_vec(&result.data)?;
         if bytes.len() > limit {
             if let Some(store) = &self.engine.inner.artifacts
@@ -3577,6 +3592,16 @@ impl SessionHandle {
                 )
                 .await;
         }
+        // An unusable user host list refuses the sandboxed starts here (design 3.8, D12): once
+        // per invocation, also when `prepared` is reused after recovery, and before the
+        // workspace lease, `prepare` and any approval, in the same order on every platform.
+        if crate::runtime::NETWORK_GATED_TOOLS.contains(&def.name.as_str())
+            && let Err(error) = context.sandbox.refuse_unusable_network_hosts()
+        {
+            return self
+                .outcome(run_id, invocation_id, network_hosts_refusal(&error))
+                .await;
+        }
         // Hold the lease through preparation, approval and execution. Background
         // processes receive a cloned lease lasting through their actual cleanup.
         if def.name == "browser.check"
@@ -3638,6 +3663,20 @@ impl SessionHandle {
                 self.cooperative_delay(run_id, shutdown, 20).await?;
             }
         }
+        // The failure rule (design 3.8, D13): approved hosts that this sandbox cannot serve
+        // refuse the start here, after the lease and the Windows admission (the Windows
+        // provisioning state is only known then) and before `protect_process`, `prepare` and
+        // any approval, also when `prepared` is reused after recovery. Never a validation
+        // error: the model must not be told to fix its arguments.
+        if matches!(def.name.as_str(), "process.run" | "process.start")
+            && let Err(error) = context
+                .sandbox
+                .refuse_unavailable_network(context.workspace_lease.as_deref())
+        {
+            return self
+                .outcome(run_id, invocation_id, network_hosts_refusal(&error))
+                .await;
+        }
         if matches!(def.name.as_str(), "process.run" | "process.start")
             && crate::working_state::protect_process(&preliminary, preliminary.run(run_id)?)
         {
@@ -3671,6 +3710,13 @@ impl SessionHandle {
                         );
                     }
                     v
+                }
+                Err(e) if crate::runtime::net_failure::is_network_failure(&e.code) => {
+                    // A network failure (for example a CA that broke while the call waited) is
+                    // `failed` with `executed: false`, never a validation error (D7-4).
+                    return self
+                        .outcome(run_id, invocation_id, network_hosts_refusal(&e))
+                        .await;
                 }
                 Err(e) => {
                     let mut result = ToolResult::error(Outcome::ValidationError, &e.code);
@@ -3759,6 +3805,22 @@ impl SessionHandle {
         }
         if decision == PolicyDecision::Ask {
             if invocation.approval.is_none() {
+                // The names shown must be the hosts `prepared` binds (D4b-1): from this same
+                // context, and only when its digest is the one in the preparation. A reused
+                // preparation of another host set gets no request, so no remembering decision
+                // can bind a set the dialog never listed.
+                let reachable_hosts = match approval_reachable_hosts(
+                    &prepared,
+                    &context.sandbox.native.net_allowlist,
+                    &context.sandbox.native.net_allowlist_origins,
+                ) {
+                    Ok(hosts) => hosts,
+                    Err(error) => {
+                        return self
+                            .outcome(run_id, invocation_id, network_hosts_refusal(&error))
+                            .await;
+                    }
+                };
                 let request = ApprovalRequest {
                     request_id: id("approval"),
                     session_id: data.id.clone(),
@@ -3769,6 +3831,10 @@ impl SessionHandle {
                         let mut description = json!({"tool":def.name,"version":def.version,"effect":def.effect,"arguments":prepared,"workspace":data.workspace,"sandbox_id":data.sandbox_id,"principal":data.principal,"similar_scope":"same tool version and exact prepared arguments, current run only"});
                         if crate::protected_paths::needs_step_up(&def.name, &prepared) {
                             description["protected_path"] = json!("protected path");
+                        }
+                        // Names for the dialog; the binding stays the digest in `prepared`.
+                        if let Some(hosts) = reachable_hosts {
+                            description["reachable_hosts"] = hosts;
                         }
                         description
                     },
@@ -3963,7 +4029,20 @@ impl SessionHandle {
         if crate::browser_policy::TOOLS.contains(&def.name.as_str()) {
             self.wait_for_browser_operator(run_id, shutdown).await?;
         }
-        self.update(|d| {
+        // The network view again, after every wait and before the start is announced (design
+        // 3.8, D12): a broken list, a revoke or a `net.proxy` deny that happened while the
+        // approval or the browser operator held this call is never overtaken. A call that has
+        // not started uses the hosts current at its start; a running job keeps its own.
+        let mut refreshed_policy = None;
+        if crate::runtime::NETWORK_GATED_TOOLS.contains(&def.name.as_str()) {
+            match self.refresh_network_view(&mut context).await? {
+                NetworkRefresh::Refused(refusal) => {
+                    return self.outcome(run_id, invocation_id, refusal).await;
+                }
+                NetworkRefresh::Applied(policy) => refreshed_policy = Some(policy),
+            }
+        }
+        let changed_while_starting = self.update(|d| {
             if crate::browser_policy::TOOLS.contains(&def.name.as_str())
                 && prepared["_browser_settings"]
                     != serde_json::to_value(
@@ -3989,6 +4068,17 @@ impl SessionHandle {
                     "Capability was revoked before execution",
                 ));
             }
+            // The policy the network refresh merged with must still be the current one in what
+            // the merge takes (design 3.8). A `revoke_tool("net.proxy")` or a `net.proxy` deny
+            // that landed after the refresh ends this call here, before the start is announced.
+            // It is returned through `Ok`, never `Err`: an `Err` from this closure fails the
+            // whole run. The early return commits an unchanged clone of the data, which is
+            // accepted. Changes of the list file after its read in the refresh are not covered.
+            if let Some(snapshot) = &refreshed_policy
+                && !crate::net_proxy::allowlist::same_network_policy(snapshot, &d.policy, now_ms())
+            {
+                return Ok(true);
+            }
             let r = d.run_mut(run_id)?;
             if r.status == RunStatus::Cancelling {
                 return Err(WorkerError::new("cancelled", "Cancelled before dispatch"));
@@ -4008,9 +4098,21 @@ impl SessionHandle {
                     invocation_id: invocation_id.clone(),
                 },
             );
-            Ok(())
+            Ok(false)
         })
         .await?;
+        if changed_while_starting {
+            return self
+                .outcome(
+                    run_id,
+                    invocation_id,
+                    network_hosts_refusal(&WorkerError::new(
+                        "sandbox_contract_changed",
+                        "The approved network hosts changed while the call was starting; the action did not run. Request it again.",
+                    )),
+                )
+                .await;
+        }
         let before = if def.name == "process.run" {
             crate::working_state::capture(&data, run, &context.workspace).await
         } else {
@@ -4054,6 +4156,11 @@ impl SessionHandle {
                 );
                 result.data =
                     json!({"message":crate::completion::diagnostic_excerpt(&e.message, 2000)});
+                if start_never_happened(&e.code) {
+                    // The program never started (design 3.8): the same `executed: false` the
+                    // refusals of the engine carry, with the message and the receipt below.
+                    result.data["executed"] = json!(false);
+                }
                 if matches!(def.name.as_str(), "process.run" | "process.start") {
                     result.data["sandbox_receipt"] = crate::observability::receipt_for_error(
                         prepared["sandbox"]["backend"].as_str().unwrap_or("unknown"),
@@ -4144,6 +4251,99 @@ impl SessionHandle {
         Ok(())
     }
 }
+/// The one merge of the network view of a call (design 3.2, 3.8): the session `policy`, the
+/// process session hosts, the user host list file and the `--net-off` flag of `sandbox` (the
+/// engine's own sandbox) through `effective_hosts_for_process`. `SessionHandle::context_for`
+/// runs it when a call starts and `SessionHandle::refresh_network_view` again before dispatch,
+/// so there is one merge and not two copies. A configured list file is read on a blocking
+/// thread; with no file it is a pure computation.
+async fn merged_network_view(
+    sandbox: &Sandbox,
+    policy: &HostPolicy,
+) -> Result<crate::net_proxy::EffectiveHosts> {
+    let policy = policy.clone();
+    let session_hosts = sandbox.native.net_session_hosts.clone();
+    let user_file = sandbox.native.net_user_hosts_file.clone();
+    let net_off = sandbox.native.net_off;
+    let merge = move || {
+        crate::net_proxy::effective_hosts_for_process(
+            net_off,
+            &policy,
+            &session_hosts,
+            user_file.as_deref(),
+            now_ms(),
+        )
+    };
+    if sandbox.native.net_user_hosts_file.is_none() {
+        // No file is configured: pure computation, no reason to leave this task.
+        return Ok(merge());
+    }
+    tokio::task::spawn_blocking(merge)
+        .await
+        .map_err(|e| WorkerError::new("network_hosts_read_failed", e.to_string()))
+}
+/// What `SessionHandle::refresh_network_view` found.
+enum NetworkRefresh {
+    /// The view has a D12 error: the refusal to store (`failed`, `executed: false`).
+    Refused(ToolResult),
+    /// The view was applied. It holds the policy snapshot it was merged with, for the check
+    /// under the session lock in the pre-dispatch update. Boxed: a policy is large.
+    Applied(Box<HostPolicy>),
+}
+/// The codes of a failure at execution or launch time after which the program never started:
+/// the two network failure codes (`net_failure`), the two D12 list codes that `run_observed`
+/// returns at launch, and `sandbox_contract_changed` (`verify_execution_description` raises it
+/// before the launch; the pre-dialog digest refusal already marks it). Their results carry
+/// `executed: false`, like the refusals the engine makes itself.
+fn start_never_happened(code: &str) -> bool {
+    crate::runtime::net_failure::is_network_failure(code)
+        || matches!(
+            code,
+            "network_hosts_untrusted" | "network_hosts_invalid" | "sandbox_contract_changed"
+        )
+}
+/// The result of a sandboxed start that the engine refuses itself (an unusable user host list,
+/// or a preparation that binds other hosts than the current ones): status `failed` (the status
+/// the launch-path refusal gets), the error code, the fixed text without the path (D-4) and
+/// `executed: false`. The one place that builds it.
+fn network_hosts_refusal(error: &WorkerError) -> ToolResult {
+    let mut result = ToolResult::error(Outcome::Failed, &error.code);
+    result.data = json!({"message": error.message, "executed": false});
+    result
+}
+/// The host names of a networked run for the approval dialog (design 3.5, D4-5, D4b-1):
+/// `Ok(None)` unless `prepared["sandbox"]["network"]` is `"proxy"`. For a proxy preparation the
+/// names are listed only when what `prepared` binds is the current allowlist: its
+/// `sandbox.hosts_digest` must equal `allowlist.digest()` (a missing digest, a different one and
+/// an empty current allowlist are all `sandbox_contract_changed`, with a text that holds no host
+/// name). Then the result is `[{"host": "name:port", "from": ["user_list", ...]}]`, sorted by
+/// host, from the origins of the same context.
+/// **Display only.** It goes into the request `description` and never into the prepared
+/// arguments, so `arguments_hash` and the approval binding (`hosts_digest`) do not change. The
+/// request description reaches the user and RPC hosts, never the model.
+fn approval_reachable_hosts(
+    prepared: &Value,
+    allowlist: &crate::net_proxy::Allowlist,
+    origins: &crate::net_proxy::NetHostOrigins,
+) -> Result<Option<Value>> {
+    if prepared["sandbox"]["network"] != "proxy" {
+        return Ok(None);
+    }
+    let bound = prepared["sandbox"]["hosts_digest"].as_str();
+    if allowlist.is_empty() || bound != Some(allowlist.digest().as_str()) {
+        return Err(WorkerError::new(
+            "sandbox_contract_changed",
+            "The reachable hosts changed after this action was prepared; it did not run. Prepare and approve it again.",
+        ));
+    }
+    Ok(Some(Value::Array(
+        origins
+            .iter()
+            .map(|(host, from)| json!({"host": host, "from": from}))
+            .collect(),
+    )))
+}
+
 /// Project results in original call order, and only after the whole batch has
 /// settled. Stored completed results are replayed, never re-executed.
 fn project_pending(data: &mut SessionData, run_id: &str) -> Result<()> {
@@ -4574,5 +4774,2223 @@ mod concurrency_regressions {
             .unwrap()
             .unwrap();
         engine.close().await.unwrap();
+    }
+}
+
+/// The per-call merge of the network approvals, through the real `context_for`.
+#[cfg(test)]
+mod net_merge_tests {
+    use super::*;
+    use crate::net_proxy::allowlist::grant_for;
+    use crate::net_proxy::{Allowlist, user_hosts};
+    use crate::policy::CapabilityGrant;
+    use crate::tools::Tool;
+
+    fn profile() -> AgentProfile {
+        AgentProfile {
+            schema_version: 1,
+            name: "test".into(),
+            prompt: "Test".into(),
+            tools: vec![],
+            skills: vec![],
+        }
+    }
+
+    fn expected(entries: &[&str]) -> Allowlist {
+        Allowlist::from_entries(entries.iter().copied())
+    }
+
+    async fn context(session: &SessionHandle) -> ToolContext {
+        session
+            .context_for("run", "invocation", CancellationToken::new())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn context_for_merges_policy_session_hosts_and_the_user_list_file() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list.clone());
+        sandbox.native.net_session_hosts = vec![grant_for("session.example.com:8443")];
+        // A stale engine-level list must not leak into the per-call result.
+        sandbox.native.net_allowlist = expected(&["stale.example.com:443"]);
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let policy = HostPolicy {
+            grants: vec![grant_for("policy.example.com")],
+            ..Default::default()
+        };
+        let session = engine
+            .create_session(profile(), workspace.path(), policy, Value::Null)
+            .await
+            .unwrap();
+
+        let context = context(&session).await;
+        assert_eq!(
+            context.sandbox.native.net_allowlist,
+            expected(&[
+                "policy.example.com:443",
+                "session.example.com:8443",
+                "user.example.com:443"
+            ])
+        );
+        assert!(context.sandbox.native.net_setup_error.is_none());
+        // The origins sit next to the list, with the same keys, and say where each host came
+        // from (design 3.5).
+        use crate::net_proxy::NetHostOrigin::*;
+        let origins = |context: &ToolContext| -> Vec<(String, Vec<_>)> {
+            context
+                .sandbox
+                .native
+                .net_allowlist_origins
+                .iter()
+                .map(|(host, set)| (host.clone(), set.iter().copied().collect()))
+                .collect()
+        };
+        assert_eq!(
+            origins(&context),
+            [
+                ("policy.example.com:443".to_string(), vec![SessionPolicy]),
+                ("session.example.com:8443".to_string(), vec![ThisProcess]),
+                ("user.example.com:443".to_string(), vec![UserList]),
+            ]
+        );
+        assert_eq!(
+            context
+                .sandbox
+                .native
+                .net_allowlist_origins
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            context.sandbox.native.net_allowlist.canonical_entries()
+        );
+
+        // A revoke applies from the next call.
+        user_hosts::remove(&list, "user.example.com").unwrap();
+        let context = self::context(&session).await;
+        assert_eq!(
+            context.sandbox.native.net_allowlist,
+            expected(&["policy.example.com:443", "session.example.com:8443"])
+        );
+        assert_eq!(
+            context
+                .sandbox
+                .native
+                .net_allowlist_origins
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            context.sandbox.native.net_allowlist.canonical_entries()
+        );
+
+        // A hard deny switches everything off, with no error.
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        session.revoke_tool("net.proxy", "cmd-1").await.unwrap();
+        let context = self::context(&session).await;
+        assert!(context.sandbox.native.net_allowlist.is_empty());
+        assert!(context.sandbox.native.net_allowlist_origins.is_empty());
+        assert!(context.sandbox.native.net_setup_error.is_none());
+        engine.close().await.unwrap();
+    }
+
+    fn origins_map(
+        entries: &[(&str, &[crate::net_proxy::NetHostOrigin])],
+    ) -> crate::net_proxy::NetHostOrigins {
+        entries
+            .iter()
+            .map(|(host, origins)| (host.to_string(), origins.iter().copied().collect()))
+            .collect()
+    }
+
+    #[test]
+    fn the_approval_hosts_are_sorted_and_name_their_origins() {
+        use crate::net_proxy::NetHostOrigin::*;
+        let origins = origins_map(&[
+            ("z.example.com:443", &[UserList]),
+            (
+                "a.example.com:8443",
+                &[UserList, SessionPolicy, ThisProcess],
+            ),
+        ]);
+        let allowlist = expected(&["z.example.com", "a.example.com:8443"]);
+        let prepared = proxy_prepared(&allowlist);
+        assert_eq!(
+            approval_reachable_hosts(&prepared, &allowlist, &origins).unwrap(),
+            Some(json!([
+                {"host": "a.example.com:8443", "from": ["session_policy", "this_process", "user_list"]},
+                {"host": "z.example.com:443", "from": ["user_list"]},
+            ]))
+        );
+    }
+
+    fn proxy_prepared(allowlist: &Allowlist) -> Value {
+        json!({"sandbox": {"network": "proxy", "hosts_digest": allowlist.digest()}, "other": 1})
+    }
+
+    #[test]
+    fn a_proxy_preparation_of_other_hosts_gets_no_names() {
+        use crate::net_proxy::NetHostOrigin::*;
+        let current = expected(&["a.example.com"]);
+        let origins = origins_map(&[("a.example.com:443", &[UserList])]);
+        let message = "The reachable hosts changed after this action was prepared; it did not run. \
+                       Prepare and approve it again.";
+        let cases = [
+            // The stored preparation binds other hosts of the same size.
+            (
+                "other hosts",
+                proxy_prepared(&expected(&["b.example.com"])),
+                &current,
+            ),
+            // No digest in the preparation.
+            (
+                "no digest",
+                json!({"sandbox": {"network": "proxy"}}),
+                &current,
+            ),
+            (
+                "digest is no string",
+                json!({"sandbox": {"network": "proxy", "hosts_digest": 7}}),
+                &current,
+            ),
+            // The current allowlist is empty, even when the preparation binds the empty set.
+            (
+                "empty allowlist",
+                proxy_prepared(&expected(&["a.example.com"])),
+                &Allowlist::default(),
+            ),
+            (
+                "empty allowlist and empty digest",
+                proxy_prepared(&Allowlist::default()),
+                &Allowlist::default(),
+            ),
+        ];
+        for (name, prepared, allowlist) in cases {
+            let error = approval_reachable_hosts(&prepared, allowlist, &origins).unwrap_err();
+            assert_eq!(error.code, "sandbox_contract_changed", "{name}");
+            assert_eq!(error.message, message, "{name}");
+            assert!(!error.message.contains("example"), "{name}");
+        }
+    }
+
+    #[test]
+    fn there_are_no_approval_hosts_unless_the_network_is_the_proxy() {
+        use crate::net_proxy::NetHostOrigin::*;
+        let origins = origins_map(&[("a.example.com:443", &[UserList])]);
+        for prepared in [
+            json!({"sandbox": {"network": false}}),
+            json!({"sandbox": {"network": true}}),
+            json!({"sandbox": {}}),
+            json!({"sandbox": "proxy"}),
+            json!({"network": "proxy"}),
+            json!({}),
+            Value::Null,
+        ] {
+            // Offline never looks at the allowlist, whatever it holds.
+            for allowlist in [Allowlist::default(), expected(&["a.example.com"])] {
+                assert_eq!(
+                    approval_reachable_hosts(&prepared, &allowlist, &origins).unwrap(),
+                    None,
+                    "{prepared}"
+                );
+            }
+        }
+    }
+
+    /// A tool whose prepared arguments carry a proxy sandbox description (what the process
+    /// tools do), so the engine builds the approval request the real way.
+    struct ProxyProbe;
+
+    #[async_trait::async_trait]
+    impl Tool for ProxyProbe {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "fixture.net".into(),
+                version: "1".into(),
+                description: "Network fixture".into(),
+                input_schema: json!({"type":"object"}),
+                effect: Effect::Process,
+                timeout_ms: 1000,
+                output_limit: 1024,
+                concurrency_safe: false,
+            }
+        }
+        async fn prepare(&self, _args: Value, context: &ToolContext) -> Result<Value> {
+            Ok(json!({"sandbox": {
+                "network": "proxy",
+                "hosts_digest": context.sandbox.native.net_allowlist.digest(),
+            }}))
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult> {
+            Ok(ToolResult::ok(json!({})))
+        }
+    }
+
+    /// D4b-2: a remembered approval binds the exact host set. Two preparations of one process
+    /// tool that differ only in `sandbox.hosts_digest` (hosts of the same size) are two
+    /// approvals: a grant made for the first, in the way the engine stores "for session" and
+    /// "same arguments", gives `Ask` for the second, and a proxy description without a digest
+    /// matches no grant made for one with it.
+    #[test]
+    fn a_remembered_approval_does_not_cover_other_hosts_of_the_same_size() {
+        use crate::core::fingerprint;
+        use crate::policy::{CapabilityGrant, PolicyDecision};
+        let def = ToolRegistry::builtins()
+            .unwrap()
+            .get("process.run")
+            .unwrap()
+            .definition();
+        let prepared = |digest: Option<&str>| {
+            let mut sandbox = json!({
+                "contract_version": 2,
+                "backend": "test-contract",
+                "network": "proxy",
+                "network_proxy": {"hosts": 1},
+            });
+            if let Some(digest) = digest {
+                sandbox["hosts_digest"] = json!(digest);
+            }
+            json!({"argv": ["cargo", "build"], "cwd": ".", "sandbox": sandbox})
+        };
+        let first = prepared(Some(&expected(&["a.example.com"]).digest()));
+        let second = prepared(Some(&expected(&["b.example.com"]).digest()));
+        let without = prepared(None);
+        assert_ne!(first, second);
+
+        // "For session" (and the project default): the engine stores the fingerprint of the
+        // whole preparation.
+        let session = HostPolicy {
+            request_approvals: true,
+            remembered_grants: vec![CapabilityGrant {
+                tool: def.name.clone(),
+                version: def.version.clone(),
+                resource: crate::policy::resource(&def, &first).unwrap(),
+                arguments_hash: Some(fingerprint(&first)),
+                expires_at_ms: None,
+                preapproved: true,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(session.evaluate(&def, &first, &[]), PolicyDecision::Allow);
+        assert_eq!(session.evaluate(&def, &second, &[]), PolicyDecision::Ask);
+        assert_eq!(session.evaluate(&def, &without, &[]), PolicyDecision::Ask);
+
+        // "Same arguments": the run remembers the approval key of the whole preparation.
+        let similar = HostPolicy {
+            grants: vec![CapabilityGrant {
+                tool: def.name.clone(),
+                version: def.version.clone(),
+                resource: "workspace".into(),
+                arguments_hash: None,
+                expires_at_ms: None,
+                preapproved: false,
+            }],
+            ..Default::default()
+        };
+        let remembered = [crate::policy::approval_key(&def, &first)];
+        assert_eq!(
+            similar.evaluate(&def, &first, &remembered),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            similar.evaluate(&def, &second, &remembered),
+            PolicyDecision::Ask
+        );
+        assert_eq!(
+            similar.evaluate(&def, &without, &remembered),
+            PolicyDecision::Ask
+        );
+        // A grant made for a preparation without a digest does not cover one with it either.
+        let reverse = remembered_for(&def, &without);
+        assert_eq!(reverse.evaluate(&def, &without, &[]), PolicyDecision::Allow);
+        assert_eq!(reverse.evaluate(&def, &first, &[]), PolicyDecision::Ask);
+    }
+
+    fn remembered_for(def: &ToolDefinition, prepared: &Value) -> HostPolicy {
+        HostPolicy {
+            request_approvals: true,
+            remembered_grants: vec![crate::policy::CapabilityGrant {
+                tool: def.name.clone(),
+                version: def.version.clone(),
+                resource: crate::policy::resource(def, prepared).unwrap(),
+                arguments_hash: Some(crate::core::fingerprint(prepared)),
+                expires_at_ms: None,
+                preapproved: true,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Like [`ProxyProbe`], but its preparation binds the digest of a host set that is not the
+    /// one of the current context (what a preparation reused after a restart can hold when the
+    /// hosts changed meanwhile).
+    struct StaleProxyProbe;
+
+    #[async_trait::async_trait]
+    impl Tool for StaleProxyProbe {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "fixture.stale".into(),
+                ..ProxyProbe.definition()
+            }
+        }
+        async fn prepare(&self, _args: Value, _context: &ToolContext) -> Result<Value> {
+            Ok(json!({"sandbox": {
+                "network": "proxy",
+                "hosts_digest": Allowlist::from_entries(["old.example"]).digest(),
+            }}))
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult> {
+            Ok(ToolResult::ok(json!({})))
+        }
+    }
+
+    /// D4b-1: an approval request shows only the hosts its preparation binds. A preparation
+    /// whose `hosts_digest` is not the digest of the current allowlist gets no request at all:
+    /// the invocation ends `sandbox_contract_changed`, `executed: false`, with a text that holds
+    /// no host name, and nothing ran.
+    #[tokio::test]
+    async fn no_request_is_shown_for_a_preparation_that_binds_other_hosts() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list);
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(StaleProxyProbe)).unwrap();
+        let provider = Arc::new(crate::providers::ScriptedProvider::new(vec![
+            crate::providers::ScriptedTurn::calls("", vec![call_of("fixture.stale", json!({}))]),
+            crate::providers::ScriptedTurn::text("Done"),
+        ]));
+        let engine = WorkerEngine::builder(provider)
+            .sandbox(sandbox)
+            .tools(tools)
+            .build()
+            .await
+            .unwrap();
+        let policy = HostPolicy {
+            request_approvals: true,
+            ..Default::default()
+        };
+        let session = engine
+            .create_session(
+                profile_with(&["fixture.stale"]),
+                workspace.path(),
+                policy,
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let run = session
+            .submit("Go", "start", Limits::default(), None)
+            .await
+            .unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let state = run.status().await.unwrap();
+                if state.status == RunStatus::WaitingApproval || state.status.terminal() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("neither an approval nor a terminal state");
+        assert_eq!(state.status, RunStatus::Completed, "{state:?}");
+        let invocation = &state.invocations[0];
+        assert!(invocation.approval.is_none());
+        let outcome = invocation.result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("sandbox_contract_changed")
+        );
+        assert_eq!(outcome.data["executed"], false);
+        assert_eq!(
+            outcome.data["message"],
+            "The reachable hosts changed after this action was prepared; it did not run. \
+             Prepare and approve it again."
+        );
+        let stored = session.snapshot().await.unwrap();
+        assert_eq!(approvals_requested(&stored), 0);
+        let text = serde_json::to_string(&stored).unwrap();
+        assert!(!text.contains("user.example.com"), "{text}");
+        assert!(!text.contains("old.example"), "{text}");
+        engine.close().await.unwrap();
+    }
+
+    /// The stored state of a run whose `prepared` was saved but whose request was not yet: the
+    /// engine saves them in two updates, and `ww` can end between them. The first engine runs
+    /// `fixture.net` with the user list at `list` up to its approval; the captured snapshot is
+    /// rewound to "prepared, no request, no `ApprovalRequested` event, run `Running`".
+    /// `None` (with a note) where recovery is unavailable: the workspace filesystem has no
+    /// persistent identity (macOS, Windows ReFS, ...); Linux CI (ext4) runs it.
+    async fn prepared_without_request(
+        list: &Path,
+        workspace: &Path,
+    ) -> Option<(SessionData, String)> {
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list.to_path_buf());
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(ProxyProbe)).unwrap();
+        let engine =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::calls("", vec![call_of("fixture.net", json!({}))]),
+            ])))
+            .sandbox(sandbox)
+            .tools(tools)
+            .build()
+            .await
+            .unwrap();
+        let policy = HostPolicy {
+            request_approvals: true,
+            ..Default::default()
+        };
+        let session = engine
+            .create_session(
+                profile_with(&["fixture.net"]),
+                workspace,
+                policy,
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let run = session
+            .submit("Go", "start", Limits::default(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while run.status().await.unwrap().status != RunStatus::WaitingApproval {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no approval request");
+        let mut data = session.snapshot().await.unwrap();
+        engine.close().await.unwrap();
+        if !Workspace::open(workspace)
+            .await
+            .unwrap()
+            .supports_persistent_identity()
+        {
+            eprintln!("SKIP recovery test: the workspace filesystem has no persistent identity");
+            return None;
+        }
+        for stored_run in &mut data.runs {
+            stored_run.status = RunStatus::Running;
+            stored_run.approval_wait_started_at_ms = None;
+            for invocation in &mut stored_run.invocations {
+                assert!(!invocation.prepared.is_null());
+                invocation.approval = None;
+                invocation.status = InvocationStatus::Prepared;
+            }
+        }
+        data.events.retain(|e| {
+            !matches!(
+                e.event,
+                EventKind::ApprovalRequested { .. }
+                    | EventKind::RunState {
+                        status: RunStatus::WaitingApproval
+                    }
+            )
+        });
+        for (n, event) in data.events.iter_mut().enumerate() {
+            event.cursor = n as u64 + 1;
+        }
+        assert_eq!(approvals_requested(&data), 0);
+        Some((data, run.id.clone()))
+    }
+
+    /// A second engine on the stored state, with the user list at `list` and a provider that
+    /// only answers once.
+    async fn engine_on(store: Arc<InMemoryStore>, list: &Path) -> WorkerEngine {
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list.to_path_buf());
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(ProxyProbe)).unwrap();
+        WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+            crate::providers::ScriptedTurn::text("recovered"),
+        ])))
+        .store(store)
+        .sandbox(sandbox)
+        .tools(tools)
+        .build()
+        .await
+        .unwrap()
+    }
+
+    /// D4b-1, recovery: a stored preparation without a request, resumed by an engine whose
+    /// hosts changed meanwhile, gets no request: it ends `sandbox_contract_changed`, and the
+    /// stored events hold no `ApprovalRequested`.
+    #[tokio::test]
+    async fn a_recovered_preparation_of_other_hosts_gets_no_request() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("a.example.com")]).unwrap();
+        let Some((data, run_id)) = prepared_without_request(&list, workspace.path()).await else {
+            return;
+        };
+        let store = Arc::new(InMemoryStore::default());
+        store.save(&data, None).await.unwrap();
+        // The hosts changed while ww was down (the same number, other names).
+        user_hosts::remove(&list, "a.example.com").unwrap();
+        user_hosts::add(&list, &[grant_for("b.example.com")]).unwrap();
+        let second = engine_on(store, &list).await;
+        let resumed = second.resume_run(&data.id, &run_id).await.unwrap();
+        let result = finished(&resumed).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = resumed.status().await.unwrap();
+        let invocation = &state.invocations[0];
+        assert!(invocation.approval.is_none());
+        let outcome = invocation.result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("sandbox_contract_changed")
+        );
+        assert_eq!(outcome.data["executed"], false);
+        let stored = second
+            .open_session(&data.id)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert_eq!(approvals_requested(&stored), 0);
+        let text = serde_json::to_string(&stored).unwrap();
+        assert!(!text.contains("b.example.com"), "{text}");
+        second.close().await.unwrap();
+    }
+
+    /// The positive twin: the same hosts after the restart, so the request is created, with
+    /// the names of that same context.
+    #[tokio::test]
+    async fn a_recovered_preparation_of_the_same_hosts_gets_its_request_with_names() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("a.example.com")]).unwrap();
+        let Some((data, run_id)) = prepared_without_request(&list, workspace.path()).await else {
+            return;
+        };
+        let store = Arc::new(InMemoryStore::default());
+        store.save(&data, None).await.unwrap();
+        let second = engine_on(store, &list).await;
+        let resumed = second.resume_run(&data.id, &run_id).await.unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let state = resumed.status().await.unwrap();
+                if state.status == RunStatus::WaitingApproval || state.status.terminal() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("neither an approval nor a terminal state");
+        assert_eq!(state.status, RunStatus::WaitingApproval, "{state:?}");
+        let request = state.invocations[0].approval.clone().unwrap();
+        assert_eq!(
+            request.description["reachable_hosts"],
+            json!([{"host": "a.example.com:443", "from": ["user_list"]}])
+        );
+        resumed
+            .respond_to_approval(&request.request_id, ApprovalDecision::Deny, "no")
+            .await
+            .unwrap();
+        finished(&resumed).await;
+        second.close().await.unwrap();
+    }
+
+    /// The stored `ApprovalRequested` event holds the host names for display, and the
+    /// approval binding (`arguments_hash`) is that of the prepared arguments alone.
+    #[tokio::test]
+    async fn the_stored_approval_request_lists_the_hosts_and_keeps_the_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list);
+        sandbox.native.net_session_hosts = vec![grant_for("session.example.com:8443")];
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(ProxyProbe)).unwrap();
+        let provider = Arc::new(crate::providers::ScriptedProvider::new(vec![
+            crate::providers::ScriptedTurn::calls(
+                "",
+                vec![ToolCall {
+                    id: id("call"),
+                    name: "fixture.net".into(),
+                    arguments: json!({}),
+                }],
+            ),
+            crate::providers::ScriptedTurn::text("Done"),
+        ]));
+        let engine = WorkerEngine::builder(provider)
+            .sandbox(sandbox)
+            .tools(tools)
+            .build()
+            .await
+            .unwrap();
+        let mut profile = profile();
+        profile.tools = vec!["fixture.net".into()];
+        let policy = HostPolicy {
+            request_approvals: true,
+            grants: vec![grant_for("policy.example.com")],
+            ..Default::default()
+        };
+        let session = engine
+            .create_session(profile, workspace.path(), policy, Value::Null)
+            .await
+            .unwrap();
+        let run = session
+            .submit("Go", "start", Limits::default(), None)
+            .await
+            .unwrap();
+        let mut events = run.events(0);
+        let request = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let EventKind::ApprovalRequested { request } =
+                    events.next().await.unwrap().unwrap().event
+                {
+                    break request;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            request.description["reachable_hosts"],
+            json!([
+                {"host": "policy.example.com:443", "from": ["session_policy"]},
+                {"host": "session.example.com:8443", "from": ["this_process"]},
+                {"host": "user.example.com:443", "from": ["user_list"]},
+            ])
+        );
+        // The names are display only: the binding is the hash of the prepared arguments, which
+        // carry the digest of the exact set and no names.
+        let prepared = request.description["arguments"].clone();
+        assert_eq!(prepared["sandbox"]["network"], "proxy");
+        assert!(prepared["sandbox"]["hosts_digest"].is_string());
+        assert!(!prepared.to_string().contains("example.com"));
+        assert_eq!(
+            request.arguments_hash,
+            crate::policy::approval_key(&ProxyProbe.definition(), &prepared)
+        );
+        run.respond_to_approval(&request.request_id, ApprovalDecision::Deny, "no")
+            .await
+            .unwrap();
+        run.wait().await.unwrap();
+        engine.close().await.unwrap();
+    }
+
+    /// Design 3.1: `net.proxy` grants are never restored from storage; denies and everything
+    /// else are. Resume needs a durable folder identity, so where there is none (macOS, and any
+    /// other filesystem without one) the reopen is refused and only that refusal is checked,
+    /// as `tests/native_policy.rs` does. The CI runners on Linux (ext4) and Windows (NTFS)
+    /// prove the strip itself.
+    #[tokio::test]
+    async fn open_session_drops_net_proxy_grants_and_keeps_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store_path = root.path().join("sessions.sqlite");
+        let store = Arc::new(
+            crate::sessions::SqliteStore::open(&store_path)
+                .await
+                .unwrap(),
+        );
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .store(store)
+            .build()
+            .await
+            .unwrap();
+        let other = CapabilityGrant {
+            tool: "files.write".into(),
+            resource: "src".into(),
+            ..grant_for("x.example.com")
+        };
+        let policy = HostPolicy {
+            grants: vec![grant_for("policy.example.com"), other],
+            remembered_grants: vec![grant_for("remembered.example.com")],
+            hard_denied_tools: vec!["process.run".into()],
+            ..Default::default()
+        };
+        let session = engine
+            .create_session(profile(), workspace.path(), policy, Value::Null)
+            .await
+            .unwrap();
+        let id = session.id().await;
+        // Live: the SDK-supplied grants still count for the running session.
+        assert_eq!(
+            context(&session).await.sandbox.native.net_allowlist.len(),
+            2
+        );
+        engine.close().await.unwrap();
+
+        let reopened =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+                .store(Arc::new(
+                    crate::sessions::SqliteStore::open(&store_path)
+                        .await
+                        .unwrap(),
+                ))
+                .build()
+                .await
+                .unwrap();
+        if !Workspace::open(workspace.path())
+            .await
+            .unwrap()
+            .supports_persistent_identity()
+        {
+            assert_eq!(
+                reopened.open_session(&id).await.err().unwrap().code,
+                "workspace_identity_unavailable"
+            );
+            return;
+        }
+        let session = reopened.open_session(&id).await.unwrap();
+        let data = session.snapshot().await.unwrap();
+        assert!(data.policy.remembered_grants.is_empty());
+        assert_eq!(data.policy.grants.len(), 1);
+        assert_eq!(data.policy.grants[0].tool, "files.write");
+        assert_eq!(data.policy.hard_denied_tools, ["process.run"]);
+        assert!(
+            context(&session)
+                .await
+                .sandbox
+                .native
+                .net_allowlist
+                .is_empty()
+        );
+        reopened.close().await.unwrap();
+    }
+
+    /// The process session hosts (`--net-allow` and the like) live outside every policy: the
+    /// TUI access editor's "all tools with approval" replaces the whole session policy and
+    /// must not take the host away (design M2).
+    #[tokio::test]
+    async fn session_hosts_survive_a_policy_replacement_by_the_access_editor() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_session_hosts = vec![grant_for("flag.example.com")];
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(
+                profile(),
+                workspace.path(),
+                HostPolicy::default(),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            context(&session).await.sandbox.native.net_allowlist,
+            expected(&["flag.example.com:443"])
+        );
+        session
+            .configure(
+                profile(),
+                crate::project::Access::Ask.policy(),
+                "configure-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            context(&session).await.sandbox.native.net_allowlist,
+            expected(&["flag.example.com:443"])
+        );
+        engine.close().await.unwrap();
+    }
+
+    /// `ww rpc --net-allow h`: a session from `session.create` has `h` in its allowlist; the
+    /// user list is read only when the host wired it in (`--net-user-hosts`).
+    #[tokio::test]
+    async fn an_rpc_session_gets_the_session_hosts_and_the_user_list_only_when_wired_in() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        for (wired, want) in [
+            (false, vec!["flag.example.com:443"]),
+            (true, vec!["flag.example.com:443", "user.example.com:443"]),
+        ] {
+            let mut sandbox = Sandbox::default();
+            sandbox.native.net_session_hosts = vec![grant_for("flag.example.com")];
+            sandbox.native.net_user_hosts_file = wired.then(|| list.clone());
+            let engine =
+                WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+                    .sandbox(sandbox)
+                    .build()
+                    .await
+                    .unwrap();
+            let mut host = crate::transport::RpcHost::new(
+                engine.clone(),
+                workspace.path().to_path_buf(),
+                HostPolicy::default(),
+            );
+            for (method, params) in [
+                ("initialize", json!({"protocol_version": 1})),
+                ("session.create", json!({"profile": "general-readonly"})),
+            ] {
+                let reply = host
+                    .dispatch(&crate::transport::RpcRequest {
+                        id: json!(1),
+                        method: method.into(),
+                        params,
+                    })
+                    .await
+                    .unwrap();
+                if method == "session.create" {
+                    // The live session is found without a store reload.
+                    let session = engine
+                        .open_session(reply["session_id"].as_str().unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        context(&session).await.sandbox.native.net_allowlist,
+                        expected(&want),
+                        "user list wired in: {wired}"
+                    );
+                }
+            }
+            engine.close().await.unwrap();
+        }
+    }
+
+    // D12 (design 3.8): an unusable user host list fails every process start before the
+    // payload, with the list's error code and a fixed text without the path, whatever the
+    // allowlist holds. One function enforces it: `Sandbox::refuse_unusable_network_hosts`,
+    // called from the `prepare` of the process and browser tools, `run_observed` (every launch
+    // of every backend), `start_managed` (so `process.start` fails at the call) and the
+    // browser launch.
+
+    /// A session over `list` with the given policy, and its per-call context.
+    async fn session_with_list(
+        list: &std::path::Path,
+        policy: HostPolicy,
+        workspace: &std::path::Path,
+    ) -> (WorkerEngine, SessionHandle) {
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list.to_path_buf());
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(profile(), workspace, policy, Value::Null)
+            .await
+            .unwrap();
+        (engine, session)
+    }
+
+    /// The refusal that reaches the model and the stored session (D-4): the code of the list
+    /// error and a fixed text. The full `net_setup_error` message (the reason and the absolute
+    /// path of the file) stays with the host.
+    fn assert_refusal_without_path(
+        error: &WorkerError,
+        full: &WorkerError,
+        folder: &std::path::Path,
+    ) {
+        assert_eq!(error.code, full.code);
+        assert_ne!(error.message, full.message);
+        assert!(
+            error.message.starts_with(
+                "The approved network hosts list (network-hosts.json in the werkworker configuration folder) "
+            ) && error.message.contains("no sandboxed process starts until the user fixes or deletes it. `ww sandbox doctor` names the file and the reason."),
+            "{}",
+            error.message
+        );
+        let folder = folder.to_string_lossy();
+        assert!(!error.message.contains(&*folder), "{}", error.message);
+        assert!(
+            !error.message.contains("network-hosts.json:"),
+            "{}",
+            error.message
+        );
+        match error.code.as_str() {
+            "network_hosts_untrusted" => assert!(error.message.contains("failed a safety check")),
+            "network_hosts_invalid" => assert!(error.message.contains("cannot be used as written")),
+            other => panic!("unexpected code {other}"),
+        }
+        // The host still has the full reason, with the path, for its own display.
+        assert!(full.message.contains(&*folder), "{}", full.message);
+    }
+
+    /// `prepare` of the process and browser tools refuses first (D-5), the guarantee for callers
+    /// outside the engine: the engine refuses even earlier (before the lease, `prepare` and any
+    /// approval, also on recovery; see the engine tests below), and again after the approval
+    /// (`a_list_that_breaks_while_an_approval_is_pending_refuses_the_start`). The arguments here
+    /// are invalid on purpose, so the list error must win over every other check of `prepare`.
+    #[tokio::test]
+    async fn process_tools_refuse_in_prepare_before_any_other_check() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        let (engine, session) =
+            session_with_list(&list, HostPolicy::default(), workspace.path()).await;
+        let context = context(&session).await;
+        let wanted = context.sandbox.native.net_setup_error.clone().unwrap();
+        let registry = crate::tools::ToolRegistry::builtins().unwrap();
+        for name in ["process.run", "process.start", "browser.check"] {
+            // Invalid on purpose: without the early refusal each tool reports its own error.
+            let error = registry
+                .get(name)
+                .unwrap()
+                .prepare(json!({"argv":[],"stdin":"x"}), &context)
+                .await
+                .err()
+                .unwrap();
+            assert_refusal_without_path(&error, &wanted, list.parent().unwrap());
+        }
+        // Control: with the list fine, the same arguments fail on their own.
+        let (engine2, session2) = {
+            let mut sandbox = Sandbox::default();
+            sandbox.native.net_user_hosts_file = None;
+            let engine =
+                WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+                    .sandbox(sandbox)
+                    .build()
+                    .await
+                    .unwrap();
+            let session = engine
+                .create_session(
+                    profile(),
+                    workspace.path(),
+                    HostPolicy::default(),
+                    Value::Null,
+                )
+                .await
+                .unwrap();
+            (engine, session)
+        };
+        let context2 = context_of(&session2).await;
+        let error = registry
+            .get("process.run")
+            .unwrap()
+            .prepare(json!({"argv":[],"stdin":"x"}), &context2)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.code.starts_with("network_hosts_"), "{}", error.code);
+        engine2.close().await.unwrap();
+        engine.close().await.unwrap();
+    }
+
+    fn profile_with(tools: &[&str]) -> AgentProfile {
+        AgentProfile {
+            tools: tools.iter().map(|s| (*s).to_owned()).collect(),
+            ..profile()
+        }
+    }
+
+    fn call_of(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "call-1".into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    /// A policy that makes the host ask for every gated tool.
+    fn asking_policy() -> HostPolicy {
+        let mut policy = HostPolicy {
+            browser: Some(crate::browser_policy::BrowserPolicy::default()),
+            ..Default::default()
+        };
+        for name in crate::runtime::NETWORK_GATED_TOOLS {
+            policy
+                .tool_permissions
+                .insert(name.into(), crate::policy::ToolPermission::Ask);
+        }
+        policy
+    }
+
+    async fn finished(run: &RunHandle) -> RunResult {
+        tokio::time::timeout(Duration::from_secs(30), run.wait())
+            .await
+            .expect("run stalled")
+            .unwrap()
+    }
+
+    /// The approval requests ever shown in a session, counted in its stored events (they
+    /// survive a restart, unlike a live event stream).
+    fn approvals_requested(data: &SessionData) -> usize {
+        data.events
+            .iter()
+            .filter(|e| matches!(e.event, EventKind::ApprovalRequested { .. }))
+            .count()
+    }
+
+    /// The engine refuses a gated tool itself (D-9), before the lease, `prepare` and approval:
+    /// with the policy on "ask" the run never reaches `WaitingApproval`, the invocation has no
+    /// approval, the result is `failed` with the code and the fixed text without the path, and
+    /// the harness gives the model no `tool_validation` aid.
+    #[tokio::test]
+    async fn the_engine_refuses_the_gated_tools_before_any_approval() {
+        for (name, arguments) in [
+            ("process.run", json!({"argv": ["echo", "hi"]})),
+            ("process.start", json!({"argv": ["echo", "hi"]})),
+            (
+                "browser.check",
+                json!({"path": "index.html", "actions": []}),
+            ),
+            ("browser.open", json!({"url": "https://example.com"})),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let list = root.path().join("werkworker").join("network-hosts.json");
+            crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+            let mut sandbox = Sandbox::default();
+            sandbox.native.net_user_hosts_file = Some(list.clone());
+            let engine =
+                WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                    crate::providers::ScriptedTurn::calls("", vec![call_of(name, arguments)]),
+                    crate::providers::ScriptedTurn::text("done"),
+                ])))
+                .sandbox(sandbox)
+                .build()
+                .await
+                .unwrap();
+            let session = engine
+                .create_session(
+                    profile_with(&[name]),
+                    workspace.path(),
+                    asking_policy(),
+                    Value::Null,
+                )
+                .await
+                .unwrap();
+            let wanted = context(&session)
+                .await
+                .sandbox
+                .native
+                .net_setup_error
+                .clone()
+                .unwrap();
+            let run = session
+                .submit("go", "c", Limits::default(), None)
+                .await
+                .unwrap();
+            let result = finished(&run).await;
+            assert_eq!(result.status, RunStatus::Completed, "{name}: {result:?}");
+            assert_eq!(
+                approvals_requested(&session.snapshot().await.unwrap()),
+                0,
+                "{name}"
+            );
+            let state = run.status().await.unwrap();
+            let invocation = &state.invocations[0];
+            assert_eq!(invocation.call.name, name);
+            assert!(invocation.approval.is_none(), "{name}");
+            let outcome = invocation.result.as_ref().unwrap();
+            assert_eq!(outcome.status, Outcome::Failed, "{name}");
+            assert_eq!(outcome.error_code.as_deref(), Some("network_hosts_invalid"));
+            assert_eq!(outcome.data["executed"], false, "{name}");
+            let error = WorkerError::new(
+                outcome.error_code.as_deref().unwrap(),
+                outcome.data["message"].as_str().unwrap(),
+            );
+            assert_refusal_without_path(&error, &wanted, list.parent().unwrap());
+            let stored = serde_json::to_string(&session.snapshot().await.unwrap()).unwrap();
+            assert!(!stored.contains("tool_validation"), "{name}: {stored}");
+            engine.close().await.unwrap();
+        }
+    }
+
+    /// Recovery reuses the stored `prepared` and skips `prepare`; the engine refuses again
+    /// (N-a). A request that was shown before the list broke is not shown a second time and
+    /// the resumed invocation ends `failed` with the list's code.
+    ///
+    /// It needs a `process.run` that can be prepared in a plain temporary folder and a
+    /// workspace with a persistent identity (recovery). Linux CI (`REQUIRE_SANDBOX`, real
+    /// Bubblewrap, ext4) has both and must run it to the end; elsewhere (macOS without a usable
+    /// profile or identity, Windows without a native workspace) it is skipped with a note.
+    #[tokio::test]
+    async fn a_recovered_pending_approval_is_refused_when_the_list_broke_meanwhile() {
+        let required = cfg!(target_os = "linux") && std::env::var_os("REQUIRE_SANDBOX").is_some();
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        let call = call_of("process.run", json!({"argv": ["echo", "hi"]}));
+        // On macOS `prepare` needs this host choice to describe a sandbox at all.
+        let mut first_sandbox = Sandbox::default();
+        first_sandbox.native.macos_path_based_workspace = true;
+        first_sandbox.native.macos_system_task_access = true;
+        let first = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+            crate::providers::ScriptedTurn::calls("", vec![call]),
+        ])))
+        .sandbox(first_sandbox)
+        .build()
+        .await
+        .unwrap();
+        let session = first
+            .create_session(
+                profile_with(&["process.run"]),
+                workspace.path(),
+                asking_policy(),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let run = session
+            .submit("go", "c", Limits::default(), None)
+            .await
+            .unwrap();
+        // Wait for the pending approval, or for a terminal state on a machine without sandbox.
+        let before = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let state = run.status().await.unwrap();
+                if state.status == RunStatus::WaitingApproval || state.status.terminal() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no approval and no terminal state");
+        if before.status != RunStatus::WaitingApproval {
+            let code = before
+                .invocations
+                .first()
+                .and_then(|i| i.result.as_ref())
+                .and_then(|r| r.error_code.clone());
+            assert!(
+                !required,
+                "process.run did not reach approval with a required sandbox: {code:?} {before:?}"
+            );
+            eprintln!("SKIP recovery test: process.run did not reach approval here ({code:?})");
+            first.close().await.unwrap();
+            return;
+        }
+        let captured = session.snapshot().await.unwrap();
+        let store = Arc::new(InMemoryStore::default());
+        store.save(&captured, None).await.unwrap();
+        first.close().await.unwrap();
+        if !Workspace::open(workspace.path())
+            .await
+            .unwrap()
+            .supports_persistent_identity()
+        {
+            // Recovery is unavailable on such a filesystem (as in the sibling engine tests).
+            assert!(
+                !required,
+                "the workspace of a required-sandbox runner has no persistent identity"
+            );
+            eprintln!("SKIP recovery test: the workspace filesystem has no persistent identity");
+            return;
+        }
+        // A fresh engine whose list is now unusable.
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.macos_path_based_workspace = true;
+        sandbox.native.macos_system_task_access = true;
+        sandbox.native.net_user_hosts_file = Some(list.clone());
+        let second =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::text("recovered"),
+            ])))
+            .store(store)
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let resumed = second.resume_run(&captured.id, &run.id).await.unwrap();
+        let result = finished(&resumed).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = resumed.status().await.unwrap();
+        let outcome = state.invocations[0].result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed);
+        assert_eq!(outcome.error_code.as_deref(), Some("network_hosts_invalid"));
+        // Exactly one request was ever shown: the original one, kept in the stored events.
+        let data = second
+            .open_session(&captured.id)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert_eq!(approvals_requested(&data), 1);
+        assert!(
+            data.run(&run.id)
+                .unwrap()
+                .approval_wait_started_at_ms
+                .is_none()
+        );
+        second.close().await.unwrap();
+    }
+
+    async fn context_of(session: &SessionHandle) -> ToolContext {
+        context(session).await
+    }
+
+    fn true_argv() -> Vec<String> {
+        #[cfg(windows)]
+        let argv = ["cmd.exe", "/c", "exit", "0"];
+        #[cfg(not(windows))]
+        let argv = ["/usr/bin/true"];
+        argv.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    async fn run_true(context: &ToolContext) -> Result<crate::runtime::ProcessOutput> {
+        context
+            .sandbox
+            .run(
+                &context.workspace,
+                false,
+                &true_argv(),
+                ".",
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_invalid_list_stops_every_process_start_even_with_an_empty_allowlist() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        // No other source of hosts: the allowlist is empty and the run would be offline.
+        let (engine, session) =
+            session_with_list(&list, HostPolicy::default(), workspace.path()).await;
+        let context = context(&session).await;
+        assert!(context.sandbox.native.net_allowlist.is_empty());
+        let wanted = context.sandbox.native.net_setup_error.clone().unwrap();
+        assert_eq!(wanted.code, "network_hosts_invalid");
+
+        // A foreground run: the error comes back unchanged, from the engine, not a backend.
+        let error = run_true(&context).await.err().unwrap();
+        assert_refusal_without_path(&error, &wanted, list.parent().unwrap());
+
+        // A background job fails at the call, not later in the job's status.
+        let job = crate::runtime::ProcessJob {
+            sandbox: context.sandbox.clone(),
+            workspace: context.workspace.clone(),
+            writable: false,
+            argv: true_argv(),
+            cwd: ".".into(),
+            lease: None,
+            backend: None,
+        };
+        let error = context.jobs.start_managed("run", job).await.err().unwrap();
+        assert_refusal_without_path(&error, &wanted, list.parent().unwrap());
+        engine.close().await.unwrap();
+    }
+
+    // D13 (task 7): when approved hosts cannot be served, every process start fails before the
+    // payload. The default `Sandbox` selects no tree backend and no network-capable one on any
+    // platform, so these tests are deterministic on all three runners and on a dev machine
+    // (D7-15): hosts on it are always `network_unavailable`.
+
+    /// One scripted call of `name` in a fresh session over `sandbox` with `policy`; the
+    /// invocation outcome and the number of approvals ever requested.
+    async fn one_call(
+        sandbox: Sandbox,
+        policy: HostPolicy,
+        name: &str,
+        arguments: Value,
+    ) -> (ToolResult, usize) {
+        let workspace = tempfile::tempdir().unwrap();
+        let engine =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::calls("", vec![call_of(name, arguments)]),
+                crate::providers::ScriptedTurn::text("done"),
+            ])))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(profile_with(&[name]), workspace.path(), policy, Value::Null)
+            .await
+            .unwrap();
+        let run = session
+            .submit("go", "c", Limits::default(), None)
+            .await
+            .unwrap();
+        let result = finished(&run).await;
+        assert_eq!(result.status, RunStatus::Completed, "{name}: {result:?}");
+        let approvals = approvals_requested(&session.snapshot().await.unwrap());
+        let state = run.status().await.unwrap();
+        let outcome = state.invocations[0].result.clone().unwrap();
+        engine.close().await.unwrap();
+        (outcome, approvals)
+    }
+
+    /// T1/T2: a sandbox that cannot serve approved hosts refuses `process.run` and
+    /// `process.start` in the engine, before any approval: failed, `network_unavailable`,
+    /// `executed:false`, no request shown, and no configuration path in the message.
+    #[tokio::test]
+    async fn approved_hosts_that_cannot_be_served_fail_the_start_before_any_approval() {
+        for name in ["process.run", "process.start"] {
+            let mut sandbox = Sandbox::default();
+            sandbox.native.net_session_hosts = vec![grant_for("flag.example.com")];
+            let (outcome, approvals) = one_call(
+                sandbox,
+                asking_policy(),
+                name,
+                json!({"argv": ["echo", "hi"]}),
+            )
+            .await;
+            assert_eq!(outcome.status, Outcome::Failed, "{name}");
+            assert_eq!(
+                outcome.error_code.as_deref(),
+                Some("network_unavailable"),
+                "{name}"
+            );
+            assert_eq!(outcome.data["executed"], false, "{name}");
+            assert_eq!(approvals, 0, "{name}");
+            let message = outcome.data["message"].as_str().unwrap();
+            assert!(message.contains("the program did not start"), "{message}");
+            assert!(message.contains("--net-off"), "{message}");
+            assert!(!message.contains("network-hosts.json"), "{message}");
+            assert!(!message.contains("flag.example.com"), "{message}");
+        }
+    }
+
+    /// T2: `start_managed` itself refuses (no job id), the guarantee for callers outside the
+    /// engine; the `Sandbox::run` entry refuses too (D7-14: `run_observed` carries the check).
+    #[tokio::test]
+    async fn a_direct_start_or_run_with_unservable_hosts_fails_at_the_call() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_session_hosts = vec![grant_for("flag.example.com")];
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(
+                profile(),
+                workspace.path(),
+                HostPolicy::default(),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let context = context(&session).await;
+        assert!(!context.sandbox.native.net_allowlist.is_empty());
+        let error = run_true(&context).await.expect_err("the run must fail");
+        assert_eq!(error.code, "network_unavailable", "{}", error.message);
+        let job = crate::runtime::ProcessJob {
+            sandbox: context.sandbox.clone(),
+            workspace: context.workspace.clone(),
+            writable: false,
+            argv: true_argv(),
+            cwd: ".".into(),
+            lease: None,
+            backend: None,
+        };
+        let error = context
+            .jobs
+            .start_managed("run", job)
+            .await
+            .expect_err("a managed start must fail at the call");
+        assert_eq!(error.code, "network_unavailable", "{}", error.message);
+        // Without hosts the same sandbox does not refuse for the network.
+        let mut plain = context.sandbox.clone();
+        plain.native.net_allowlist = Allowlist::default();
+        plain.native.net_allowlist_origins = Default::default();
+        if let Err(error) = plain
+            .run(
+                &context.workspace,
+                false,
+                &true_argv(),
+                ".",
+                CancellationToken::new(),
+            )
+            .await
+        {
+            assert!(!error.code.starts_with("network_"), "{}", error.code);
+        }
+        engine.close().await.unwrap();
+    }
+
+    /// T3: a hard-denied tool is denied as before; the network rule never answers for it.
+    #[tokio::test]
+    async fn a_hard_deny_is_never_refused_with_a_network_code() {
+        for name in ["process.run", "process.start"] {
+            let mut sandbox = Sandbox::default();
+            sandbox.native.net_session_hosts = vec![grant_for("flag.example.com")];
+            let policy = HostPolicy {
+                hard_denied_tools: vec![name.into()],
+                ..asking_policy()
+            };
+            let (outcome, approvals) =
+                one_call(sandbox, policy, name, json!({"argv": ["echo", "hi"]})).await;
+            let code = outcome.error_code.clone().unwrap_or_default();
+            assert!(!code.starts_with("network_"), "{name}: {code}");
+            assert_ne!(code, "sandbox_network_ca_missing", "{name}");
+            assert_eq!(outcome.status, Outcome::Denied, "{name}");
+            assert_eq!(approvals, 0, "{name}");
+        }
+    }
+
+    /// M2: `--net-off` ends every source of hosts for this process: the session hosts, the
+    /// user list and the policy `net.proxy` grants. It is process state only: the session
+    /// stored under it gets its policy hosts back when it is reopened without it.
+    #[tokio::test]
+    async fn net_off_empties_the_allowlist_and_is_never_stored() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let policy = HostPolicy {
+            grants: vec![grant_for("policy.example.com")],
+            ..Default::default()
+        };
+        let build = |off: bool| {
+            let mut sandbox = Sandbox::default();
+            sandbox.native.net_user_hosts_file = Some(list.clone());
+            sandbox.native.net_session_hosts = vec![grant_for("flag.example.com")];
+            sandbox.native.net_off = off;
+            let store = state.path().join("sessions.sqlite");
+            async move {
+                WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+                    .sandbox(sandbox)
+                    .store(Arc::new(
+                        crate::sessions::SqliteStore::open(&store).await.unwrap(),
+                    ))
+                    .build()
+                    .await
+                    .unwrap()
+            }
+        };
+        let engine = build(true).await;
+        let session = engine
+            .create_session(profile(), workspace.path(), policy, Value::Null)
+            .await
+            .unwrap();
+        let id = session.id().await;
+        // The policy carries a `net.proxy` grant, the process a session host and the user a
+        // list: under `--net-off` none of them counts, and the list is not even read.
+        let off = context(&session).await;
+        assert!(off.sandbox.native.net_allowlist.is_empty());
+        assert!(off.sandbox.native.net_allowlist_origins.is_empty());
+        assert!(off.sandbox.native.net_setup_error.is_none());
+        // Process state only: nothing of it is in the stored session.
+        let stored = serde_json::to_string(&session.snapshot().await.unwrap()).unwrap();
+        assert!(
+            !stored.contains("net_off") && !stored.contains("net-off"),
+            "{stored}"
+        );
+        engine.close().await.unwrap();
+        if !Workspace::open(workspace.path())
+            .await
+            .unwrap()
+            .supports_persistent_identity()
+        {
+            return; // no reopen on this filesystem; the live part above is the evidence
+        }
+        let engine = build(false).await;
+        let reopened = engine.open_session(&id).await.unwrap();
+        // The stored session policy never keeps a `net.proxy` grant (reopen drops it); the
+        // hosts of the process and the user list are back.
+        assert_eq!(
+            context(&reopened).await.sandbox.native.net_allowlist,
+            expected(&["flag.example.com:443", "user.example.com:443"]),
+            "a session created under --net-off gets its hosts back without it"
+        );
+        engine.close().await.unwrap();
+    }
+
+    /// Group-writable is untrusted on Unix; no process starts (the marker is never made).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_untrusted_list_stops_the_process_before_it_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let (engine, session) =
+            session_with_list(&list, HostPolicy::default(), workspace.path()).await;
+        let context = context(&session).await;
+        let wanted = context.sandbox.native.net_setup_error.clone().unwrap();
+        assert_eq!(wanted.code, "network_hosts_untrusted");
+        let error = context
+            .sandbox
+            .run(
+                &context.workspace,
+                true,
+                &["/usr/bin/touch".into(), "marker".into()],
+                ".",
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_refusal_without_path(&error, &wanted, list.parent().unwrap());
+        assert!(!workspace.path().join("marker").exists());
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hard_denied_network_runs_whatever_the_list_looks_like() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        let (engine, session) =
+            session_with_list(&list, HostPolicy::default(), workspace.path()).await;
+        session.revoke_tool("net.proxy", "cmd-1").await.unwrap();
+        let context = context(&session).await;
+        assert!(context.sandbox.native.net_setup_error.is_none());
+        assert!(context.sandbox.native.net_allowlist.is_empty());
+        // The launch is not refused for the list. Whether a process then starts depends on
+        // the sandbox of this machine; only the network-hosts codes must be absent.
+        if let Err(error) = run_true(&context).await {
+            assert!(!error.code.starts_with("network_hosts_"), "{}", error.code);
+        }
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_tool_runs_with_an_unusable_list() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello").unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        let (engine, session) =
+            session_with_list(&list, HostPolicy::default(), workspace.path()).await;
+        let context = context(&session).await;
+        assert!(context.sandbox.native.net_setup_error.is_some());
+        let result = crate::tools::ToolRegistry::builtins()
+            .unwrap()
+            .get("files.read")
+            .unwrap()
+            .execute(json!({"path":"a.txt"}), &context)
+            .await
+            .unwrap();
+        assert_eq!(result.data["content"], "hello");
+        engine.close().await.unwrap();
+    }
+
+    /// The doctor probes the sandbox, not the user's network list: a broken list must not
+    /// make it fail with the list's error. The list is reported on its own by the CLI (path,
+    /// state and reason in `ww sandbox doctor`, tests/sandbox_net_cli.rs); an SDK host reads it
+    /// from `net_setup_error`.
+    #[tokio::test]
+    async fn the_doctor_probe_is_not_stopped_by_the_list_error() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_setup_error = Some(WorkerError::new(
+            "network_hosts_untrusted",
+            "the list is bad",
+        ));
+        let report = sandbox.doctor_in(root.path()).await.unwrap();
+        let code = report["capabilities"]["process"]["error"]["code"]
+            .as_str()
+            .unwrap_or("");
+        assert!(!code.starts_with("network_hosts_"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn context_for_reports_an_invalid_user_list() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list);
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let policy = HostPolicy {
+            grants: vec![grant_for("policy.example.com")],
+            ..Default::default()
+        };
+        let session = engine
+            .create_session(profile(), workspace.path(), policy, Value::Null)
+            .await
+            .unwrap();
+        let context = context(&session).await;
+        let error = context.sandbox.native.net_setup_error.unwrap();
+        assert_eq!(error.code, "network_hosts_invalid");
+        assert!(error.message.contains("version 9"), "{}", error.message);
+        assert_eq!(
+            context.sandbox.native.net_allowlist,
+            expected(&["policy.example.com:443"])
+        );
+        engine.close().await.unwrap();
+    }
+
+    // F1 (final review): the one merge, and the refresh before dispatch.
+
+    fn sandbox_with_list(list: &std::path::Path) -> Sandbox {
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list.to_path_buf());
+        sandbox.native.net_session_hosts = vec![grant_for("session.example.com:8443")];
+        sandbox
+    }
+
+    fn deny_net_proxy(policy: &mut HostPolicy, permission: crate::policy::ToolPermission) {
+        policy
+            .tool_permissions
+            .insert("net.proxy".into(), permission);
+    }
+
+    #[tokio::test]
+    async fn the_merge_is_empty_for_a_net_proxy_deny_a_hard_deny_and_net_off() {
+        let root = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        let sandbox = sandbox_with_list(&list);
+        let plain = HostPolicy {
+            grants: vec![grant_for("policy.example.com")],
+            ..Default::default()
+        };
+        let view = merged_network_view(&sandbox, &plain).await.unwrap();
+        assert_eq!(
+            view.allowlist,
+            expected(&[
+                "policy.example.com:443",
+                "session.example.com:8443",
+                "user.example.com:443"
+            ])
+        );
+        assert!(view.error.is_none());
+
+        // A `net.proxy` deny (a tool permission) switches the network off.
+        let mut denied = plain.clone();
+        deny_net_proxy(&mut denied, crate::policy::ToolPermission::Deny);
+        let view = merged_network_view(&sandbox, &denied).await.unwrap();
+        assert!(view.allowlist.is_empty() && view.origins.is_empty() && view.error.is_none());
+
+        // A hard deny: the deny a `revoke_tool("net.proxy")` stores.
+        let workspace = tempfile::tempdir().unwrap();
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .sandbox(sandbox.clone())
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(profile(), workspace.path(), plain.clone(), Value::Null)
+            .await
+            .unwrap();
+        session.revoke_tool("net.proxy", "cmd-1").await.unwrap();
+        let hard = session.snapshot().await.unwrap().policy;
+        let view = merged_network_view(&sandbox, &hard).await.unwrap();
+        assert!(view.allowlist.is_empty() && view.origins.is_empty() && view.error.is_none());
+        engine.close().await.unwrap();
+
+        // `--net-off` gives an empty view whatever the sources hold, and does not read the list.
+        let mut off = sandbox.clone();
+        off.native.net_off = true;
+        let view = merged_network_view(&off, &plain).await.unwrap();
+        assert!(view.allowlist.is_empty() && view.origins.is_empty() && view.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_list_revoke_between_two_merges_changes_the_view() {
+        let root = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        let sandbox = sandbox_with_list(&list);
+        let policy = HostPolicy::default();
+        let first = merged_network_view(&sandbox, &policy).await.unwrap();
+        user_hosts::remove(&list, "user.example.com").unwrap();
+        let second = merged_network_view(&sandbox, &policy).await.unwrap();
+        assert_eq!(
+            first.allowlist,
+            expected(&["session.example.com:8443", "user.example.com:443"])
+        );
+        assert_eq!(second.allowlist, expected(&["session.example.com:8443"]));
+        assert_ne!(first.allowlist.digest(), second.allowlist.digest());
+    }
+
+    /// The engine recomputes the view of a gated call after the approval (design 3.8, D12): a
+    /// list that breaks while the dialog is open refuses the start. `process.run` asks; the
+    /// list is valid and empty at the start, so the failure rule passes on the default sandbox.
+    ///
+    /// It needs a `process.run` that can be prepared in a plain temporary folder: Linux CI
+    /// (`REQUIRE_SANDBOX`) must run it to the end; elsewhere it is skipped with a note when the
+    /// call does not reach the approval.
+    #[tokio::test]
+    async fn a_list_that_breaks_while_an_approval_is_pending_refuses_the_start() {
+        let required = cfg!(target_os = "linux") && std::env::var_os("REQUIRE_SANDBOX").is_some();
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        crate::trusted_file::write_trusted(&list, br#"{"version":1,"grants":[]}"#).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.macos_path_based_workspace = true;
+        sandbox.native.macos_system_task_access = true;
+        sandbox.native.net_user_hosts_file = Some(list.clone());
+        let engine =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::calls(
+                    "",
+                    vec![call_of("process.run", json!({"argv": ["echo", "hi"]}))],
+                ),
+                crate::providers::ScriptedTurn::text("done"),
+            ])))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(
+                profile_with(&["process.run"]),
+                workspace.path(),
+                asking_policy(),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let run = session
+            .submit("go", "c", Limits::default(), None)
+            .await
+            .unwrap();
+        let before = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let state = run.status().await.unwrap();
+                if state.status == RunStatus::WaitingApproval || state.status.terminal() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no approval and no terminal state");
+        if before.status != RunStatus::WaitingApproval {
+            let code = before
+                .invocations
+                .first()
+                .and_then(|i| i.result.as_ref())
+                .and_then(|r| r.error_code.clone());
+            assert!(
+                !required,
+                "process.run did not reach approval with a required sandbox: {code:?} {before:?}"
+            );
+            eprintln!("SKIP: process.run did not reach approval here ({code:?})");
+            engine.close().await.unwrap();
+            return;
+        }
+        let request = before.invocations[0].approval.clone().unwrap();
+        // The list breaks while the dialog is open; then the user approves.
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        run.respond_to_approval(&request.request_id, ApprovalDecision::AllowOnce, "ok")
+            .await
+            .unwrap();
+        let result = finished(&run).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = run.status().await.unwrap();
+        let outcome = state.invocations[0].result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed, "{outcome:?}");
+        assert_eq!(outcome.error_code.as_deref(), Some("network_hosts_invalid"));
+        assert_eq!(outcome.data["executed"], false);
+        assert!(outcome.data.get("exit_code").is_none(), "{outcome:?}");
+        let data = session.snapshot().await.unwrap();
+        assert!(
+            !data
+                .events
+                .iter()
+                .any(|e| matches!(e.event, EventKind::ToolStarted { .. })),
+            "the start was announced"
+        );
+        engine.close().await.unwrap();
+    }
+
+    /// F2: a tool whose execution fails with a network failure (here the loopback listener
+    /// of a backend) is `failed` with `executed: false`, and keeps its message.
+    struct NetFailureProbe;
+
+    #[async_trait::async_trait]
+    impl Tool for NetFailureProbe {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "fixture.netfail".into(),
+                ..ProxyProbe.definition()
+            }
+        }
+        async fn prepare(&self, _args: Value, _context: &ToolContext) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult> {
+            Err(crate::runtime::net_failure::unavailable(
+                crate::runtime::net_failure::Reason::Listener,
+                "",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_network_failure_at_execution_is_failed_with_executed_false() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(NetFailureProbe)).unwrap();
+        let engine =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::calls(
+                    "",
+                    vec![call_of("fixture.netfail", json!({}))],
+                ),
+                crate::providers::ScriptedTurn::text("done"),
+            ])))
+            .tools(tools)
+            .build()
+            .await
+            .unwrap();
+        let mut policy = HostPolicy::default();
+        policy.tool_permissions.insert(
+            "fixture.netfail".into(),
+            crate::policy::ToolPermission::Allow,
+        );
+        let session = engine
+            .create_session(
+                profile_with(&["fixture.netfail"]),
+                workspace.path(),
+                policy,
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let run = session
+            .submit("go", "c", Limits::default(), None)
+            .await
+            .unwrap();
+        let result = finished(&run).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = run.status().await.unwrap();
+        let outcome = state.invocations[0].result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed, "{outcome:?}");
+        assert_eq!(outcome.error_code.as_deref(), Some("network_unavailable"));
+        assert_eq!(outcome.data["executed"], false, "{outcome:?}");
+        assert!(
+            outcome.data["message"]
+                .as_str()
+                .unwrap()
+                .contains("the program did not start"),
+            "{outcome:?}"
+        );
+        engine.close().await.unwrap();
+    }
+
+    /// N9-1: a tool whose execution fails with `sandbox_contract_changed` (what
+    /// `verify_execution_description` raises before the launch, e.g. for a host set that
+    /// changed while the dialog was open) is `failed` with `executed: false`, message kept.
+    struct ContractChangedProbe;
+
+    #[async_trait::async_trait]
+    impl Tool for ContractChangedProbe {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "fixture.contract".into(),
+                ..ProxyProbe.definition()
+            }
+        }
+        async fn prepare(&self, _args: Value, _context: &ToolContext) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult> {
+            Err(WorkerError::new(
+                "sandbox_contract_changed",
+                "The approved hosts changed; the action did not run.",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_contract_change_at_execution_is_failed_with_executed_false() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(ContractChangedProbe)).unwrap();
+        let engine =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::calls(
+                    "",
+                    vec![call_of("fixture.contract", json!({}))],
+                ),
+                crate::providers::ScriptedTurn::text("done"),
+            ])))
+            .tools(tools)
+            .build()
+            .await
+            .unwrap();
+        let mut policy = HostPolicy::default();
+        policy.tool_permissions.insert(
+            "fixture.contract".into(),
+            crate::policy::ToolPermission::Allow,
+        );
+        let session = engine
+            .create_session(
+                profile_with(&["fixture.contract"]),
+                workspace.path(),
+                policy,
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let run = session
+            .submit("go", "c", Limits::default(), None)
+            .await
+            .unwrap();
+        let result = finished(&run).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = run.status().await.unwrap();
+        let outcome = state.invocations[0].result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed, "{outcome:?}");
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("sandbox_contract_changed")
+        );
+        assert_eq!(outcome.data["executed"], false, "{outcome:?}");
+        assert_eq!(
+            outcome.data["message"], "The approved hosts changed; the action did not run.",
+            "{outcome:?}"
+        );
+        engine.close().await.unwrap();
+    }
+
+    /// M3-1: `refresh_network_view` directly. The context is built with host A in the list;
+    /// then the list, and later the policy, change, and each refresh shows the current view.
+    #[tokio::test]
+    async fn the_refresh_shows_a_list_revoke_a_net_proxy_revoke_and_a_broken_list() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        user_hosts::add(&list, &[grant_for("a.example.com")]).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list.clone());
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(
+                profile(),
+                workspace.path(),
+                HostPolicy::default(),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let mut ctx = context(&session).await;
+        assert_eq!(
+            ctx.sandbox.native.net_allowlist,
+            expected(&["a.example.com:443"])
+        );
+        let first_digest = ctx.sandbox.native.net_allowlist.digest();
+
+        // 1. A is removed from the list: no refusal, an empty allowlist, another digest.
+        user_hosts::remove(&list, "a.example.com").unwrap();
+        let NetworkRefresh::Applied(policy) = session.refresh_network_view(&mut ctx).await.unwrap()
+        else {
+            panic!("a valid list was refused");
+        };
+        assert!(!crate::net_proxy::allowlist::network_denied(&policy));
+        assert!(ctx.sandbox.native.net_allowlist.is_empty());
+        assert!(ctx.sandbox.native.net_allowlist_origins.is_empty());
+        assert_ne!(ctx.sandbox.native.net_allowlist.digest(), first_digest);
+
+        // 2. A is back.
+        user_hosts::add(&list, &[grant_for("a.example.com")]).unwrap();
+        let NetworkRefresh::Applied(_) = session.refresh_network_view(&mut ctx).await.unwrap()
+        else {
+            panic!("a valid list was refused");
+        };
+        assert_eq!(
+            ctx.sandbox.native.net_allowlist,
+            expected(&["a.example.com:443"])
+        );
+        assert_eq!(ctx.sandbox.native.net_allowlist.digest(), first_digest);
+
+        // 3. `revoke_tool("net.proxy")`: no refusal, an empty allowlist, and the returned
+        // snapshot is the policy after the revoke.
+        session.revoke_tool("net.proxy", "cmd-1").await.unwrap();
+        let NetworkRefresh::Applied(policy) = session.refresh_network_view(&mut ctx).await.unwrap()
+        else {
+            panic!("a valid list was refused");
+        };
+        assert!(crate::net_proxy::allowlist::network_denied(&policy));
+        assert!(policy.hard_denied_tools.iter().any(|t| t == "net.proxy"));
+        assert!(ctx.sandbox.native.net_allowlist.is_empty());
+        engine.close().await.unwrap();
+
+        // 4. A fresh session over a broken list: the refusal, fixed text, `executed: false`.
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list.clone());
+        let engine = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::default()))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(
+                profile(),
+                workspace.path(),
+                HostPolicy::default(),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let mut ctx = context(&session).await;
+        assert_eq!(
+            ctx.sandbox.native.net_allowlist,
+            expected(&["a.example.com:443"])
+        );
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        let NetworkRefresh::Refused(refusal) =
+            session.refresh_network_view(&mut ctx).await.unwrap()
+        else {
+            panic!("a broken list was not refused");
+        };
+        assert_eq!(refusal.status, Outcome::Failed);
+        assert_eq!(refusal.error_code.as_deref(), Some("network_hosts_invalid"));
+        assert_eq!(refusal.data["executed"], false);
+        assert!(
+            !refusal.data["message"]
+                .as_str()
+                .unwrap()
+                .contains(list.to_str().unwrap()),
+            "{refusal:?}"
+        );
+        engine.close().await.unwrap();
+    }
+
+    /// M3-2: `execute` sees the refreshed view. A host added to the list while the approval is
+    /// pending is in the allowlist the tool runs with, and the call is not refused. The
+    /// fixture is named `process.run` (the engine's special cases and the gated-tool refresh
+    /// apply to the name) and records the entries of its context.
+    struct RecordingProcessRun(Arc<std::sync::Mutex<Option<Vec<String>>>>);
+
+    #[async_trait::async_trait]
+    impl Tool for RecordingProcessRun {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "process.run".into(),
+                ..ProxyProbe.definition()
+            }
+        }
+        async fn prepare(&self, _args: Value, _context: &ToolContext) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn execute(&self, _: Value, context: &ToolContext) -> Result<ToolResult> {
+            *self.0.lock().unwrap() =
+                Some(context.sandbox.native.net_allowlist.canonical_entries());
+            Ok(ToolResult::ok(json!({})))
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_sees_a_host_added_while_the_approval_is_pending() {
+        let required = cfg!(target_os = "linux") && std::env::var_os("REQUIRE_SANDBOX").is_some();
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        crate::trusted_file::write_trusted(&list, br#"{"version":1,"grants":[]}"#).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_user_hosts_file = Some(list.clone());
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let mut tools = ToolRegistry::default();
+        tools
+            .register(Arc::new(RecordingProcessRun(recorded.clone())))
+            .unwrap();
+        let engine =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::calls(
+                    "",
+                    vec![call_of("process.run", json!({"argv": ["echo", "hi"]}))],
+                ),
+                crate::providers::ScriptedTurn::text("done"),
+            ])))
+            .tools(tools)
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let session = engine
+            .create_session(
+                profile_with(&["process.run"]),
+                workspace.path(),
+                asking_policy(),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let run = session
+            .submit("go", "c", Limits::default(), None)
+            .await
+            .unwrap();
+        let before = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let state = run.status().await.unwrap();
+                if state.status == RunStatus::WaitingApproval || state.status.terminal() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no approval and no terminal state");
+        if before.status != RunStatus::WaitingApproval {
+            let code = before
+                .invocations
+                .first()
+                .and_then(|i| i.result.as_ref())
+                .and_then(|r| r.error_code.clone());
+            assert!(
+                !required,
+                "process.run did not reach approval with a required sandbox: {code:?} {before:?}"
+            );
+            eprintln!("SKIP: process.run did not reach approval here ({code:?})");
+            engine.close().await.unwrap();
+            return;
+        }
+        let request = before.invocations[0].approval.clone().unwrap();
+        // The host is added while the dialog is open; then the user approves.
+        user_hosts::add(&list, &[grant_for("a.example.com")]).unwrap();
+        run.respond_to_approval(&request.request_id, ApprovalDecision::AllowOnce, "ok")
+            .await
+            .unwrap();
+        let result = finished(&run).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = run.status().await.unwrap();
+        let outcome = state.invocations[0].result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Succeeded, "{outcome:?}");
+        assert_eq!(
+            recorded.lock().unwrap().clone(),
+            Some(vec!["a.example.com:443".to_string()])
+        );
+        engine.close().await.unwrap();
+    }
+
+    #[test]
+    fn only_the_codes_of_a_start_that_never_happened_are_marked_not_executed() {
+        for code in [
+            "network_unavailable",
+            "sandbox_network_ca_missing",
+            "network_hosts_untrusted",
+            "network_hosts_invalid",
+            "sandbox_contract_changed",
+        ] {
+            assert!(start_never_happened(code), "{code}");
+        }
+        for code in ["cancelled", "outcome_unknown", "io_error"] {
+            assert!(!start_never_happened(code), "{code}");
+        }
     }
 }

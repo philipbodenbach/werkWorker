@@ -92,8 +92,9 @@ ww data purge --kind all --all --include-config
 | `config` | `config.json`, the saved connection. | `ww data purge --kind config --include-config` |
 | `connections` | `connections/*.json`, the connection remembered per workspace. The workspace is shown when a saved session identifies it; state `orphaned` means that workspace no longer exists. | `ww data purge --kind connections` (`--orphaned`) |
 | `access` | `workspace-access/v2-*.json`, saved workspace permissions. State `orphaned` means the workspace is gone or the directory was replaced. | `ww data purge --kind access --include-config` (`--orphaned`) |
-| `network-grants` | `workspace-access/net-v2-*.json`, the hosts approved for the sandbox's local proxy with `ww sandbox net allow` (the detail names the number of approved hosts). State `orphaned` as for `access`. | `ww sandbox net revoke <host>`, or `ww data purge --kind network-grants --all` (`--orphaned`; no `--include-config` needed) |
-| `stray` | `*.tmp` files left by a settings save that did not finish. Younger than 10 minutes they stay protected. `--kind stray` also searches the workspaces of stored sessions for `.werk-<uuid>.tmp` files, lists them, and removes them there when they are older than 10 minutes. | `ww data purge --kind stray` |
+| `network-grants` | Legacy: `workspace-access/net-v2-*.json`, the per-project host approvals of older versions (the detail says "names N hosts, not used": nothing reads them any more). State `orphaned` as for `access`. | `ww data purge --kind network-grants --all` (`--orphaned`; no `--include-config` needed) |
+| `network-hosts` | The user host list `network-hosts.json` (the hosts approved for every project with `ww sandbox net allow --global`), its lock file `network-hosts.lock` and the temporary files of its writes (`network-hosts.json.<32 hex>.tmp`) in `<config>/werkworker`. The list shows its state as `ww sandbox net list` reads it (loaded with N hosts, untrusted with the reason, invalid with a pointer to `ww sandbox net list`), the lock file as `orphaned` when no list exists, and each temporary file as `stray`; never host names. | The list: `ww data purge --kind network-hosts --all --include-config` (withdraws every global approval), or one host with `ww sandbox net revoke --global <host>`. Lock file without a list and temporary files: `ww data purge --kind network-hosts --orphaned` |
+| `stray` | `*.tmp` files left by a settings save that did not finish (the temporary files of the host list belong to `network-hosts`). Younger than 10 minutes they stay protected. `--kind stray` also searches the workspaces of stored sessions for `.werk-<uuid>.tmp` files, lists them, and removes them there when they are older than 10 minutes. | `ww data purge --kind stray` |
 | `tools` | Per-user browser runtime and bubblewrap under `$XDG_DATA_HOME` (or `~/.local/share`)`/werk-worker/tools`. They are reinstalled by the installation scripts. | `ww data purge --kind tools` |
 | `host-config` | `native-sandbox.json`, the saved sandbox host configuration. Protected while it still points at a Windows provisioning. | `ww sandbox remove`, or `ww data purge --kind host-config --include-config` |
 | `observe-key` | The metrics exporter key. | `ww observe key remove`, or `ww data purge --kind observe-key --include-config` |
@@ -109,7 +110,7 @@ ww data purge --kind all --all --include-config
 
 `ww data purge` follows the pattern of `ww tmp` and `ww cache`: select an exact ID from
 `ww data list --kind <kind>` or one of `--all`, `--expired` (artifacts) and
-`--orphaned` (connections, access, network-grants); `--dry-run` never deletes; `--json` prints the
+`--orphaned` (connections, access, network-grants, and for `network-hosts` the lock file left without a list plus temporary files); `--dry-run` never deletes; `--json` prints the
 report. Symbolic links and junctions are never followed (an entry that is one is
 protected), anything below a `target` directory is refused, and selecting a protected
 ID exits with an error. `--kind all` covers every purgeable kind.
@@ -118,10 +119,39 @@ ID exits with an error. `--kind all` covers every purgeable kind.
   holds the store owner lock: `Another host owns this store`. Close it first.
 - The database is always removed together with its `-wal` and `-shm` files and the
   owner lock, never alone.
-- Settings (`config`, `access`, `host-config`, `observe-key`) are only removed with
-  `--include-config`. `--kind all` without it removes the rest (including the network grants, which need no
-  `--include-config`) and reports what it kept.
+- Settings (`config`, `access`, `host-config`, `observe-key`) and the user host list (`network-hosts`) are
+  only removed with `--include-config`. `--kind all` without it removes the rest (including the legacy
+  network grants, which need no `--include-config`) and reports what it kept; `--kind all --all
+  --include-config` also withdraws every global network approval.
 - A removed kind also removes its folder when that folder is empty afterwards.
+
+### Network approvals
+
+`ww sandbox net allow --global` writes the user host list `network-hosts.json` into
+`<config>/werkworker` (see [Network approvals](cli.md#network-approvals)). Everything it stores can be
+listed, checked with a dry run and deleted:
+
+- `ww data list --kind network-hosts` shows the list, its lock file and the temporary files of its writes.
+  A list that fails the trust check is shown as untrusted with the reason (a link, the owner, the mode:
+  none of it holds file content); one that does not parse is shown as invalid, with a pointer to
+  `ww sandbox net list` for the reason, because that reason can quote entries. Host names and file content
+  are never printed.
+- Deleting the list needs `--include-config` (it is configuration that carries authority, like `access`),
+  with the same error `data_include_config`. `--kind all --all` without it keeps the list and its lock file
+  and removes only temporary files. `ww uninstall` purges with `--include-config`, so it withdraws every
+  global approval.
+- `--orphaned` selects a lock file without a list and the temporary files. The last
+  `ww sandbox net revoke --global` deletes the list and leaves the lock file; its message names
+  `ww data purge --kind network-hosts --orphaned`.
+- Purge runs under the list lock and deletes nothing while another process holds it (every entry is shown
+  as `protected: in use ... (network_hosts_lock_timeout)` and the command ends with `cleanup_blocked`). A
+  dry run takes no lock and creates nothing. The lock file is deleted only when no list is left; on Unix a
+  process that opens it later re-checks that the path still names its file, on Windows a process that
+  holds it keeps it (reported as protected).
+- The per-project files of older versions (`workspace-access/net-v2-*.json`) are the kind `network-grants`,
+  marked "names N hosts, not used". Saved permissions (`access`) that still hold `net.proxy` entries say
+  "holds N net.proxy entries, not read". Nothing is deleted or migrated automatically: add the hosts you
+  still want with `ww sandbox net allow --global`.
 
 ### Pruning old conversations
 
@@ -225,7 +255,8 @@ The real run prints the same lines with "Removed". While a sandboxed command is 
 ### Network option of the process sandbox
 
 A sandbox set up with `ww sandbox setup --network` adds three kinds of state, all removed by
-`ww sandbox remove` (`--deprovision`) except the approvals:
+`ww sandbox remove` (`--deprovision`). The approved hosts are not part of it (see
+[Network approvals](#network-approvals)):
 
 - four persistent WFP permit filters and two listen blocks beside the seven blocks (verified
   like the blocks before anything is deleted; `--deprovision --dry-run` lists them as
@@ -236,10 +267,12 @@ A sandbox set up with `ww sandbox setup --network` adds three kinds of state, al
   interrupted, run it again: it removes whatever is left;
 - `toolchains\net\` inside the runtime folder (CA bundle and probe), which goes with the folder.
 
-Hosts you approved (`workspace-access/net-v2-*.json`) are the `network-grants` kind and stay
-until you purge or revoke them (`ww sandbox net revoke`); they grant nothing without a sandbox
-that has the network option. The refused-host names of a run are never stored: they live in
-memory for the running host only.
+Hosts you approved for every project (`network-hosts.json`, the `network-hosts` kind) stay until you
+revoke them (`ww sandbox net revoke --global <host>`) or purge them (`ww data purge --kind network-hosts
+--all --include-config`). Without the network option the sandbox cannot serve them: every process start
+that carries approved hosts fails with `network_unavailable` before the program starts (start `ww` with
+`--net-off` to work without them). The refused-host names of a run are never stored: they live in memory
+for the running host only.
 
 ## Remove everything / uninstall
 
@@ -268,6 +301,12 @@ complete plan and changes nothing.
   `ww sandbox remove` first, because that needs the helper programs this command would
   delete.
 - An active host (store owner lock) blocks the uninstall before anything is removed.
+- The data step removes the user host list too (it purges with `--include-config`), so every global
+  network approval is withdrawn. The output names the real action for each entry (`Removed`, `Would
+  remove`, `Kept`, `Protected`, `Failed`, with the reason) and every `Skipped` kind. A real run ends with
+  `uninstall_failed` when the host list or its lock file was not removed, or when the `network-hosts` kind
+  was skipped (for example because another process holds the list lock); the message names
+  `ww data list --kind network-hosts`.
 - Anything inside a git repository (except one rooted at your home folder) or below a
   `target` directory is refused.
 - Not removed: your repositories and their `target` directories, saved program versions

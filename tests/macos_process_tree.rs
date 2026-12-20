@@ -28,7 +28,9 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use werk_worker::{
-    net_proxy::Allowlist,
+    core::now_ms,
+    net_proxy::{Allowlist, TOOL, allowlist::grant_for, effective_hosts_from_files, user_hosts},
+    policy::HostPolicy,
     runtime::{
         MacosProcessTreeConfig, NativeSandboxConfig, ProcessLimits, ProcessOutput, Sandbox,
         Workspace,
@@ -1955,6 +1957,238 @@ P=${{HTTPS_PROXY##*:}}
     assert!(network.denied_connections >= 2, "{network:?}");
     assert_eq!(network.allowed_connections, 0, "{network:?}");
     drop(upstream);
+    fx.assert_gone(&[]);
+}
+
+// ---------------------------------------------------------------------------------------
+// 5b. the user host list through the production merge (network approvals, design 4)
+// ---------------------------------------------------------------------------------------
+
+/// Writes a list file the way a user's editor or a tamperer might: private folders, `mode` for
+/// the file. Not the production writer, so it can hold content the writer refuses.
+fn write_raw_list(path: &Path, bytes: &[u8], mode: u32) {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().unwrap())
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+impl Fixture {
+    /// The user list of this test: below the test's own folder, in a private folder tree the
+    /// production writer creates (`<dir>/net6-config/werkworker/network-hosts.json`).
+    fn list_path(&self) -> PathBuf {
+        std::fs::canonicalize(self.dir.path())
+            .unwrap()
+            .join("net6-config/werkworker/network-hosts.json")
+    }
+
+    /// Writes the list with the production writer (`user_hosts::add`) and returns its path.
+    fn write_list(&self, hosts: &[&str]) -> PathBuf {
+        let path = self.list_path();
+        let grants: Vec<_> = hosts.iter().map(|h| grant_for(h)).collect();
+        user_hosts::add(&path, &grants).unwrap();
+        path
+    }
+
+    /// The allowlist of a tool call: the production merge of the policy, no session hosts and
+    /// the list at `list`, applied through the one helper every caller uses.
+    fn with_list(&mut self, policy: &HostPolicy, list: &Path) {
+        let view = effective_hosts_from_files(policy, &[], Some(list), now_ms());
+        self.sandbox.native.apply_effective_hosts(view);
+    }
+}
+
+fn hard_deny() -> HostPolicy {
+    HostPolicy {
+        hard_denied_tools: vec![TOOL.to_owned()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_host_of_the_user_list_is_admitted() {
+    let Some(mut fx) = fixture(60_000).await else {
+        return;
+    };
+    let upstream = Upstream::start();
+    let up = upstream.port;
+    let list = fx.write_list(&["localhost:443", &format!("local.test:{up}")]);
+    fx.with_list(&HostPolicy::default(), &list);
+    assert_eq!(fx.sandbox.native.net_allowlist.len(), 2);
+    assert!(fx.sandbox.native.net_setup_error.is_none());
+    // Run 1, the real resolver and address guard: `localhost` passes the allowlist, then the
+    // guard refuses the loopback address. An unlisted name would be `proxy_host_denied`.
+    let probe = r#"/usr/bin/curl -sS -v -p -x "$HTTPS_PROXY" --connect-timeout 5 -m 10 https://localhost/ 2>&1
+true"#;
+    let guarded = fx.run(false, &sh(probe)).await;
+    let text = format!("{}\n{}", guarded.stdout, guarded.stderr);
+    assert!(text.contains("403"), "no 403 for localhost: {text}");
+    assert!(
+        text.contains("proxy_private_address"),
+        "localhost was not refused by the address guard: {text}"
+    );
+    let network = guarded.network.expect("a network observation");
+    assert_eq!(network.hosts_approved, 2, "{network:?}");
+    assert_eq!(network.allowed_connections, 0, "{network:?}");
+    // Run 2, the test resolver maps the listed name to 127.0.0.1 (and skips the guard): the
+    // tunnel reaches the local upstream.
+    let _hooks = hooks(&[("local.test", "127.0.0.1")], None);
+    let tunnel = format!(
+        r#"/usr/bin/curl -sS -v -p -x "$HTTPS_PROXY" --connect-timeout 5 -m 10 https://local.test:{up}/ 2>&1
+true"#
+    );
+    let output = fx.run(false, &sh(&tunnel)).await;
+    let text = format!("{}\n{}", output.stdout, output.stderr);
+    assert!(
+        upstream.connections() >= 1,
+        "the upstream was not reached: {text}"
+    );
+    let network = output.network.expect("a network observation");
+    assert!(network.allowed_connections >= 1, "{network:?}");
+    assert_eq!(network.hosts_approved, 2, "{network:?}");
+    drop(upstream);
+    fx.assert_gone(&[]);
+}
+
+#[tokio::test]
+async fn a_host_that_is_not_in_the_user_list_is_refused() {
+    let Some(mut fx) = fixture(60_000).await else {
+        return;
+    };
+    let upstream = Upstream::start();
+    let up = upstream.port;
+    let list = fx.write_list(&[&format!("local.test:{up}")]);
+    fx.with_list(&HostPolicy::default(), &list);
+    // The hooks also map the unlisted name, so only the allowlist can refuse it.
+    let _hooks = hooks(
+        &[("local.test", "127.0.0.1"), ("denied.test", "127.0.0.1")],
+        None,
+    );
+    let script = format!(
+        r#"/usr/bin/curl -sS -v -p -x "$HTTPS_PROXY" --connect-timeout 5 -m 10 https://denied.test:{up}/ 2>&1
+true"#
+    );
+    let output = fx.run(false, &sh(&script)).await;
+    let text = format!("{}\n{}", output.stdout, output.stderr);
+    assert!(text.contains("403"), "no 403: {text}");
+    assert!(
+        text.contains("proxy_host_denied"),
+        "not refused by the allowlist: {text}"
+    );
+    assert_eq!(
+        upstream.connections(),
+        0,
+        "the upstream was reached: {text}"
+    );
+    let network = output.network.expect("a network observation");
+    assert!(network.denied_connections >= 1, "{network:?}");
+    assert_eq!(network.allowed_connections, 0, "{network:?}");
+    assert_eq!(network.hosts_approved, 1, "{network:?}");
+    drop(upstream);
+    fx.assert_gone(&[]);
+}
+
+#[tokio::test]
+async fn a_hard_deny_of_the_network_wins_over_the_user_list() {
+    let Some(mut fx) = fixture(60_000).await else {
+        return;
+    };
+    let list = fx.write_list(&["localhost:443", "local.test:443"]);
+    fx.with_list(&hard_deny(), &list);
+    assert!(fx.sandbox.native.net_allowlist.is_empty());
+    assert!(fx.sandbox.native.net_allowlist_origins.is_empty());
+    assert!(fx.sandbox.native.net_setup_error.is_none());
+    let script =
+        r#"echo "https=${HTTPS_PROXY-unset} http=${HTTP_PROXY-unset} cert=${SSL_CERT_FILE-unset}""#;
+    let output = fx.run(false, &sh(script)).await;
+    assert!(
+        output.stdout.contains("https=unset http=unset cert=unset"),
+        "{}",
+        output.stdout
+    );
+    assert!(output.network.is_none(), "{:?}", output.network);
+    let description = fx
+        .sandbox
+        .execution_description(&fx.workspace, false)
+        .await
+        .unwrap();
+    assert_eq!(description["network"], false, "{description}");
+    // An invalid list is not even read under a hard deny: the run succeeds, offline.
+    write_raw_list(&list, b"{ not json", 0o600);
+    fx.with_list(&hard_deny(), &list);
+    assert!(fx.sandbox.native.net_setup_error.is_none());
+    let again = fx.run(false, &sh(script)).await;
+    assert_eq!(again.exit_code, Some(0), "{again:?}");
+    assert!(
+        again.stdout.contains("https=unset http=unset cert=unset"),
+        "{}",
+        again.stdout
+    );
+    assert!(again.network.is_none());
+    fx.assert_gone(&[]);
+}
+
+#[tokio::test]
+async fn an_unusable_user_list_refuses_the_start_before_the_payload() {
+    let Some(mut fx) = fixture(60_000).await else {
+        return;
+    };
+    let list = fx.list_path();
+    let marker = fx.root.join("marker");
+    let argv = sh("touch marker");
+    let mut cases: Vec<(&str, &str, Vec<u8>, u32)> = vec![
+        (
+            "unparsable JSON",
+            "network_hosts_invalid",
+            b"{ not json".to_vec(),
+            0o600,
+        ),
+        (
+            "unsupported version",
+            "network_hosts_invalid",
+            br#"{"version":99,"grants":[]}"#.to_vec(),
+            0o600,
+        ),
+    ];
+    // A valid list that is group- and world-writable is untrusted (Unix).
+    let valid = {
+        fx.write_list(&["local.test:443"]);
+        let bytes = std::fs::read(&list).unwrap();
+        std::fs::remove_file(&list).unwrap();
+        bytes
+    };
+    cases.push((
+        "group- and world-writable",
+        "network_hosts_untrusted",
+        valid,
+        0o666,
+    ));
+    for (what, code, bytes, mode) in cases {
+        write_raw_list(&list, &bytes, mode);
+        fx.with_list(&HostPolicy::default(), &list);
+        let wanted = fx.sandbox.native.net_setup_error.clone();
+        assert_eq!(
+            wanted.as_ref().map(|e| e.code.as_str()),
+            Some(code),
+            "{what}"
+        );
+        let error = fx
+            .sandbox
+            .run(&fx.workspace, true, &argv, ".", CancellationToken::new())
+            .await
+            .expect_err(what);
+        assert_eq!(error.code, code, "{what}: {}", error.message);
+        assert!(
+            !error.message.contains(list.to_str().unwrap())
+                && !error.message.contains("net6-config"),
+            "{what}: the error names the list's path: {}",
+            error.message
+        );
+        assert!(!marker.exists(), "{what}: the payload started");
+    }
     fx.assert_gone(&[]);
 }
 

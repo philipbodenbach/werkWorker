@@ -363,6 +363,17 @@ pub fn remove_tree(root: &Path, path: &Path) -> io::Result<()> {
 /// Remove one plain file below `root` (the same path checks as [`remove_tree`]) and never a
 /// directory: an entry that was swapped for a folder after it was listed stays untouched.
 pub fn remove_file_only(root: &Path, path: &Path) -> io::Result<()> {
+    #[allow(clippy::redundant_closure)] // the function item is not general over the lifetime
+    remove_file_only_with(root, path, |path| fs::remove_file(path))
+}
+
+/// [`remove_file_only`] with the final delete chosen by the caller (it runs only after the
+/// link, owner and folder checks).
+pub fn remove_file_only_with(
+    root: &Path,
+    path: &Path,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let candidate = Candidate {
         root: root.to_path_buf(),
         path: path.to_path_buf(),
@@ -375,7 +386,7 @@ pub fn remove_file_only(root: &Path, path: &Path) -> io::Result<()> {
             "it is a folder now, not the file that was listed; nothing was removed",
         ));
     }
-    fs::remove_file(path)
+    remove(path)
 }
 
 pub fn cache(command: &CacheCommand, workspace: &Path) -> Result<()> {

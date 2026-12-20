@@ -25,10 +25,7 @@ const NS_GET_OWNER_UID: libc::c_ulong = 0xb704;
 const SIOCGSKNS: libc::c_ulong = 0x894c;
 
 fn unavailable(detail: impl std::fmt::Display) -> WorkerError {
-    WorkerError::new(
-        "network_unavailable",
-        format!("The job network namespace listener could not be opened: {detail}"),
-    )
+    super::net_failure::unavailable(super::net_failure::Reason::Listener, detail)
 }
 
 /// The user namespace that owns the job's network namespace must belong to this user; a

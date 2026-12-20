@@ -918,6 +918,127 @@ echo "direct6_rc=$?"
     fx.assert_gone(&[]);
 }
 
+/// The names of everything below `root`, relative, for before/after comparisons.
+fn names_below(root: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            out.insert(path.strip_prefix(root).unwrap().display().to_string());
+            if path.is_dir() {
+                walk(&path, root, out);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Design 3.8, D13 (task 7): approved hosts whose CA bundle cannot be trusted fail the start
+/// with `sandbox_network_ca_missing`, before anything exists: no payload, no job directory, no
+/// review run file, a free lease. The hook names a CA file that does not exist; the CA checks
+/// run unchanged on it. Entered at the backend itself (past the static checks of
+/// `run_observed`), so it proves the backend's own decision.
+#[tokio::test]
+async fn approved_hosts_without_a_trusted_ca_fail_before_anything_exists() {
+    let mut fx = fixture(30_000).await;
+    fx.sandbox.native.net_allowlist = Allowlist::from_entries(["example.com"]);
+    let store = fx.sandbox.native.review_store.clone().unwrap();
+    let store_before = names_below(&store);
+    let _hooks = install_hooks(TreeHooks {
+        ca_bundle: Some(fx._dir.path().join("no-such-ca.pem")),
+        ..Default::default()
+    });
+    let (result, lease_free) = werk_worker::runtime::macos_tree_test_support::run_backend_leased(
+        &fx.sandbox,
+        &fx.workspace,
+        true,
+        &sh("echo ran > marker.txt"),
+        CancellationToken::new(),
+    )
+    .await;
+    let error = result.expect_err("hosts without a trusted CA must fail");
+    assert_eq!(
+        error.code, "sandbox_network_ca_missing",
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("/private/etc/ssl/cert.pem"),
+        "{}",
+        error.message
+    );
+    assert!(!fx.root.join("marker.txt").exists(), "the payload ran");
+    assert!(lease_free, "the lease must be free");
+    assert_eq!(
+        names_below(&store),
+        store_before,
+        "a review run file was made"
+    );
+    fx.assert_gone(&[]);
+    // The managed path (static check in `run_observed`) reports the same, also before any
+    // backend work.
+    let (result, lease_free) = run_leased(
+        &fx.sandbox,
+        &fx.workspace,
+        true,
+        &sh("echo ran > marker.txt"),
+        CancellationToken::new(),
+    )
+    .await;
+    let error = result.expect_err("the managed start must fail");
+    assert_eq!(
+        error.code, "sandbox_network_ca_missing",
+        "{}",
+        error.message
+    );
+    assert!(!fx.root.join("marker.txt").exists());
+    assert!(lease_free);
+    assert_eq!(names_below(&store), store_before);
+    fx.assert_gone(&[]);
+}
+
+/// A proxy that cannot start fails the start with `network_unavailable` and leaves nothing: the
+/// job directory is gone once the guard settled, no helper runs and the payload never ran.
+#[tokio::test]
+async fn a_proxy_that_cannot_start_fails_the_start_and_leaves_nothing() {
+    let mut fx = fixture(30_000).await;
+    fx.sandbox.native.net_allowlist = Allowlist::from_entries(["example.com"]);
+    let _hooks = install_hooks(TreeHooks {
+        fail_proxy_start: true,
+        ..Default::default()
+    });
+    let (result, lease_free) = werk_worker::runtime::macos_tree_test_support::run_leased_settled(
+        &fx.sandbox,
+        &fx.workspace,
+        true,
+        &sh("echo ran > marker.txt"),
+        CancellationToken::new(),
+        Duration::from_secs(20),
+    )
+    .await;
+    let error = result.expect_err("a proxy that cannot start must fail the start");
+    assert_eq!(error.code, "network_unavailable", "{}", error.message);
+    assert!(
+        error.message.contains("the program did not start"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("--net-off"), "{}", error.message);
+    assert!(!fx.root.join("marker.txt").exists(), "the payload ran");
+    assert!(lease_free, "the lease must be free once the settle is done");
+    // The job directory is removed by the guard's settle, which can finish just after the
+    // call returned.
+    eventually("the job directory of the failed start is gone", || {
+        job_entries().difference(&fx.before).next().is_none()
+    })
+    .await;
+    assert!(!helper_running(), "a helper process is left");
+}
+
 #[tokio::test]
 async fn a_workspace_with_stranded_processes_refuses_a_new_run_until_they_are_gone() {
     use werk_worker::runtime::macos_tree_test_support::StrandedJob;

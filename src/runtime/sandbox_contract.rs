@@ -121,14 +121,7 @@ impl Sandbox {
         description["workspace_path"] = json!(workspace.path);
         description["workspace_writable"] = json!(writable);
         // Only a verified proxy provisioning with approved hosts says anything but "no network".
-        description["network"] = if description["network_proxy"]["hosts"]
-            .as_u64()
-            .is_some_and(|hosts| hosts > 0)
-        {
-            json!("proxy")
-        } else {
-            json!(false)
-        };
+        network_fields(&mut description, &self.native.net_allowlist);
         description["host_home"] = json!(false);
         description["limits"] = json!(self.limits);
         description["native_configuration"] = json!(self.native);
@@ -152,7 +145,7 @@ impl Sandbox {
         if actual != *prepared {
             return Err(WorkerError::new(
                 "sandbox_contract_changed",
-                "Sandbox backend, workspace, resources or limits changed after preparation",
+                "Sandbox backend, workspace, resources, limits or reachable hosts changed after preparation; the action did not run. Prepare and approve it again.",
             ));
         }
         Ok(())
@@ -225,6 +218,39 @@ impl Sandbox {
     /// removed again, on every path (see [`ProbeDir`]).
     #[doc(hidden)]
     pub async fn doctor_in(&self, base: &Path) -> Result<Value> {
+        if self.native.net_setup_error.is_some() {
+            // The probe launches a process through the normal path, which refuses every start
+            // while the user host list is unusable (D12). The doctor reports the sandbox, not
+            // the list, so probe without the error. The list is reported on its own by the CLI
+            // (`ww sandbox doctor`, its `--json` and the TUI panel read the file and name its
+            // path, state and reason), which is where the model's refusal points. An SDK host
+            // has the typed error in `net_setup_error`.
+            let mut sandbox = self.clone();
+            sandbox.native.net_setup_error = None;
+            return Box::pin(sandbox.doctor_in(base)).await;
+        }
+        // The doctor reports the sandbox, not the approved hosts (D7-9, D7-14): its own probe
+        // runs use a clone without hosts, so that a sandbox that cannot serve hosts still
+        // reports its process tools as available. The descriptor and the network readiness
+        // come from `self`. `net_setup_error` stays as it is (D12 is unchanged).
+        let mut probe_sandbox = self.clone();
+        probe_sandbox.native.net_allowlist = Default::default();
+        probe_sandbox.native.net_allowlist_origins = Default::default();
+        let network = {
+            #[cfg(windows)]
+            let state = if self.native.windows_process_tree.is_some() {
+                windows_process_tree::network_state(self).await
+            } else {
+                self.network_support()
+            };
+            #[cfg(not(windows))]
+            let state = self.network_support();
+            state
+        };
+        let network_proxy = match network {
+            Ok(()) => json!({"available":true}),
+            Err(error) => json!({"available":false,"error":error}),
+        };
         let mut probe = ProbeDir::create(base)?;
         let path = probe.path.clone();
         let files = async {
@@ -250,7 +276,7 @@ impl Sandbox {
         }
         .await;
         #[cfg(target_os = "linux")]
-        let process = self.linux_probe(&path).await;
+        let process = probe_sandbox.linux_probe(&path).await;
         #[cfg(target_os = "macos")]
         let process = async {
             // The probe workspace and its private review store sit side by side in the scratch
@@ -272,7 +298,7 @@ impl Sandbox {
             };
             let result = super::review_guard::with_private_store(
                 path.join("store"),
-                self.run(&workspace, false, &probe, ".", CancellationToken::new()),
+                probe_sandbox.run(&workspace, false, &probe, ".", CancellationToken::new()),
             )
             .await?;
             if result.exit_code != Some(0) || result.timed_out || result.cancelled {
@@ -292,7 +318,7 @@ impl Sandbox {
             let workspace = windows::create_workspace(&path.join("process")).await?;
             let result = async {
                 let descriptor = self.execution_description(&workspace, false).await?;
-                let result = self
+                let result = probe_sandbox
                     .run(
                         &workspace,
                         false,
@@ -342,6 +368,7 @@ impl Sandbox {
         };
         Ok(
             json!({"schema_version":2,"capabilities":{"files":file_report,"process":process_report,
+            "network_proxy":network_proxy,
             "browser_check":browser,"browser_control":browser},"resource_limits":self.limits,
             "cleanup":cleanup}),
         )
@@ -448,6 +475,30 @@ fn remove_probe_tree(path: &Path) -> std::io::Result<()> {
 #[cfg(not(test))]
 fn remove_attempt(path: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(path)
+}
+
+/// The network fields of a description, in one place: `network` is `"proxy"` exactly when the
+/// backend reports `network_proxy.hosts > 0` (otherwise `false`), and a proxy description also
+/// gets `hosts_digest` of `allowlist` (see [`add_hosts_digest`]).
+fn network_fields(description: &mut Value, allowlist: &crate::net_proxy::Allowlist) {
+    description["network"] = if description["network_proxy"]["hosts"]
+        .as_u64()
+        .is_some_and(|hosts| hosts > 0)
+    {
+        json!("proxy")
+    } else {
+        json!(false)
+    };
+    add_hosts_digest(description, allowlist);
+}
+
+/// Binds the description (and so every approval of it) to the exact set of approved hosts, not
+/// only to their number (design 3.5): adds `hosts_digest` when `network` is `"proxy"`. Any other
+/// description stays byte-for-byte as it was, so approvals of offline runs stay valid.
+fn add_hosts_digest(description: &mut Value, allowlist: &crate::net_proxy::Allowlist) {
+    if description["network"] == "proxy" {
+        description["hosts_digest"] = json!(allowlist.digest());
+    }
 }
 
 // Test seam: a thread-local number of removal attempts that fail with ENOTEMPTY without
@@ -610,5 +661,125 @@ mod probe_dir_tests {
         if !linked {
             eprintln!("note: could not create a link; link safety not exercised");
         }
+    }
+}
+
+#[cfg(test)]
+mod network_proxy_report_tests {
+    use super::*;
+    use crate::net_proxy::Allowlist;
+
+    /// M4 and D7-14: the doctor reports whether the sandbox can serve approved hosts, and its
+    /// own probe runs carry no hosts: approved hosts on a sandbox that cannot serve them never
+    /// turn the process tools unavailable with a network code.
+    #[tokio::test]
+    async fn the_report_has_the_network_capability_and_the_probe_carries_no_hosts() {
+        let base = tempfile::tempdir().unwrap();
+        let mut sandbox = Sandbox::default();
+        let plain = sandbox.doctor_in(base.path()).await.unwrap();
+        let capability = &plain["capabilities"]["network_proxy"];
+        assert_eq!(capability["available"], false, "{plain}");
+        assert_eq!(
+            capability["error"]["code"], "network_unavailable",
+            "{plain}"
+        );
+        assert_eq!(plain["schema_version"], 2);
+        sandbox.native.net_allowlist = Allowlist::from_entries(["example.com"]);
+        let with_hosts = sandbox.doctor_in(base.path()).await.unwrap();
+        assert_eq!(with_hosts["capabilities"]["network_proxy"], *capability);
+        let code = |report: &Value| {
+            report["capabilities"]["process"]["error"]["code"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            code(&with_hosts),
+            code(&plain),
+            "hosts must not change what the probe reports"
+        );
+        assert!(
+            !code(&with_hosts)
+                .unwrap_or_default()
+                .starts_with("network_"),
+            "{with_hosts}"
+        );
+        assert_eq!(
+            with_hosts["capabilities"]["process"]["available"],
+            plain["capabilities"]["process"]["available"]
+        );
+        // Nothing of the probe is left in the base folder.
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod hosts_digest_tests {
+    use super::*;
+    use crate::net_proxy::Allowlist;
+
+    #[test]
+    fn a_proxy_description_gets_exactly_the_digest_key() {
+        let list = Allowlist::from_entries(["a.example.com", "b.example.com:8443"]);
+        let mut description = json!({"network": "proxy", "network_proxy": {"hosts": 2}});
+        let mut expected = description.clone();
+        expected["hosts_digest"] = json!(list.digest());
+        add_hosts_digest(&mut description, &list);
+        assert_eq!(description, expected);
+    }
+
+    #[test]
+    fn two_different_host_sets_of_the_same_size_give_different_descriptions() {
+        let mut a = json!({"network": "proxy"});
+        let mut b = a.clone();
+        add_hosts_digest(&mut a, &Allowlist::from_entries(["a.example.com"]));
+        add_hosts_digest(&mut b, &Allowlist::from_entries(["b.example.com"]));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_description_with_hosts_is_a_proxy_description_with_the_digest_of_the_allowlist() {
+        let list = Allowlist::from_entries(["a.example.com", "b.example.com"]);
+        let mut description = json!({"network_proxy": {"hosts": 2}});
+        network_fields(&mut description, &list);
+        assert_eq!(description["network"], "proxy");
+        assert_eq!(description["hosts_digest"], json!(list.digest()));
+    }
+
+    #[test]
+    fn no_hosts_or_no_proxy_part_is_no_network_and_no_digest() {
+        let list = Allowlist::from_entries(["a.example.com"]);
+        for mut description in [
+            json!({"network_proxy": {"hosts": 0}}),
+            json!({"network_proxy": {}}),
+            json!({"backend": "x"}),
+        ] {
+            network_fields(&mut description, &list);
+            assert_eq!(description["network"], json!(false), "{description}");
+            assert!(description.get("hosts_digest").is_none(), "{description}");
+        }
+    }
+
+    #[test]
+    fn the_same_size_allowlists_give_different_digests_in_the_description() {
+        let mut a = json!({"network_proxy": {"hosts": 1}});
+        let mut b = a.clone();
+        network_fields(&mut a, &Allowlist::from_entries(["a.example.com"]));
+        network_fields(&mut b, &Allowlist::from_entries(["b.example.com"]));
+        assert_ne!(a["hosts_digest"], b["hosts_digest"]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn any_other_network_value_leaves_the_description_identical() {
+        let list = Allowlist::from_entries(["a.example.com"]);
+        for network in [json!(false), json!(true), json!("none"), json!(null)] {
+            let mut description = json!({"network": network, "network_proxy": {"hosts": 1}});
+            let before = description.clone();
+            add_hosts_digest(&mut description, &list);
+            assert_eq!(description, before, "{network}");
+        }
+        let mut without = json!({"backend": "x"});
+        add_hosts_digest(&mut without, &list);
+        assert_eq!(without, json!({"backend": "x"}));
     }
 }

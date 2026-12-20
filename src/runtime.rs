@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 #[doc(hidden)]
 pub mod attach_notes;
+pub(crate) mod net_failure;
 pub mod network_notes;
 #[cfg(target_os = "macos")]
 mod workspace_macos;
@@ -873,17 +874,56 @@ pub struct NativeSandboxConfig {
     /// approval descriptor lists the validated canonical list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub macos_toolchain_dirs: Vec<PathBuf>,
-    /// Hosts approved for the allowlist proxy (`net.proxy` grants of the current policy),
-    /// computed by the host per tool call; never configuration, so it is neither read from
-    /// nor written to JSON. Empty means no network. Only a provisioning with the proxy option
-    /// can use it.
+    /// Hosts approved for the allowlist proxy: the merge of the session policy's `net.proxy`
+    /// grants, the process session hosts and the user host list
+    /// (`net_proxy::effective_network`), computed by the host per tool call (and once at
+    /// startup for the doctor's view); never configuration, so it is neither read from
+    /// nor written to JSON. Empty means no network. With hosts in it, a start whose sandbox cannot
+    /// serve them fails before the payload (`Sandbox::refuse_unavailable_network`, design 3.8,
+    /// D13): it never runs offline instead.
     #[serde(skip)]
     pub net_allowlist: crate::net_proxy::Allowlist,
-    /// The saved grants file of the workspace (`ww sandbox net allow`) and the workspace
-    /// identity it must belong to. The engine re-reads it for every tool call and adds the
-    /// grants to the session policy's own when it computes `net_allowlist`.
+    /// Where each host of [`Self::net_allowlist`] came from (session policy, this process, user
+    /// list), from the same merge pass and set together with it. Display only (the approval
+    /// dialog lists the hosts with it); never configuration, so it is neither read from nor
+    /// written to JSON, and it is no part of the execution description or any hash.
     #[serde(skip)]
-    pub net_grants_file: Option<(std::path::PathBuf, String)>,
+    pub net_allowlist_origins: crate::net_proxy::NetHostOrigins,
+    /// The user host list file (`network-hosts.json`, see `net_proxy::user_hosts`) this process
+    /// reads for every tool call. `None` means the list is not used. Set by the trusted host,
+    /// never configuration.
+    #[serde(skip)]
+    pub net_user_hosts_file: Option<std::path::PathBuf>,
+    /// `net.proxy` grants the host chose for this process only (`--net-allow` and the like);
+    /// kept in memory, never stored with a session.
+    #[serde(skip)]
+    pub net_session_hosts: Vec<crate::policy::CapabilityGrant>,
+    /// `--net-off` (design 3.1, D14): this process uses no approved hosts at all. The merged view
+    /// ([`crate::net_proxy::effective_hosts_for_process`]) is empty for every host source of the
+    /// process, a session policy with `net.proxy` grants included, and the user list is not
+    /// read. Process state only: it is an input of that one merge, never written into a
+    /// `HostPolicy` and never stored with a session, so a process without the flag gets the
+    /// hosts of a reopened session again. Never configuration.
+    #[serde(skip)]
+    pub net_off: bool,
+    /// Why the user host list cannot be used: code `network_hosts_untrusted` (failed a trust
+    /// check or cannot be read) or `network_hosts_invalid` (its content is unusable); the
+    /// message holds the reason and the path of the file. Set together with `net_allowlist` by
+    /// `net_proxy::effective_network` (in `SessionHandle::context_for` for each tool call and
+    /// in `main` for the startup view); `None` when the list is fine, missing, or the network
+    /// is denied.
+    ///
+    /// **Enforced (design D12):** while it is set, every tool call that would start a sandboxed
+    /// process (process tools, browser tools, the browser broker) fails before the payload
+    /// starts, even when the allowlist is empty. The error carries this code and a fixed text
+    /// without the path; this field keeps the full message (reason and path), which the user
+    /// sees locally at startup. The check lives once in the engine
+    /// ([`Sandbox::refuse_unusable_network_hosts`], called from the `prepare` of the process
+    /// and browser tools and from every launch of every backend); backends do not read this
+    /// field. Tool calls that start no process (file reads and edits) are not affected, and
+    /// neither is `doctor`, which probes the sandbox itself.
+    #[serde(skip)]
+    pub net_setup_error: Option<crate::core::WorkerError>,
     /// Internal; this package's own tests only (the `test-support` feature), unsupported. The
     /// folder of the sandbox review store (macOS and Linux). Production always uses
     /// `Settings::standard()` (`$XDG_STATE_HOME` or `~/.local/state`, then
@@ -893,6 +933,19 @@ pub struct NativeSandboxConfig {
     #[cfg(feature = "test-support")]
     #[serde(skip)]
     pub review_store: Option<std::path::PathBuf>,
+}
+
+impl NativeSandboxConfig {
+    /// The one way a merged view of the network approvals reaches a sandbox: sets
+    /// `net_allowlist`, `net_allowlist_origins` and `net_setup_error` together from one
+    /// [`crate::net_proxy::EffectiveHosts`]. `SessionHandle::context_for` (every tool call), the
+    /// startup view of the CLI flags and the real-sandbox tests all use it, so the three fields
+    /// can never be assigned out of step.
+    pub fn apply_effective_hosts(&mut self, view: crate::net_proxy::EffectiveHosts) {
+        self.net_allowlist = view.allowlist;
+        self.net_allowlist_origins = view.origins;
+        self.net_setup_error = view.error;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1094,22 +1147,19 @@ pub struct ProcessOutput {
 }
 impl ProcessOutput {
     /// The local-only notes of a finished sandbox run as tool-result fields: `attach_note`
-    /// (launch scan of an attached folder), `net_note` (hosts the proxy refused) and
-    /// `net_unavailable` (why an approved network was not offered). The host names and folder
-    /// names come from the sandbox, so only opaque ids of the in-memory stores are returned;
+    /// (launch scan of an attached folder) and `net_note` (hosts the proxy refused). The host
+    /// names and folder names come from the sandbox, so only opaque ids of the in-memory stores
+    /// are returned;
     /// the local console looks the text up. Used by a foreground run and by a managed job alike.
     pub fn local_notes(&self) -> serde_json::Map<String, Value> {
         let mut notes = serde_json::Map::new();
         if let Some(id) = attach_notes::stash(&self.attachment_notes) {
             notes.insert("attach_note".into(), json!(id));
         }
-        if let Some(net) = &self.network {
-            if let Some(id) = network_notes::stash(&net.denied_hosts) {
-                notes.insert("net_note".into(), json!(id));
-            }
-            if let Some(reason) = &net.unavailable {
-                notes.insert("net_unavailable".into(), json!(reason));
-            }
+        if let Some(net) = &self.network
+            && let Some(id) = network_notes::stash(&net.denied_hosts)
+        {
+            notes.insert("net_note".into(), json!(id));
         }
         notes
     }
@@ -1126,8 +1176,6 @@ pub struct NetworkObservation {
     pub denied_hosts: Vec<String>,
     /// Number of approved hosts the run started with.
     pub hosts_approved: u64,
-    /// Plain-text reason when approved hosts existed but the network was not offered.
-    pub unavailable: Option<String>,
 }
 /// The totals and local-only host list of a finished proxy as the run's observation; shared by
 /// the Windows and the Linux network runs.
@@ -1140,7 +1188,6 @@ fn network_observation(handle: &crate::net_proxy::ProxyHandle, hosts: usize) -> 
         denied_connections: totals.connections_denied.values().sum(),
         denied_hosts: receipt.denied_hosts.into_iter().map(|d| d.host).collect(),
         hosts_approved: hosts as u64,
-        unavailable: None,
     }
 }
 /// Facts a backend could measure; `None` means unknown, never zero.
@@ -1151,7 +1198,124 @@ pub struct ProcessObservations {
     /// `process`, `memory` or `cpu` when the backend observed the limit being hit.
     pub limit: Option<&'static str>,
 }
+/// The tools that start a sandboxed process or browser and are therefore refused while the
+/// user host list is unusable (design 3.8, D12). The engine checks this list before the
+/// workspace lease, `prepare` and any approval; `Builtin::prepare` uses it as well.
+pub(crate) const NETWORK_GATED_TOOLS: [&str; 4] = [
+    "process.run",
+    "process.start",
+    "browser.check",
+    "browser.open",
+];
 impl Sandbox {
+    /// The one enforcement of an unusable user host list (design 3.8, D12): when
+    /// [`NativeSandboxConfig::net_setup_error`] is set, no sandboxed process starts. The error
+    /// has the **code** of `net_setup_error` and a **fixed text without the path** of the file:
+    /// the absolute config path holds the user name, and results that reach the model and the
+    /// stored session keep host-side details out. The full message (reason and path) stays in
+    /// `net_setup_error` and is shown to the user locally at startup. It holds even when the
+    /// allowlist is empty, because a tampered or broken list is a signal, not something to run
+    /// offline around.
+    ///
+    /// Called from every place a sandboxed start passes before any backend code:
+    /// - the engine's invocation path, for [`NETWORK_GATED_TOOLS`], once per invocation (also
+    ///   when a stored `prepared` is reused after recovery), before the workspace lease,
+    ///   `prepare` and any approval, so a request is not shown for a start that would be
+    ///   refused;
+    /// - the `prepare` of those tools (the guarantee for callers outside the engine);
+    /// - `run_observed` (foreground runs, managed jobs, browser runs, all backends),
+    ///   `start_managed` (so a `process.start` fails at the call instead of in the job's
+    ///   status), the browser-control open action, and the Linux browser broker
+    ///   (`browser_command`). Backends never check it.
+    ///
+    /// A list that breaks while a request is pending is caught by the engine, not here: after
+    /// every wait and before the start is announced it computes the network view again
+    /// (`SessionHandle::refresh_network_view`) and applies this same rule to it. The checks
+    /// above are the guarantee for callers outside the engine.
+    pub(crate) fn refuse_unusable_network_hosts(&self) -> Result<()> {
+        let Some(error) = &self.native.net_setup_error else {
+            return Ok(());
+        };
+        const WHERE_: &str = "The approved network hosts list (network-hosts.json in the werkworker configuration folder)";
+        const THEN: &str = "so no sandboxed process starts until the user fixes or deletes it. `ww sandbox doctor` names the file and the reason.";
+        Err(match error.code.as_str() {
+            "network_hosts_untrusted" => crate::core::WorkerError::new(
+                "network_hosts_untrusted",
+                format!("{WHERE_} failed a safety check, {THEN}"),
+            ),
+            "network_hosts_invalid" => crate::core::WorkerError::new(
+                "network_hosts_invalid",
+                format!("{WHERE_} cannot be used as written, {THEN}"),
+            ),
+            // Only the two codes above come from the merge; any other code keeps itself.
+            _ => crate::core::WorkerError::new(
+                &error.code,
+                format!("{WHERE_} cannot be used as written, {THEN}"),
+            ),
+        })
+    }
+    /// Whether this sandbox can serve approved hosts, whether or not any exist right now (design
+    /// 3.8, D13). `Ok` means a run with hosts can start; the error is the one a start with hosts
+    /// would fail with (`network_unavailable` with a reason and a fix, or
+    /// `sandbox_network_ca_missing`):
+    /// - macOS and Linux process-tree profiles: the CA bundle check the backend itself uses;
+    /// - Windows process tree: what the provisioning and the lease say (a lease without a
+    ///   provisioning is passed: the backend decides at launch);
+    /// - every other profile (the single-process profiles, Windows LPAC): no network support.
+    ///
+    /// Static facts only. The proxy bind, the listener and the Windows fence probe are checked
+    /// by the backend at launch with the same constructor (`net_failure`).
+    pub fn network_readiness(&self, lease: Option<&crate::parallel::WorkspaceLease>) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.native.macos_process_tree.is_some() {
+            let _ = lease;
+            return macos_tree::ca_readiness();
+        }
+        #[cfg(target_os = "linux")]
+        if self.native.linux_process_tree.is_some() {
+            let _ = lease;
+            return linux_net_env::ca_readiness();
+        }
+        #[cfg(windows)]
+        if self.native.windows_process_tree.is_some() {
+            return windows_process_tree::network_readiness(lease);
+        }
+        let _ = lease;
+        Err(net_failure::unavailable(net_failure::Reason::NoSupport, ""))
+    }
+
+    /// The answer of [`Self::network_readiness`] without a lease, for the places that have none
+    /// (the startup notice and the hint of `ww sandbox net`): can the sandbox this process uses
+    /// serve approved hosts? The same answer on every platform for the same situation. On the
+    /// Windows tree it reads the provisioning manifest the way the hint always did (no
+    /// admission, no verification); the engine check after the admission stays the authority.
+    pub fn network_support(&self) -> Result<()> {
+        #[cfg(windows)]
+        if self.native.windows_process_tree.is_some() {
+            return windows_process_tree::network_support(self);
+        }
+        self.network_readiness(None)
+    }
+
+    /// The failure rule (design 3.8, D13): approved hosts that this sandbox cannot serve fail
+    /// the start before the payload. With an empty allowlist this passes and changes nothing.
+    /// Never called for a browser run (browsers never use the allowlist) and never for the
+    /// doctor's own probe runs, which use a clone without hosts.
+    ///
+    /// Called at fixed gates, in this order everywhere: the engine (after the lease and the
+    /// Windows admission, before `protect_process`, `prepare` and approval, also for a recovered
+    /// approval), the `prepare` and `execute` of the process tools, `run_observed` (after the
+    /// limits check) and `start_managed`.
+    pub(crate) fn refuse_unavailable_network(
+        &self,
+        lease: Option<&crate::parallel::WorkspaceLease>,
+    ) -> Result<()> {
+        if self.native.net_allowlist.is_empty() {
+            return Ok(());
+        }
+        self.network_readiness(lease)
+    }
+
     #[cfg(target_os = "linux")]
     /// `scratch` is the doctor's own `werk_doctor_*` folder; it and this probe's
     /// sub-folder in it are removed by the caller on every path.
@@ -1292,6 +1456,8 @@ impl Sandbox {
     /// Browser broker uses an empty workspace and private network namespace.
     #[cfg(target_os = "linux")]
     pub(crate) async fn browser_command(&self) -> Result<tokio::process::Command> {
+        // The broker is a sandboxed start like every other (design D12).
+        self.refuse_unusable_network_hosts()?;
         let mut browser = self.clone();
         browser.limits.cpu_seconds = self.limits.browser_session_cpu_seconds;
         browser.command(None, false, &[], ".", true, true).await
@@ -1686,6 +1852,7 @@ impl Sandbox {
         lease: Option<Arc<crate::parallel::WorkspaceLease>>,
     ) -> Result<ProcessOutput> {
         let _lease = lease;
+        self.refuse_unusable_network_hosts()?;
         #[cfg(not(windows))]
         if self.native.windows_process_tree.is_some() {
             return Err(WorkerError::new(
@@ -1716,6 +1883,12 @@ impl Sandbox {
                 "invalid_limits",
                 "Mandatory process limits must be nonzero",
             ));
+        }
+        // The failure rule (design 3.8): approved hosts that this sandbox cannot serve fail the
+        // start here, for every caller (the doctor's probes use a clone without hosts). Browser
+        // runs never use the allowlist.
+        if !browser {
+            self.refuse_unavailable_network(_lease.as_deref())?;
         }
         #[cfg(any(target_os = "macos", windows))]
         {
@@ -1936,10 +2109,6 @@ impl Sandbox {
                     Self::end_unopened(&mut child, single.as_mut(), init.as_ref()).await;
                 }
             }
-            // Approved hosts but no trusted CA bundle: an offline run that says so.
-            let offline_note = tree_plan
-                .as_ref()
-                .and_then(linux_tree::TreePlan::offline_observation);
             let stdout = child.stdout.take().unwrap();
             let mut stderr = child.stderr.take().unwrap();
             // The payload starts only after the host has verified the job scope; any
@@ -2103,8 +2272,7 @@ impl Sandbox {
                     .unwrap_or_default(),
                 network: tree_scope
                     .as_ref()
-                    .and_then(linux_tree::TreeScope::network_observation)
-                    .or(offline_note),
+                    .and_then(linux_tree::TreeScope::network_observation),
                 attachment_notes: Vec::new(),
             })
         }
@@ -2559,6 +2727,9 @@ impl JobManager {
             lease,
             backend,
         } = job;
+        sandbox.refuse_unusable_network_hosts()?;
+        // The failure rule at call time: no job id exists for a start that cannot be served.
+        sandbox.refuse_unavailable_network(lease.as_deref())?;
         let cleanup = self.cleanup_tasks.lock().await;
         if cleanup.contains_key(run_id) {
             return Err(WorkerError::new(
@@ -2650,6 +2821,12 @@ impl JobManager {
         let mut status = match output.as_ref() {
             None => json!({"job_id":job_id,"status":"running"}),
             Some(Ok(out)) => json!({"job_id":job_id,"status":"finished","output":out}),
+            // The two network codes also carry their message: it is a fixed text written by the
+            // host (reason and fix, no host name, no user path), and without it the model
+            // would see a bare code for a failure inside the job (design 3.8, M5).
+            Some(Err(e)) if net_failure::is_network_failure(&e.code) => {
+                json!({"job_id":job_id,"status":"failed","error":e.code,"message":e.message})
+            }
             Some(Err(e)) => json!({"job_id":job_id,"status":"failed","error":e.code}),
         };
         if output.is_some()
@@ -3086,7 +3263,6 @@ mod job_cleanup_tests {
                 denied_connections: 1,
                 denied_hosts: vec!["other.example:443".into()],
                 hosts_approved: 1,
-                unavailable: None,
             }),
             attachment_notes: vec!["protected new repository metadata: C:/p/sub/.git".into()],
         }
@@ -3462,5 +3638,117 @@ mod on_disk_verdict_tests {
         assert_eq!(error.code, "protected_path");
         let error = on_disk_verdict("a/b", ".git/deploy.key", root, false, false).unwrap_err();
         assert_eq!(error.code, "protected_path");
+    }
+}
+
+#[cfg(test)]
+mod net_rule_tests {
+    use super::*;
+    use crate::net_proxy::Allowlist;
+
+    /// D13: the rule is one function. Without approved hosts it never refuses; with them, a
+    /// sandbox that cannot serve them refuses with `network_unavailable` and the reason of its
+    /// kind (the default sandbox of every platform has no network support: D7-15).
+    #[test]
+    fn the_rule_refuses_hosts_that_cannot_be_served_and_nothing_else() {
+        let mut sandbox = Sandbox::default();
+        assert!(sandbox.refuse_unavailable_network(None).is_ok());
+        sandbox.native.net_allowlist = Allowlist::from_entries(["example.com"]);
+        let error = sandbox.refuse_unavailable_network(None).unwrap_err();
+        assert_eq!(error.code, "network_unavailable");
+        assert!(
+            error.message.contains("the program did not start"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("example.com"), "{}", error.message);
+        // The readiness is the same answer without the allowlist, and `network_support` too.
+        assert_eq!(
+            sandbox.network_readiness(None).unwrap_err().code,
+            error.code
+        );
+        assert_eq!(
+            sandbox.network_support().unwrap_err().message,
+            error.message
+        );
+        sandbox.native.net_allowlist = Allowlist::default();
+        assert!(sandbox.refuse_unavailable_network(None).is_ok());
+        // The doctor's readiness does not depend on the allowlist.
+        assert!(sandbox.network_support().is_err());
+    }
+
+    /// `--net-off` is process state: it is never serialized with the configuration.
+    #[test]
+    fn net_off_is_never_part_of_the_stored_configuration() {
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_off = true;
+        let text = serde_json::to_string(&sandbox.native).unwrap();
+        assert!(!text.contains("net_off"), "{text}");
+        let back: NativeSandboxConfig = serde_json::from_str(&text).unwrap();
+        assert!(!back.net_off);
+    }
+}
+
+#[cfg(test)]
+mod net_hosts_refusal_tests {
+    use super::*;
+
+    fn sandbox_with(code: &str) -> Sandbox {
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_setup_error = Some(crate::core::WorkerError::new(
+            code,
+            "full reason at /home/someone/.config/werkworker/network-hosts.json",
+        ));
+        sandbox
+    }
+
+    /// The refusal that leaves the engine carries the code and a fixed text; the host path in
+    /// `net_setup_error` never does (design 3.8, D12).
+    #[test]
+    fn the_refusal_has_a_fixed_text_without_the_host_path() {
+        assert!(Sandbox::default().refuse_unusable_network_hosts().is_ok());
+        for (code, phrase) in [
+            ("network_hosts_untrusted", "failed a safety check"),
+            ("network_hosts_invalid", "cannot be used as written"),
+        ] {
+            let error = sandbox_with(code)
+                .refuse_unusable_network_hosts()
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(error.message.contains(phrase), "{}", error.message);
+            assert!(
+                error
+                    .message
+                    .contains("network-hosts.json in the werkworker configuration folder")
+                    && error
+                        .message
+                        .contains("`ww sandbox doctor` names the file and the reason."),
+                "{}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("/home/someone"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    /// The Linux browser broker is a sandboxed start like any other (design D12): it fails
+    /// with the list's code before bubblewrap is looked for, so no bubblewrap is needed here.
+    /// It would catch a `browser_command` that builds the command without the check.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_linux_browser_broker_is_refused_while_the_hosts_list_is_unusable() {
+        let mut sandbox = sandbox_with("network_hosts_invalid");
+        // A path that cannot exist: without the early refusal the error would be another one.
+        sandbox.bubblewrap = "/nonexistent/bwrap".into();
+        let error = sandbox.browser_command().await.unwrap_err();
+        assert_eq!(error.code, "network_hosts_invalid");
+        assert!(
+            !error.message.contains("/home/someone"),
+            "{}",
+            error.message
+        );
     }
 }

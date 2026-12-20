@@ -39,6 +39,7 @@ pub mod sessions;
 pub mod skills;
 pub mod tools;
 pub mod transport;
+pub(crate) mod trusted_file;
 mod work_cycle;
 mod working_state;
 

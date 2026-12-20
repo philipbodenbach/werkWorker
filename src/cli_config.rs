@@ -17,6 +17,32 @@ struct SavedPolicy {
     delegation_level: Option<DelegationLevel>,
 }
 
+impl SavedPolicy {
+    /// What is written for a folder. `net.proxy` grants are never stored here (design 3.1):
+    /// network approvals come from the process session hosts and the user host list, so a
+    /// saved file cannot bring one back for a replaced or copied folder. Denies are kept.
+    fn for_saving(
+        workspace_identity: String,
+        mut policy: HostPolicy,
+        delegation_level: Option<DelegationLevel>,
+    ) -> Self {
+        net_proxy::strip_net_proxy_grants(&mut policy);
+        Self {
+            workspace_identity,
+            policy,
+            delegation_level,
+        }
+    }
+
+    /// What a saved file means. Files written before this rule can still hold `net.proxy`
+    /// grants (also ones the user edited in by hand); they are not read.
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut saved: Self = serde_json::from_slice(bytes)?;
+        net_proxy::strip_net_proxy_grants(&mut saved.policy);
+        Ok(saved)
+    }
+}
+
 fn policy_path(workspace: &runtime::Workspace) -> Result<PathBuf> {
     Ok(crate::cli_setup::settings_path()?
         .parent()
@@ -126,7 +152,7 @@ async fn load_saved(workspace: &runtime::Workspace) -> Result<Option<SavedPolicy
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let saved: SavedPolicy = serde_json::from_slice(&bytes)?;
+    let saved = SavedPolicy::parse(&bytes)?;
     workspace.revalidate().await?;
     Ok((saved.workspace_identity == workspace.identity).then_some(saved))
 }
@@ -165,11 +191,7 @@ async fn save_preferences(
     workspace.revalidate().await?;
     crate::cli_setup::save(
         &policy_path(workspace)?,
-        &SavedPolicy {
-            workspace_identity: workspace.identity.clone(),
-            policy,
-            delegation_level,
-        },
+        &SavedPolicy::for_saving(workspace.identity.clone(), policy, delegation_level),
     )
     .await
 }
@@ -994,6 +1016,60 @@ mod tests {
             "no project marker"
         );
         assert!(!sandbox_hint_applies(true, false, true, true), "dismissed");
+    }
+
+    fn proxy_grant(host: &str) -> policy::CapabilityGrant {
+        net_proxy::allowlist::grant_for(host)
+    }
+
+    /// Design 3.1: a saved file never carries a `net.proxy` grant, in either direction.
+    #[test]
+    fn saved_policies_drop_net_proxy_grants_on_save_and_on_load() {
+        let mut policy = HostPolicy {
+            grants: vec![
+                proxy_grant("a.example.com"),
+                policy::CapabilityGrant {
+                    tool: "files.write".into(),
+                    resource: "src".into(),
+                    ..proxy_grant("x.example.com")
+                },
+            ],
+            remembered_grants: vec![proxy_grant("b.example.com")],
+            hard_denied_tools: vec!["net.proxy".into()],
+            ..Default::default()
+        };
+        policy
+            .tool_permissions
+            .insert("net.proxy".into(), ToolPermission::Deny);
+
+        // Save: what is serialized has no net.proxy grant; the denies are written.
+        let saved = SavedPolicy::for_saving("id".into(), policy.clone(), None);
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("example.com"), "{text}");
+        assert!(text.contains("files.write"), "{text}");
+        let back = SavedPolicy::parse(&bytes).unwrap();
+        assert_eq!(back.policy.grants.len(), 1);
+        assert!(back.policy.remembered_grants.is_empty());
+        assert_eq!(back.policy.hard_denied_tools, ["net.proxy"]);
+        assert_eq!(
+            back.policy.tool_permissions.get("net.proxy"),
+            Some(&ToolPermission::Deny)
+        );
+
+        // Load: an older file (or a hand-edited one) with net.proxy grants is not read.
+        let old = serde_json::to_vec(&SavedPolicy {
+            workspace_identity: "id".into(),
+            policy,
+            delegation_level: None,
+        })
+        .unwrap();
+        assert!(String::from_utf8_lossy(&old).contains("a.example.com"));
+        let loaded = SavedPolicy::parse(&old).unwrap();
+        assert_eq!(loaded.workspace_identity, "id");
+        assert_eq!(loaded.policy.grants.len(), 1);
+        assert_eq!(loaded.policy.grants[0].tool, "files.write");
+        assert!(loaded.policy.remembered_grants.is_empty());
     }
 
     #[tokio::test]

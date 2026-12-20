@@ -1,5 +1,5 @@
-//! Host-side CONNECT-only allowlist proxy (N1). The Windows process-tree runtime starts it per networked run
-//! (`runtime::windows_net_run`).
+//! Host-side CONNECT-only allowlist proxy (N1). The process-tree runtimes of every platform start it
+//! per networked run (`runtime::macos_tree`, `runtime::linux_tree`, `runtime::windows_net_run`).
 //!
 //! Guarantees: no TLS interception, exact hosts only, the host resolves a name once and pins
 //! the connection to that address, every address must be public, unknown hosts are denied
@@ -10,13 +10,22 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod allowlist;
+pub mod effective;
 pub mod grants;
 pub mod server;
 pub mod sni;
 #[cfg(test)]
 mod tests;
+pub mod user_hosts;
 
-pub use allowlist::{Allowlist, PRESETS, Preset, TOOL, preset, preset_grants};
+pub use allowlist::{
+    Allowlist, PRESETS, Preset, TOOL, cargo_online, is_canonical_entry, preset, preset_grants,
+    strip_net_proxy_grants,
+};
+pub use effective::{
+    EffectiveHosts, NetHostOrigin, NetHostOrigins, effective_hosts, effective_hosts_for_process,
+    effective_hosts_from_files, effective_network, effective_network_from_files,
+};
 pub use server::{
     Bind, Limits, ProxyConfig, ProxyHandle, RangeBusy, RangeHold, Resolver, SystemResolver,
     hold_range, start, start_on, start_on_many,

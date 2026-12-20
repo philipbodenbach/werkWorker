@@ -1452,7 +1452,7 @@ to its ALE flow, and the proxy's accept is the host's, not the account's. Withou
 permit nothing can reach a socket of the account, whoever sources from a range port (the
 default range is outside the dynamic range, but another account with the same range could still
 try). The startup probe confirms that the proxy is reachable without it; if it is not, the probe
-fails and the run goes without network rather than widening the filters. The resource assignment
+fails and the run does not start (`network_unavailable`) rather than widening the filters. The resource assignment
 permit matches the account alone: schema 9 narrowed it to TCP and local port 0, and the live test
 showed that such a permit never matches (every bind, hence every connect, failed with 10013), so
 schema 10 drops both conditions. Accepted residual: during a run the payload can bind TCP/UDP
@@ -1538,8 +1538,9 @@ The filters permit the range for the sandbox at any time, also in runs without a
 Therefore **every** launch of a provisioning with the network option holds the whole range on
 `127.0.0.1` and `::1` (exclusive) before the payload process is created and until its whole Job
 has ended: the proxy does it in a networked run; otherwise a deny-all holder does (it accepts and
-drops; concurrent runs in one host process share it). This also applies after
-`network_probe_failed`, after `proxy_bind_failed` and for the doctor probe. If a range port cannot
+drops; concurrent runs in one host process share it). This also applies after a refused
+start with approved hosts (`network_unavailable`, which now also covers a failed fence probe and a proxy that
+could not bind) and for the doctor probe. If a range port cannot
 be held because another program uses it (a wildcard listener on `0.0.0.0` or `[::]` counts), the
 run is **refused** with `network_range_busy`, which names the port; find the program with
 `netstat -ano | findstr :<port>` and stop it, or run `ww sandbox doctor`. A run never continues
@@ -1563,16 +1564,20 @@ thread dies.
 Beside everything in "Launch checks", loading verifies the optional part independently: every
 permit filter by key, layer, sublayer, flags, weight, action, name and conditions (account
 descriptor, remote address, port range), the exemption entry, and the hashes of the CA bundle and
-the probe. A mismatch usually does not fail the launch; it turns the network off for that launch
-(`network_unavailable`) and says why in plain text (the range is still held, see above). The one
+the probe. A mismatch does not break a launch that carries no approved hosts. A launch with approved hosts is refused
+before the program starts with `network_unavailable` (a changed CA bundle copy: `sandbox_network_ca_missing`)
+and says why in plain text (the range is still held, see above); `--net-off` starts `ww` without the hosts. The one
 exception is a recorded permit filter that exists but differs from its definition: it stays active
 in the system, so the launch is refused with `network_permit_changed` (next step: `ww sandbox
 remove`, then `ww sandbox setup --network`). The user binding is unchanged.
 
 ### A networked run
 
-The host starts the proxy only when the provisioning has the option **and** the policy yields at
-least one approved host (`net.proxy` grants). It then:
+The host starts the proxy only when the provisioning has the option **and** the effective allowlist yields at
+least one approved host (the user host list, the hosts of the process and the session policy; see
+[Network approvals](cli.md#network-approvals)). When approved hosts exist on a provisioning without the
+option, the run does not start: `network_unavailable` ("the sandbox was set up without the network option",
+fix: `ww sandbox remove`, then `ww sandbox setup --network`). With the option, it then:
 
 1. runs the **startup probe** once per host process and provisioning: the probe payload (the
    runner copy in the network tree, `--net-probe ...`) must find that external TCP, external UDP,
@@ -1583,8 +1588,11 @@ least one approved host (`net.proxy` grants). It then:
    see, and starts the probe proxy with all range ports reserved, so a foreign service on a range
    port fails the probe. (A listen test in which the host dials from an in-range source port is
    not needed: the sandbox cannot listen at all, so there is nothing to dial.) On any failure (or
-   if the probe cannot run) the run goes on without network (range still held) and shows `network_probe_failed` in
-   plain words; the verdict is remembered until the host restarts;
+   if the probe cannot run) the run does not start (range still held): it fails with `network_unavailable`
+   and says in plain words that the fence check failed or could not run. Only a real verdict (a parsed and
+   evaluated report) is remembered until the host restarts; a cancel, or a probe that could not run, is not
+   remembered and the next run checks again. A probe whose cleanup cannot be confirmed fails the run with
+   `cleanup_failed` and engages the cleanup gate (the range stays held);
 2. starts the N1 proxy on the first free port of the range, bound to loopback, with a fresh 256-bit
    token and the approved hosts, and reserves the other range ports so no other local process can
    take one the filters permit (if the range is busy, no proxy starts and the launch is refused as above);
@@ -1665,8 +1673,8 @@ Two things made git unusable inside an attached folder (live test of the schema 
   are checked against every allowed root on that form. Only then does it pass the ordinary
   spelling (`C:\...`) instead of `\\?\C:\...`, and only if that spelling resolves back to the
   same path. Otherwise the program and the working directory are refused with `path_denied`; for
-  the ceiling (which has no allowed-root check of its own) the run gets no network
-  (`network_unavailable`). A `\\?\` program
+  the ceiling (which has no allowed-root check of its own) a run with approved hosts
+  does not start (`network_unavailable`). A `\\?\` program
   path made `cmd.exe` set `COMSPEC` to that spelling, so every `cmd /c` pipe failed with "path not
   found", and programs that read their own module path saw it too. The program keeps the
   `\\?\` spelling only when the ordinary one would not fit `MAX_PATH` (the launch would fail
@@ -1690,10 +1698,11 @@ in the global namespace); that is a limit of the sandbox, not something these se
 refused host names are untrusted text from the sandboxed process: they are kept in memory
 (`runtime::network_notes`), referenced from the tool result by an opaque id only, sanitized and
 shown below the receipt on this machine, never in metrics, the model's result or a stored
-session. Approve a host with `ww sandbox net allow <host[:port]> [--project|--session]` (details
-in [cli.md](cli.md)). The approval boundary line and the doctor say "Network: only approved hosts
-through the local proxy (N hosts approved)"; the count is part of the approved sandbox
-description, so changing the approved hosts asks again.
+session. Approve a host for every project with `ww sandbox net allow --global <host[:port]>`, or for one
+process with `--net-allow <host[:port]>` (details in [cli.md](cli.md#network-approvals)). The approval
+boundary line and the doctor say "Network: only approved hosts through the local proxy (N hosts
+approved)"; the approved sandbox description also carries `hosts_digest`, a digest of the exact host set,
+so changing the approved hosts (not only their number) asks again.
 
 ### Removal
 
@@ -1701,8 +1710,11 @@ description, so changing the approved hosts asks again.
 foreign), deletes them with the blocks in one transaction and then removes only this package SID
 from the loopback exemption list. `--deprovision --dry-run` prints `network_permit_filters` and
 `loopback_exemption_present`; the report prints `network_permit_filters_removed` and
-`loopback_exemption_removed`. Approved hosts saved by `ww sandbox net allow` are ordinary access
-settings (see [cleanup](cleanup.md)) and are not removed with the sandbox.
+`loopback_exemption_removed`. The user host list saved by `ww sandbox net allow --global` (the `ww data`
+kind `network-hosts`, see [cleanup](cleanup.md#network-approvals)) is configuration of the user, not of the
+sandbox, and is not removed with it; without the network option the sandbox cannot serve it, so every
+process start that carries approved hosts fails with `network_unavailable` until the list is revoked or `ww`
+is started with `--net-off`.
 
 ### Risks that remain
 

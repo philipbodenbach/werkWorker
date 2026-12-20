@@ -2,7 +2,9 @@
 //! Host CLI maintenance, never exposed as an agent tool. Follows the `ww tmp` / `ww cache`
 //! pattern: an exact listed ID or an explicit selector, `--dry-run`, `--json`, symbolic
 //! links and junctions are never followed, and active data is protected.
-use crate::cli_cleanup::{self, item_id, measure_tree, remove_file_only, remove_tree};
+use crate::cli_cleanup::{
+    self, item_id, measure_tree, remove_file_only, remove_file_only_with, remove_tree,
+};
 use clap::{Args, Subcommand, ValueEnum};
 use fs2::FileExt;
 use serde::Serialize;
@@ -18,6 +20,7 @@ use werk_worker::{
     core::{fingerprint, now_ms},
     data_lifecycle::{ARTIFACT_RETENTION_MS, artifact_refs},
     native_host_config::{HostConfig, provisioned_workspace},
+    net_proxy::user_hosts::{self, LockFileOutcome, PurgeLock},
     sessions::{count_sessions_readonly, visit_sessions_readonly},
 };
 
@@ -56,10 +59,12 @@ pub struct PurgeArgs {
     /// Artifacts only: select just the expired ones.
     #[arg(long, conflicts_with = "orphaned")]
     pub expired: bool,
-    /// Connections and workspace access only: select just entries whose workspace is gone.
+    /// Connections, workspace access and network grants: select just entries whose workspace is
+    /// gone. `network-hosts`: the lock file that is left without a list, and temporary files.
     #[arg(long)]
     pub orphaned: bool,
-    /// Required to remove the settings (`config`, `access`, `host-config`, `observe-key`).
+    /// Required to remove the settings (`config`, `access`, `host-config`, `observe-key`) and
+    /// the user host list (`network-hosts`).
     #[arg(long)]
     pub include_config: bool,
     /// Show what would be removed without deleting anything.
@@ -82,8 +87,13 @@ pub enum DataKind {
     Connections,
     /// Saved workspace permissions.
     Access,
-    /// Hosts approved for the sandbox's local proxy (`ww sandbox net allow`).
+    /// Legacy per-folder host approvals of older versions (no longer read; the hosts for every
+    /// project are in the user host list, see `ww sandbox net list`).
     NetworkGrants,
+    /// The user host list (`network-hosts.json`: the hosts approved for every project), its lock
+    /// file and the temporary files of its writes. The list is configuration that carries
+    /// authority: removing it needs `--include-config`.
+    NetworkHosts,
     /// Leftover *.tmp files of failed settings saves; selected by name (`--kind stray`), also interrupted writes in the workspaces of stored sessions.
     Stray,
     /// Per-user browser runtime and bubblewrap.
@@ -120,13 +130,14 @@ pub enum DataKind {
 const REVIEW_HINT: &str = "Listed only; run `ww sandbox review` to see each finding's id, then `ww sandbox review --accept-id <id>` after you looked at it";
 
 impl DataKind {
-    const LISTED: [DataKind; 19] = [
+    const LISTED: [DataKind; 20] = [
         DataKind::Store,
         DataKind::Artifacts,
         DataKind::Config,
         DataKind::Connections,
         DataKind::Access,
         DataKind::NetworkGrants,
+        DataKind::NetworkHosts,
         DataKind::Stray,
         DataKind::Tools,
         DataKind::HostConfig,
@@ -142,7 +153,7 @@ impl DataKind {
         DataKind::Temp,
     ];
     /// Order matters: the store goes before the artifacts, settings last.
-    const PURGEABLE: [DataKind; 12] = [
+    const PURGEABLE: [DataKind; 13] = [
         DataKind::Store,
         DataKind::Artifacts,
         DataKind::Stray,
@@ -151,6 +162,7 @@ impl DataKind {
         DataKind::SandboxCargoCache,
         DataKind::FetchWork,
         DataKind::NetworkGrants,
+        DataKind::NetworkHosts,
         DataKind::Access,
         DataKind::Config,
         DataKind::HostConfig,
@@ -164,6 +176,7 @@ impl DataKind {
             DataKind::Connections => "connections",
             DataKind::Access => "access",
             DataKind::NetworkGrants => "network-grants",
+            DataKind::NetworkHosts => "network-hosts",
             DataKind::Stray => "stray",
             DataKind::Tools => "tools",
             DataKind::HostConfig => "host-config",
@@ -195,7 +208,10 @@ impl DataKind {
             DataKind::Connections => "ww data purge --kind connections --all (or --orphaned)",
             DataKind::Access => "ww data purge --kind access --all --include-config",
             DataKind::NetworkGrants => {
-                "ww sandbox net revoke <host>, or ww data purge --kind network-grants --all (or --orphaned)"
+                "ww data purge --kind network-grants --all (or --orphaned); these per-folder files are legacy and no longer read"
+            }
+            DataKind::NetworkHosts => {
+                "ww data purge --kind network-hosts --orphaned (the lock file of a deleted list and temporary files), or --all --include-config (also the list: every host approved for every project is withdrawn); one host: ww sandbox net revoke --global <host>"
             }
             DataKind::Stray => "ww data purge --kind stray --all",
             DataKind::Tools => "ww data purge --kind tools --all",
@@ -227,6 +243,35 @@ impl DataKind {
     }
 }
 
+/// The `werkworker` configuration folder (the folder of `config.json`) of this machine.
+pub(crate) fn default_config_dir() -> Option<PathBuf> {
+    crate::cli_setup::settings_path()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+}
+
+/// The folder of the saved per-folder files below the configuration folder: its anchored root
+/// and `workspace-access`. The one place that resolves it (`access` and
+/// [`legacy_network_grant_files`] use it).
+fn access_folder(config_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    anchored(config_dir).map(|(root, dir)| (root, dir.join("workspace-access")))
+}
+
+/// The files of older versions that held per-project network approvals (`net-v2-*.json`) in the
+/// folder `ww data list --kind network-grants` reads. They are no longer read by anything.
+/// Read-only; empty without a configuration folder or without such files.
+pub(crate) fn legacy_network_grant_files(config_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some((_, dir)) = config_dir.and_then(access_folder) else {
+        return Vec::new();
+    };
+    children(&dir)
+        .0
+        .into_iter()
+        .filter(|p| file_name_lower(p).ends_with(".json"))
+        .filter(|p| werk_worker::net_proxy::grants::is_legacy_file_name(&file_name_lower(p)))
+        .collect()
+}
+
 /// Where each kind of data lives. Built from the environment for real use; tests inject
 /// fixture directories instead.
 #[derive(Clone, Default)]
@@ -247,7 +292,17 @@ pub struct Locations {
     pub fetch_dir: Option<PathBuf>,
     /// Windows: `%USERPROFILE%\werkworker-workspace`, the workspace `ww sandbox setup` creates.
     pub default_workspace: Option<PathBuf>,
+    /// The user host list file (`network-hosts.json`), found the way `ww sandbox net` finds it
+    /// (`user_hosts::default_path()`); `None` without an absolute configuration folder.
+    pub network_hosts: Option<PathBuf>,
+    /// How long a purge of `network-hosts` waits for the list lock (default
+    /// [`NETWORK_HOSTS_LOCK_WAIT`]); tests shorten it.
+    pub network_hosts_wait: Option<std::time::Duration>,
 }
+
+/// How long `ww data purge --kind network-hosts` waits for the list lock before it reports the
+/// entries as in use.
+const NETWORK_HOSTS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Locations {
     pub fn from_env(store: Option<PathBuf>) -> Self {
@@ -270,9 +325,7 @@ impl Locations {
             });
         Self {
             store,
-            config_dir: crate::cli_setup::settings_path()
-                .ok()
-                .and_then(|path| path.parent().map(Path::to_path_buf)),
+            config_dir: default_config_dir(),
             tools: data_home.map(|home| home.join("werk-worker/tools")),
             packages: if cfg!(windows) {
                 std::env::var_os("LOCALAPPDATA")
@@ -291,6 +344,8 @@ impl Locations {
                         .map(|p| PathBuf::from(p).join("werkworker-workspace"))
                 })
                 .flatten(),
+            network_hosts: user_hosts::default_path(),
+            network_hosts_wait: None,
         }
     }
     /// macOS and Linux: `<state home>/werk-worker/sandbox-review`.
@@ -336,6 +391,28 @@ pub struct Item {
     root: PathBuf,
     #[serde(skip)]
     members: Vec<PathBuf>,
+}
+
+#[cfg(test)]
+impl Item {
+    /// An entry for tests of callers that render a purge report.
+    pub fn for_test(kind: DataKind, path: PathBuf) -> Self {
+        Item {
+            id: item_id(&path),
+            kind,
+            path,
+            files: 1,
+            bytes: 0,
+            size_complete: true,
+            last_change_ms: None,
+            last_change: None,
+            state: "present".into(),
+            detail: None,
+            protected: None,
+            root: PathBuf::new(),
+            members: Vec::new(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -493,6 +570,16 @@ fn is_werk_tmp_name(name: &str) -> bool {
     name.strip_prefix(".werk-")
         .and_then(|rest| rest.strip_suffix(".tmp"))
         .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// `network-hosts.json.<32 hex digits>.tmp`, the staging file of a write of the user host list
+/// (`trusted_file::temp_path`), for a lower-case file name. They belong to the kind
+/// `network-hosts`, not to `stray`.
+fn is_network_hosts_tmp_name(name: &str) -> bool {
+    name.strip_prefix(user_hosts::FILE_NAME)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Directory entries the leftover walk looks at in one workspace, and over all workspaces.
@@ -736,6 +823,7 @@ impl Collector<'_> {
             DataKind::Connections => self.connections(),
             DataKind::Access => self.access(DataKind::Access).await,
             DataKind::NetworkGrants => self.access(DataKind::NetworkGrants).await,
+            DataKind::NetworkHosts => self.network_hosts(),
             DataKind::Stray => self.stray(),
             DataKind::Tools => self.tools(),
             DataKind::LpacProfiles => self.lpac_profiles(),
@@ -1015,13 +1103,14 @@ impl Collector<'_> {
         report
     }
 
-    /// `access` lists the saved permissions (`v2-*.json`), `network-grants` the hosts approved
-    /// for the sandbox proxy (`net-v2-*.json`); both live in `workspace-access`.
+    /// `access` lists the saved permissions (`v2-*.json`); `network-grants` lists the legacy
+    /// per-folder host approvals of older versions (`net-v2-*.json`), which nothing reads any
+    /// more. Both live in `workspace-access`. The hosts approved for every project are the kind
+    /// `network-hosts`.
     async fn access(&mut self, kind: DataKind) -> KindReport {
-        let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(anchored) else {
+        let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(access_folder) else {
             return self.report(kind, None, vec![]);
         };
-        let dir = dir.join("workspace-access");
         let (paths, note) = children(&dir);
         let by_identity = self.facts().by_identity.clone();
         let mut entries = Vec::new();
@@ -1029,7 +1118,8 @@ impl Collector<'_> {
             .into_iter()
             .filter(|p| file_name_lower(p).ends_with(".json"))
             .filter(|p| {
-                file_name_lower(p).starts_with("net-v2-") == (kind == DataKind::NetworkGrants)
+                werk_worker::net_proxy::grants::is_legacy_file_name(&file_name_lower(p))
+                    == (kind == DataKind::NetworkGrants)
             })
         {
             let parsed = fs::read(&path)
@@ -1066,17 +1156,99 @@ impl Collector<'_> {
                 ),
             };
             if hosts > 0 {
-                // Approved network hosts are part of the access settings (`ww sandbox net`).
-                detail.push_str(&format!(
-                    " · {hosts} approved network host{}",
-                    if hosts == 1 { "" } else { "s" }
-                ));
+                // Neither is read: saved policies drop `net.proxy` entries on load, and the
+                // legacy files are ignored altogether. Say so, never "approved".
+                let plural = if hosts == 1 { "" } else { "s" };
+                if kind == DataKind::NetworkGrants {
+                    detail.push_str(&format!(" · names {hosts} host{plural}, not used"));
+                } else {
+                    let entries = if hosts == 1 { "entry" } else { "entries" };
+                    detail.push_str(&format!(" · holds {hosts} net.proxy {entries}, not read"));
+                }
             }
             entries.push(self.item(kind, &root, path, state, Some(detail)));
         }
         let mut report = self.report(kind, Some(dir), entries);
         report.note = note;
         report
+    }
+
+    /// The user host list, its lock file and the temporary files of its writes. The list and its
+    /// state are what `HostListView` reads (the one reader of `ww sandbox net list` and
+    /// `ww sandbox doctor`); nothing beyond that is shown of the file. The path is the one
+    /// `ww sandbox net` uses (`Locations::network_hosts`).
+    fn network_hosts(&self) -> KindReport {
+        use crate::cli_sandbox_net::{HostListState, HostListView};
+        let kind = DataKind::NetworkHosts;
+        let Some(list_path) = self.loc.network_hosts.clone() else {
+            let mut report = self.report(kind, None, vec![]);
+            report.note = Some(format!(
+                "The user host list has no place: no absolute configuration folder was found. {}",
+                crate::cli_sandbox_net::NO_ROOT
+            ));
+            return report;
+        };
+        let Some((root, list)) = anchored(&list_path) else {
+            // The folder does not exist, so nothing is stored.
+            return self.report(kind, Some(list_path), vec![]);
+        };
+        let lock = user_hosts::lock_path(&list);
+        let list_exists = fs::symlink_metadata(&list).is_ok();
+        let mut entries = Vec::new();
+        if list_exists {
+            // Read through the configured path, exactly as `ww sandbox net list` and `ww run`
+            // do: `anchored` canonicalizes the folder, which would hide a link in it (on
+            // Windows a junction makes the list untrusted for every other reader).
+            let shown = match HostListView::read(Some(list_path.clone())).state {
+                HostListState::Loaded(hosts) => Some((
+                    "present",
+                    format!(
+                        "loaded with {} host{}",
+                        hosts.len(),
+                        if hosts.len() == 1 { "" } else { "s" }
+                    ),
+                )),
+                HostListState::Untrusted(reason) => {
+                    Some(("untrusted", format!("untrusted: {reason}")))
+                }
+                // The reason of an invalid list can quote its entries (host names, serde text),
+                // and this listing never shows host names or file content: it names the state
+                // and where the reason is. The untrusted reason (link, owner, mode) holds none.
+                HostListState::Invalid(_) => Some((
+                    "invalid",
+                    "invalid: it cannot be used as written; `ww sandbox net list` shows the reason"
+                        .to_string(),
+                )),
+                HostListState::Missing | HostListState::Unavailable => None,
+            };
+            if let Some((state, detail)) = shown {
+                entries.push(self.item(kind, &root, list.clone(), state, Some(detail)));
+            }
+        }
+        if fs::symlink_metadata(&lock).is_ok() {
+            let (state, detail) = if list_exists {
+                ("present", "the lock file of the host list")
+            } else {
+                (
+                    "orphaned",
+                    "no host list; a lock file left by the last revoke or an interrupted write",
+                )
+            };
+            entries.push(self.item(kind, &root, lock, state, Some(detail.into())));
+        }
+        for path in children(&root).0 {
+            let plain_file = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+            if plain_file && is_network_hosts_tmp_name(&file_name_lower(&path)) {
+                entries.push(self.item(
+                    kind,
+                    &root,
+                    path,
+                    "stray",
+                    Some("left behind by a write of the host list that did not finish".into()),
+                ));
+            }
+        }
+        self.report(kind, Some(list), entries)
     }
 
     fn stray(&mut self) -> KindReport {
@@ -1090,7 +1262,9 @@ impl Collector<'_> {
             dir.join("workspace-access"),
         ] {
             for path in children(&folder).0 {
+                // The temporary files of the user host list are listed under `network-hosts`.
                 let is_tmp = file_name_lower(&path).ends_with(".tmp")
+                    && !is_network_hosts_tmp_name(&file_name_lower(&path))
                     && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
                 if !is_tmp {
                     continue;
@@ -2102,6 +2276,41 @@ pub struct Outcome {
     pub action: String,
 }
 
+/// What happened to one purge entry: the label an [`Outcome::action`] starts with. The labels
+/// are written only by this module; callers decide on this value, never on the reason text
+/// that follows the label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    Removed,
+    WouldRemove,
+    Kept,
+    Protected,
+    Failed,
+}
+
+impl Outcome {
+    /// The label of [`Outcome::action`] (`removed`, `would remove`, `kept: ...`,
+    /// `protected: ...`, `failed: ...`).
+    pub fn disposition(&self) -> Disposition {
+        let label = self.action.split(':').next().unwrap_or_default();
+        match label {
+            "removed" => Disposition::Removed,
+            "would remove" => Disposition::WouldRemove,
+            "kept" => Disposition::Kept,
+            "failed" => Disposition::Failed,
+            // An entry that was not decided (an empty action) is not removed either.
+            _ => Disposition::Protected,
+        }
+    }
+
+    /// The reason after the label of [`Outcome::action`]; empty for `removed` and `would remove`.
+    pub fn reason(&self) -> &str {
+        self.action
+            .split_once(": ")
+            .map_or("", |(_, reason)| reason)
+    }
+}
+
 #[derive(Default, Serialize)]
 pub struct PurgeReport {
     pub dry_run: bool,
@@ -2110,6 +2319,18 @@ pub struct PurgeReport {
     pub removed: Vec<PathBuf>,
     pub skipped: Vec<String>,
     pub errors: Vec<String>,
+    /// The kinds a line of `skipped` is about (not part of the JSON): `ww uninstall` decides on
+    /// it, not on the text of the lines.
+    #[serde(skip)]
+    pub skipped_kinds: Vec<DataKind>,
+}
+
+impl PurgeReport {
+    /// A kind that was skipped, with the line that says why.
+    fn skip(&mut self, kind: DataKind, line: String) {
+        self.skipped.push(line);
+        self.skipped_kinds.push(kind);
+    }
 }
 
 pub struct Selector {
@@ -2168,12 +2389,15 @@ pub async fn run_purge(
     if selector.orphaned
         && !matches!(
             kind,
-            DataKind::Connections | DataKind::Access | DataKind::NetworkGrants
+            DataKind::Connections
+                | DataKind::Access
+                | DataKind::NetworkGrants
+                | DataKind::NetworkHosts
         )
     {
         return Err(WorkerError::new(
             "invalid_arguments",
-            "--orphaned applies only to --kind connections, access or network-grants",
+            "--orphaned applies only to --kind connections, access, network-grants or network-hosts",
         ));
     }
     let mut report = PurgeReport {
@@ -2182,12 +2406,21 @@ pub async fn run_purge(
     };
     let mut selected_kinds = Vec::new();
     for kind_item in kinds {
-        if kind_item.needs_include_config() && !include_config {
+        // The host list is settings that carry authority; `--all` on its own kind is refused
+        // without the confirmation like the other settings. Under `--kind all`, and for an
+        // exact ID or `--orphaned`, the kind goes on and only the list itself is held back
+        // (`purge_network_hosts`).
+        let list_is_selected_whole =
+            kind_item == DataKind::NetworkHosts && kind != DataKind::All && selector.all;
+        if (kind_item.needs_include_config() || list_is_selected_whole) && !include_config {
             if kind == DataKind::All {
-                report.skipped.push(format!(
-                    "{}: settings are kept without --include-config",
-                    kind_item.name()
-                ));
+                report.skip(
+                    kind_item,
+                    format!(
+                        "{}: settings are kept without --include-config",
+                        kind_item.name()
+                    ),
+                );
                 continue;
             }
             return Err(WorkerError::new(
@@ -2208,9 +2441,10 @@ pub async fn run_purge(
         match acquire_sandbox_lock(loc) {
             Ok(lock) => lock,
             Err(error) if kind == DataKind::All => {
-                report
-                    .skipped
-                    .push(format!("sandbox-cargo-cache: {}", error.message));
+                report.skip(
+                    DataKind::SandboxCargoCache,
+                    format!("sandbox-cargo-cache: {}", error.message),
+                );
                 selected_kinds
                     .retain(|k| !matches!(k, DataKind::SandboxCargoCache | DataKind::FetchWork));
                 None
@@ -2237,6 +2471,17 @@ pub async fn run_purge(
     let mut found = false;
     for &kind_item in &selected_kinds {
         let listing = collector.collect(kind_item).await;
+        if kind_item == DataKind::NetworkHosts {
+            let every_kind = kind == DataKind::All;
+            found |= purge_network_hosts(
+                loc,
+                listing.entries,
+                selector,
+                (include_config, dry_run, every_kind),
+                &mut report,
+            )?;
+            continue;
+        }
         for item in listing.entries {
             let wanted = if let Some(id) = &selector.id {
                 *id == item.id
@@ -2275,6 +2520,188 @@ pub async fn run_purge(
     Ok(report)
 }
 
+/// Which file of the kind `network-hosts` an entry is, by its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostsPart {
+    List,
+    Lock,
+    Temp,
+}
+
+fn hosts_part(item: &Item) -> HostsPart {
+    match file_name_lower(&item.path).as_str() {
+        user_hosts::FILE_NAME => HostsPart::List,
+        user_hosts::LOCK_NAME => HostsPart::Lock,
+        _ => HostsPart::Temp,
+    }
+}
+
+/// Records that the entries of `network-hosts` could not be removed because the list is in use
+/// or its lock cannot be taken: nothing was deleted. An error of its own command; under
+/// `--kind all` only a skipped line, like the other kinds that are busy.
+fn note_hosts_blocked(report: &mut PurgeReport, every_kind: bool, why: &str) {
+    let line = format!("network-hosts: {why}");
+    if every_kind {
+        report.skip(DataKind::NetworkHosts, line);
+    } else {
+        report.errors.push(line);
+    }
+}
+
+/// `ww data purge --kind network-hosts` (design 3.7). The selection is the same as for the
+/// other kinds, with two differences:
+///
+/// - the list file carries authority: it is deleted only with `--include-config` (an error for
+///   `--kind network-hosts`, a skipped line under `--kind all`). `--orphaned` selects the lock
+///   file of a list that does not exist and the temporary files, and needs no confirmation;
+/// - everything is deleted under the list lock, taken first with a short timeout. A lock that
+///   stays held means nothing is deleted and every entry is reported as in use
+///   (`network_hosts_lock_timeout`). The lock file is deleted last, and only when no list is
+///   left (`PurgeLock::finish`: on Unix unlinked under the lock, on Windows closed first).
+///
+/// The dry run takes no lock and lists exactly what the real purge would remove. Returns
+/// whether any entry was selected.
+fn purge_network_hosts(
+    loc: &Locations,
+    entries: Vec<Item>,
+    selector: &Selector,
+    (include_config, dry_run, every_kind): (bool, bool, bool),
+    report: &mut PurgeReport,
+) -> Result<bool> {
+    let mut wanted: Vec<Item> = entries
+        .into_iter()
+        .filter(|item| {
+            if let Some(id) = &selector.id {
+                *id == item.id
+            } else if selector.orphaned {
+                matches!(item.state.as_str(), "orphaned" | "stray")
+            } else {
+                selector.all
+            }
+        })
+        .collect();
+    let found = !wanted.is_empty();
+    if let Some(position) = wanted.iter().position(|i| hosts_part(i) == HostsPart::List)
+        && !include_config
+    {
+        if !every_kind {
+            return Err(WorkerError::new(
+                "data_include_config",
+                format!(
+                    "Removing {} deletes saved settings; add --include-config to confirm",
+                    DataKind::NetworkHosts.name()
+                ),
+            ));
+        }
+        wanted.remove(position);
+        report.skip(
+            DataKind::NetworkHosts,
+            "network-hosts: the host list is kept without --include-config".to_owned(),
+        );
+    }
+    let Some(list_path) = loc.network_hosts.clone().filter(|_| !wanted.is_empty()) else {
+        return Ok(found);
+    };
+    let removable = |item: &Item| item.protected.is_none();
+    let mut actions: Vec<String> = wanted
+        .iter()
+        .map(|item| {
+            item.protected
+                .as_ref()
+                .map_or_else(String::new, |why| format!("protected: {why}"))
+        })
+        .collect();
+    if dry_run {
+        let list_goes = wanted
+            .iter()
+            .any(|i| hosts_part(i) == HostsPart::List && removable(i));
+        let list_stays = fs::symlink_metadata(&list_path).is_ok() && !list_goes;
+        for (item, action) in wanted.iter().zip(actions.iter_mut()) {
+            if removable(item) {
+                *action = if hosts_part(item) == HostsPart::Lock && list_stays {
+                    format!("kept: {}", user_hosts::KEPT_WITH_LIST)
+                } else {
+                    "would remove".into()
+                };
+            }
+        }
+    } else if wanted.iter().any(removable) {
+        let lock_file = user_hosts::lock_path(&list_path);
+        let lock_existed = fs::symlink_metadata(&lock_file).is_ok();
+        let wait = loc.network_hosts_wait.unwrap_or(NETWORK_HOSTS_LOCK_WAIT);
+        match PurgeLock::acquire(&list_path, wait) {
+            Err(error) => {
+                let why = if error.code == "network_hosts_lock_timeout" {
+                    format!(
+                        "in use: another process is changing the host list ({}); nothing was removed",
+                        error.code
+                    )
+                } else {
+                    format!(
+                        "the host list lock cannot be taken ({}: {}); nothing was removed",
+                        error.code, error.message
+                    )
+                };
+                for (item, action) in wanted.iter_mut().zip(actions.iter_mut()) {
+                    if removable(item) {
+                        item.protected = Some(why.clone());
+                        *action = format!("protected: {why}");
+                    }
+                }
+                note_hosts_blocked(report, every_kind, &why);
+            }
+            Ok(lock) => {
+                let mut lock_index = None;
+                for (index, (item, action)) in wanted.iter_mut().zip(actions.iter_mut()).enumerate()
+                {
+                    if !removable(item) {
+                        continue;
+                    }
+                    if hosts_part(item) == HostsPart::Lock {
+                        lock_index = Some(index);
+                    } else {
+                        *action = purge_item(item, false, report);
+                    }
+                }
+                // A lock file this purge had to create to take the lock goes again when no
+                // list is left; a selected one goes under the same rule.
+                let finished = lock.finish(lock_index.is_some() || !lock_existed);
+                if let Some(index) = lock_index {
+                    let item = &mut wanted[index];
+                    match finished {
+                        Ok(LockFileOutcome::Removed) => {
+                            report.removed.extend(item.members.iter().cloned());
+                            actions[index] = "removed".into();
+                        }
+                        Ok(LockFileOutcome::Kept(reason)) => {
+                            actions[index] = format!("kept: {reason}");
+                        }
+                        Ok(LockFileOutcome::InUse) => {
+                            let why = "in use: another process opened the lock file while it was released; it was left".to_owned();
+                            item.protected = Some(why.clone());
+                            actions[index] = format!("protected: {why}");
+                            note_hosts_blocked(report, every_kind, &why);
+                        }
+                        Err(error) => {
+                            let message = format!("{}: {}", item.path.display(), error.message);
+                            item.protected = Some(message.clone());
+                            report.errors.push(message.clone());
+                            actions[index] = format!("failed: {message}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (item, action) in wanted.into_iter().zip(actions) {
+        if item.protected.is_none() && !action.starts_with("kept:") {
+            report.eligible_bytes = report.eligible_bytes.saturating_add(item.bytes);
+        }
+        report.entries.push(Outcome { item, action });
+    }
+    Ok(found)
+}
+
 fn purge_item(item: &mut Item, dry_run: bool, report: &mut PurgeReport) -> String {
     if let Some(reason) = &item.protected {
         return format!("protected: {reason}");
@@ -2286,6 +2713,10 @@ fn purge_item(item: &mut Item, dry_run: bool, report: &mut PurgeReport) -> Strin
     for member in item.members.clone() {
         let removed = if item.kind == DataKind::SandboxWorkspace {
             remove_empty_workspace(&member)
+        } else if item.kind == DataKind::NetworkHosts {
+            // Only ever a file, with the Windows retry of the last revoke (a scanner may hold
+            // the list for a moment), after the same link and owner checks.
+            remove_file_only_with(&item.root, &member, user_hosts::remove_file_retrying)
         } else if item.kind == DataKind::Stray {
             // Only ever a file: a listed leftover that is a folder now is not ours to delete.
             remove_file_only(&item.root, &member)
@@ -2394,6 +2825,15 @@ fn tidy_empty_dirs(loc: &Locations, kind: DataKind) {
                 }
             }
         }
+        DataKind::NetworkHosts => {
+            // The list folder is the `werkworker` folder: tidied once nothing else is in it.
+            if let Some(dir) = named(
+                loc.network_hosts.as_deref().and_then(Path::parent),
+                "werkworker",
+            ) {
+                remove_if_empty(&dir);
+            }
+        }
         DataKind::Connections
         | DataKind::Access
         | DataKind::NetworkGrants
@@ -2470,8 +2910,9 @@ pub async fn run(command: &DataCommand, store: Option<PathBuf>) -> Result<()> {
     }
 }
 
-/// Number of `net.proxy` grants in a saved access file (the project's `grants` of
-/// `ww sandbox net allow` or the grants inside a saved policy).
+/// Number of `net.proxy` entries in a saved file of `workspace-access`: the `grants` of a legacy
+/// per-folder file (`net-v2-*.json`) or the grants inside a saved policy. Nothing reads them
+/// any more; the listing only reports that they are there.
 fn net_hosts(file: &serde_json::Value) -> usize {
     let count = |list: &serde_json::Value| {
         list.as_array().map_or(0, |items| {
@@ -2665,7 +3106,7 @@ mod tests {
                 .detail
                 .as_deref()
                 .unwrap()
-                .contains("2 approved network hosts"),
+                .ends_with("· names 2 hosts, not used"),
             "{:?}",
             entry.detail
         );
@@ -3294,5 +3735,855 @@ mod tests {
         let mut budget = 1_000;
         let (_, cut) = werk_tmp_leftovers(&ws, &mut budget, 5);
         assert!(!cut);
+    }
+
+    /// The user host list, its lock file and the temporary files of its writes (task 5, M-5).
+    /// Every list is created through `user_hosts::add`, so the folders and files are private
+    /// (Unix modes, protected ACLs on Windows) and pass the trust check on every platform.
+    mod network_hosts {
+        use super::*;
+        use std::time::Duration;
+        use werk_worker::net_proxy::{allowlist::grant_for, user_hosts};
+
+        const TMP_NAME: &str = "network-hosts.json.0123456789abcdef0123456789abcdef.tmp";
+
+        struct Fx {
+            _dir: tempfile::TempDir,
+            folder: PathBuf,
+            list: PathBuf,
+            loc: Locations,
+        }
+
+        fn fx() -> Fx {
+            let dir = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            let folder = base.join("cfg/werkworker");
+            let list = folder.join(user_hosts::FILE_NAME);
+            let loc = Locations {
+                config_dir: Some(folder.clone()),
+                network_hosts: Some(list.clone()),
+                network_hosts_wait: Some(Duration::from_millis(300)),
+                ..Default::default()
+            };
+            Fx {
+                _dir: dir,
+                folder,
+                list,
+                loc,
+            }
+        }
+
+        impl Fx {
+            fn add(&self, hosts: &[&str]) {
+                let grants: Vec<_> = hosts
+                    .iter()
+                    .map(|h| {
+                        let mut grant = grant_for(h);
+                        grant.preapproved = true;
+                        grant
+                    })
+                    .collect();
+                user_hosts::add(&self.list, &grants).unwrap();
+            }
+            fn lock(&self) -> PathBuf {
+                user_hosts::lock_path(&self.list)
+            }
+            fn tmp(&self) -> PathBuf {
+                self.folder.join(TMP_NAME)
+            }
+            async fn kind(&self) -> KindReport {
+                collect_all(&self.loc, Some(DataKind::NetworkHosts))
+                    .await
+                    .into_iter()
+                    .next()
+                    .unwrap()
+            }
+            async fn purge(
+                &self,
+                kind: DataKind,
+                selector: &Selector,
+                include_config: bool,
+                dry_run: bool,
+            ) -> Result<PurgeReport> {
+                run_purge(&self.loc, kind, selector, include_config, dry_run).await
+            }
+        }
+
+        fn all() -> Selector {
+            Selector {
+                id: None,
+                all: true,
+                expired: false,
+                orphaned: false,
+            }
+        }
+
+        fn orphaned() -> Selector {
+            Selector {
+                id: None,
+                all: false,
+                expired: false,
+                orphaned: true,
+            }
+        }
+
+        fn by_name<'a>(report: &'a KindReport, name: &str) -> &'a Item {
+            report
+                .entries
+                .iter()
+                .find(|e| e.path.file_name().is_some_and(|n| n == name))
+                .unwrap_or_else(|| panic!("{name} is not listed"))
+        }
+
+        #[test]
+        fn the_kind_has_its_own_name_and_stays_apart_from_the_legacy_files() {
+            assert_eq!(DataKind::NetworkHosts.name(), "network-hosts");
+            assert_eq!(DataKind::NetworkGrants.name(), "network-grants");
+            assert!(DataKind::LISTED.contains(&DataKind::NetworkHosts));
+            assert!(DataKind::PURGEABLE.contains(&DataKind::NetworkHosts));
+            let hint = DataKind::NetworkHosts.remove_with();
+            assert!(
+                hint.contains("--kind network-hosts --orphaned")
+                    && hint.contains("--all --include-config"),
+                "{hint}"
+            );
+            assert!(
+                !DataKind::NetworkGrants
+                    .remove_with()
+                    .contains("network-hosts")
+            );
+        }
+
+        #[tokio::test]
+        async fn the_list_its_lock_and_its_temporary_files_are_listed() {
+            let fx = fx();
+            fx.add(&["github.com", "pypi.org"]);
+            fs::write(fx.tmp(), "token-abc-secret").unwrap();
+            let report = fx.kind().await;
+            assert_eq!(report.kind, DataKind::NetworkHosts);
+            assert_eq!(report.items, 3, "{:?}", report.entries.len());
+            assert_eq!(report.path.as_deref(), Some(fx.list.as_path()));
+            let list = by_name(&report, user_hosts::FILE_NAME);
+            assert_eq!(list.state, "present");
+            assert_eq!(list.detail.as_deref(), Some("loaded with 2 hosts"));
+            assert!(list.protected.is_none());
+            let lock = by_name(&report, user_hosts::LOCK_NAME);
+            assert_eq!(
+                lock.state, "present",
+                "a list exists, so the lock is in use"
+            );
+            let tmp = by_name(&report, TMP_NAME);
+            assert_eq!(tmp.state, "stray");
+            // Never more than the state and the counts: no host name, no file content.
+            let text = serde_json::to_string(&report).unwrap();
+            assert!(!text.contains("token-abc-secret"), "{text}");
+            assert!(!text.contains("github.com"), "{text}");
+            assert!(text.contains("network-hosts"), "{text}");
+            // One host reads as singular.
+            fs::remove_file(fx.tmp()).unwrap();
+            assert!(user_hosts::remove(&fx.list, "pypi.org").unwrap());
+            let one = fx.kind().await;
+            assert_eq!(
+                by_name(&one, user_hosts::FILE_NAME).detail.as_deref(),
+                Some("loaded with 1 host")
+            );
+        }
+
+        #[tokio::test]
+        async fn the_legacy_kind_and_the_stray_kind_never_list_them() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            fs::write(fx.tmp(), "x").unwrap();
+            // A settings leftover stays a stray one.
+            fs::write(fx.folder.join("config.json.1.tmp"), "x").unwrap();
+            let reports = collect_all(&fx.loc, None).await;
+            let report = |kind: DataKind| reports.iter().find(|r| r.kind == kind).unwrap();
+            assert_eq!(report(DataKind::NetworkGrants).items, 0);
+            assert_eq!(report(DataKind::Access).items, 0);
+            let stray = collect_all(&fx.loc, Some(DataKind::Stray)).await;
+            let names: Vec<_> = stray[0]
+                .entries
+                .iter()
+                .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["config.json.1.tmp"], "listed twice: {names:?}");
+            assert_eq!(report(DataKind::NetworkHosts).items, 3);
+        }
+
+        #[tokio::test]
+        async fn a_lock_without_a_list_is_orphaned() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            assert!(user_hosts::remove(&fx.list, "github.com").unwrap());
+            let report = fx.kind().await;
+            assert_eq!(report.items, 1);
+            assert_eq!(report.state, "orphaned");
+            let lock = by_name(&report, user_hosts::LOCK_NAME);
+            assert_eq!(lock.state, "orphaned");
+            assert!(
+                lock.detail.as_deref().unwrap().contains("no host list"),
+                "{:?}",
+                lock.detail
+            );
+        }
+
+        #[tokio::test]
+        async fn nothing_stored_is_absent() {
+            let fx = fx();
+            let report = fx.kind().await;
+            assert_eq!((report.items, report.state.as_str()), (0, "absent"));
+            // The folder does not even exist; the listing creates nothing.
+            assert!(!fx.folder.exists());
+        }
+
+        #[tokio::test]
+        async fn without_a_configuration_folder_the_kind_says_so() {
+            let loc = Locations::default();
+            let report = collect_all(&loc, Some(DataKind::NetworkHosts))
+                .await
+                .remove(0);
+            assert_eq!(report.items, 0);
+            assert!(report.path.is_none());
+            let note = report.note.as_deref().unwrap();
+            assert!(note.contains("no absolute configuration folder"), "{note}");
+            // Purging it has nothing to remove and fails nothing.
+            let purged = run_purge(&loc, DataKind::NetworkHosts, &orphaned(), false, false)
+                .await
+                .unwrap();
+            assert!(purged.entries.is_empty() && purged.errors.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_invalid_list_is_listed_with_its_reason_and_never_rewritten() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            let bad = br#"{"version": 9, "grants": [], "token": "secret-x"}"#;
+            fs::write(&fx.list, bad).unwrap();
+            let report = fx.kind().await;
+            let list = by_name(&report, user_hosts::FILE_NAME);
+            assert_eq!(list.state, "invalid");
+            let detail = list.detail.as_deref().unwrap();
+            // The state and where to read the reason; the reason itself can quote entries.
+            assert!(detail.contains("ww sandbox net list"), "{detail}");
+            assert!(!serde_json::to_string(&report).unwrap().contains("secret-x"));
+            assert!(!detail.contains("version 9"), "{detail}");
+            assert_eq!(
+                fs::read(&fx.list).unwrap(),
+                bad,
+                "listing never rewrites it"
+            );
+            assert_eq!(report.state, "1 invalid", "the lock file is listed too");
+        }
+
+        /// F5: a list with a host-like entry that is not an exact host (the reason of the list
+        /// reader quotes it) never reaches the listing, in text or in JSON.
+        #[tokio::test]
+        async fn an_invalid_list_never_shows_its_entries_in_the_listing() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            let bad = br#"{"version":1,"grants":[{"tool":"net.proxy","version":"1","resource":"https://evil.example","arguments_hash":null,"expires_at_ms":null,"preapproved":true}]}"#;
+            fs::write(&fx.list, bad).unwrap();
+            // The reader itself does quote it (this is what the listing must not print).
+            let reader_reason =
+                match crate::cli_sandbox_net::HostListView::read(Some(fx.list.clone())).state {
+                    crate::cli_sandbox_net::HostListState::Invalid(reason) => reason,
+                    other => panic!("unexpected state {other:?}"),
+                };
+            assert!(reader_reason.contains("evil.example"), "{reader_reason}");
+            let report = fx.kind().await;
+            let list = by_name(&report, user_hosts::FILE_NAME);
+            assert_eq!(list.state, "invalid");
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains("evil.example"), "{json}");
+            // The text listing prints the state, the path, the detail and the note only.
+            for entry in &report.entries {
+                let detail = entry.detail.as_deref().unwrap_or("");
+                assert!(!detail.contains("evil.example"), "{detail}");
+            }
+            let note = report.note.as_deref().unwrap_or("");
+            assert!(!note.contains("evil.example"), "{note}");
+            assert_eq!(
+                fs::read(&fx.list).unwrap(),
+                bad,
+                "listing never rewrites it"
+            );
+            assert_eq!(report.state, "1 invalid", "the lock file is listed too");
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_untrusted_list_is_listed_as_untrusted() {
+            use std::os::unix::fs::PermissionsExt;
+            let fx = fx();
+            fx.add(&["github.com"]);
+            fs::set_permissions(&fx.list, fs::Permissions::from_mode(0o666)).unwrap();
+            let report = fx.kind().await;
+            let list = by_name(&report, user_hosts::FILE_NAME);
+            assert_eq!(list.state, "untrusted");
+            assert!(
+                list.detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("network-hosts.json")
+            );
+        }
+
+        #[tokio::test]
+        async fn the_dry_run_lists_exactly_what_the_real_purge_removes_and_removes_nothing() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            fs::write(fx.tmp(), "x").unwrap();
+            let dry = fx
+                .purge(DataKind::NetworkHosts, &all(), true, true)
+                .await
+                .unwrap();
+            assert!(dry.dry_run && dry.removed.is_empty() && dry.errors.is_empty());
+            assert!(fx.list.exists() && fx.lock().exists() && fx.tmp().exists());
+            let actions: Vec<(String, String)> = dry
+                .entries
+                .iter()
+                .map(|o| {
+                    (
+                        o.item
+                            .path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                        o.action.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(actions.len(), 3, "{actions:?}");
+            assert!(
+                actions.iter().all(|(_, a)| a == "would remove"),
+                "{actions:?}"
+            );
+            let real = fx
+                .purge(DataKind::NetworkHosts, &all(), true, false)
+                .await
+                .unwrap();
+            assert!(real.errors.is_empty(), "{:?}", real.errors);
+            let mut removed: Vec<String> = real
+                .removed
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            let mut planned: Vec<String> = actions.into_iter().map(|(n, _)| n).collect();
+            removed.sort();
+            planned.sort();
+            assert_eq!(removed, planned, "the dry run named what the purge removed");
+            assert!(!fx.list.exists() && !fx.lock().exists() && !fx.tmp().exists());
+            // The folder this tool created is tidied once it is empty.
+            assert!(!fx.folder.exists());
+        }
+
+        #[tokio::test]
+        async fn the_dry_run_keeps_the_lock_of_a_list_that_stays() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            // `--all` without `--include-config` is refused (the same error as `access`).
+            let error = fx
+                .purge(DataKind::NetworkHosts, &all(), false, true)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "data_include_config");
+            assert!(error.message.contains("network-hosts"), "{}", error.message);
+            assert!(
+                error.message.contains("--include-config"),
+                "{}",
+                error.message
+            );
+            // `--orphaned` needs no confirmation and keeps the lock of a list that exists.
+            let dry = fx
+                .purge(DataKind::NetworkHosts, &orphaned(), false, true)
+                .await
+                .unwrap();
+            assert!(
+                dry.entries.is_empty(),
+                "no orphan, no stray file: {:?}",
+                dry.entries.len()
+            );
+            assert!(fx.list.exists() && fx.lock().exists());
+        }
+
+        #[tokio::test]
+        async fn the_list_needs_include_config_and_kind_all_keeps_it() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            fs::write(fx.tmp(), "x").unwrap();
+            let error = fx
+                .purge(DataKind::NetworkHosts, &all(), false, false)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "data_include_config");
+            assert!(fx.list.exists() && fx.tmp().exists(), "nothing was deleted");
+            // `--kind all --all`: the list and its lock stay, the stray file goes, and it is said.
+            let report = fx.purge(DataKind::All, &all(), false, false).await.unwrap();
+            assert!(fx.list.exists() && fx.lock().exists());
+            assert!(!fx.tmp().exists());
+            assert!(
+                report
+                    .skipped
+                    .iter()
+                    .any(|s| s.starts_with("network-hosts:") && s.contains("--include-config")),
+                "{:?}",
+                report.skipped
+            );
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(user_hosts::load(&fx.list).grants().len(), 1);
+            // With the confirmation `--kind all --all` removes everything.
+            let report = fx.purge(DataKind::All, &all(), true, false).await.unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert!(!fx.list.exists() && !fx.lock().exists());
+        }
+
+        #[tokio::test]
+        async fn orphaned_removes_the_lock_without_a_list_and_the_temporary_files() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            assert!(user_hosts::remove(&fx.list, "github.com").unwrap());
+            fs::write(fx.tmp(), "x").unwrap();
+            let dry = fx
+                .purge(DataKind::NetworkHosts, &orphaned(), false, true)
+                .await
+                .unwrap();
+            assert_eq!(dry.entries.len(), 2);
+            assert!(fx.lock().exists() && fx.tmp().exists());
+            let real = fx
+                .purge(DataKind::NetworkHosts, &orphaned(), false, false)
+                .await
+                .unwrap();
+            assert!(real.errors.is_empty(), "{:?}", real.errors);
+            assert!(!fx.lock().exists() && !fx.tmp().exists());
+            // A second run finds nothing.
+            let again = fx
+                .purge(DataKind::NetworkHosts, &orphaned(), false, false)
+                .await
+                .unwrap();
+            assert!(again.entries.is_empty());
+        }
+
+        #[tokio::test]
+        async fn orphaned_never_touches_a_list_or_the_lock_of_a_list() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            fs::write(fx.tmp(), "x").unwrap();
+            let real = fx
+                .purge(DataKind::NetworkHosts, &orphaned(), false, false)
+                .await
+                .unwrap();
+            assert!(real.errors.is_empty(), "{:?}", real.errors);
+            assert!(fx.list.exists() && fx.lock().exists());
+            assert!(!fx.tmp().exists());
+            assert_eq!(user_hosts::load(&fx.list).grants().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_id_selects_one_entry_and_the_list_still_needs_the_confirmation() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            fs::write(fx.tmp(), "x").unwrap();
+            let report = fx.kind().await;
+            let id_of = |name: &str| by_name(&report, name).id.clone();
+            let select = |id: String| Selector {
+                id: Some(id),
+                all: false,
+                expired: false,
+                orphaned: false,
+            };
+            let error = fx
+                .purge(
+                    DataKind::NetworkHosts,
+                    &select(id_of(user_hosts::FILE_NAME)),
+                    false,
+                    false,
+                )
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "data_include_config");
+            assert!(fx.list.exists());
+            fx.purge(
+                DataKind::NetworkHosts,
+                &select(id_of(TMP_NAME)),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(!fx.tmp().exists() && fx.list.exists());
+            // The lock of a list that exists is selectable but stays.
+            let kept = fx
+                .purge(
+                    DataKind::NetworkHosts,
+                    &select(id_of(user_hosts::LOCK_NAME)),
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(fx.lock().exists(), "{:?}", kept.entries.len());
+            assert!(
+                kept.entries[0].action.starts_with("kept:"),
+                "{}",
+                kept.entries[0].action
+            );
+            // And with the confirmation the list goes, then its lock.
+            fx.purge(
+                DataKind::NetworkHosts,
+                &select(id_of(user_hosts::FILE_NAME)),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !fx.list.exists() && fx.lock().exists(),
+                "the lock is deleted only when asked"
+            );
+        }
+
+        /// The purge takes the list lock first: while another process holds it, nothing is
+        /// deleted and every entry is reported as in use (`network_hosts_lock_timeout`).
+        #[tokio::test]
+        async fn a_held_lock_means_nothing_is_deleted_and_the_entries_are_in_use() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            fs::write(fx.tmp(), "x").unwrap();
+            let held = user_hosts::PurgeLock::acquire(&fx.list, Duration::from_secs(1)).unwrap();
+            let report = fx
+                .purge(DataKind::NetworkHosts, &all(), true, false)
+                .await
+                .unwrap();
+            assert!(report.removed.is_empty());
+            assert_eq!(report.entries.len(), 3);
+            for outcome in &report.entries {
+                assert!(
+                    outcome.action.starts_with("protected: in use"),
+                    "{}",
+                    outcome.action
+                );
+                assert!(outcome.action.contains("network_hosts_lock_timeout"));
+                assert!(outcome.item.protected.is_some());
+            }
+            assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+            assert!(report.errors[0].contains("in use"), "{:?}", report.errors);
+            assert!(fx.list.exists() && fx.lock().exists() && fx.tmp().exists());
+            // As part of `--kind all` it is skipped, not an error.
+            let report = fx.purge(DataKind::All, &all(), true, false).await.unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert!(
+                report
+                    .skipped
+                    .iter()
+                    .any(|s| s.starts_with("network-hosts:") && s.contains("in use")),
+                "{:?}",
+                report.skipped
+            );
+            assert!(fx.list.exists() && fx.tmp().exists());
+            // The dry run does not take the lock.
+            let dry = fx
+                .purge(DataKind::NetworkHosts, &all(), true, true)
+                .await
+                .unwrap();
+            assert!(dry.entries.iter().all(|o| o.action == "would remove"));
+            drop(held);
+            let report = fx
+                .purge(DataKind::NetworkHosts, &all(), true, false)
+                .await
+                .unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert!(!fx.list.exists() && !fx.lock().exists() && !fx.tmp().exists());
+        }
+
+        /// A list that is a link is not ours to delete: listed, protected, kept.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_list_that_is_a_link_is_listed_but_never_deleted() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            let target = fx.folder.join("target.json");
+            fs::rename(&fx.list, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &fx.list).unwrap();
+            let report = fx.kind().await;
+            let list = by_name(&report, user_hosts::FILE_NAME);
+            assert!(list.protected.is_some(), "{:?}", list.protected);
+            assert_eq!(list.state, "untrusted");
+            let result = fx
+                .purge(DataKind::NetworkHosts, &all(), true, false)
+                .await
+                .unwrap();
+            assert!(fx.list.exists() && target.exists(), "{:?}", result.errors);
+            assert!(
+                fx.lock().exists(),
+                "the lock stays while something is at the list path"
+            );
+        }
+
+        /// Smoke test, not the proof of the lock re-check (that is
+        /// `two_writers_a_purge_of_the_lock_file_and_a_folder_tidier_never_lose_an_update` in
+        /// `user_hosts`): one writer adds while `ww data purge --kind network-hosts --orphaned`
+        /// runs in a loop and only ever deletes the lock file (and tidies the folder). With a
+        /// single writer no read-modify-write can interleave, so the list and all its entries
+        /// survive with or without the re-check. Only the end state is asserted.
+        #[cfg(unix)]
+        #[test]
+        fn one_writer_and_a_purge_of_the_orphaned_lock_keep_the_list_and_its_entries() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Barrier};
+            let fx = fx();
+            fx.add(&["seed.example.com"]);
+            assert!(user_hosts::remove(&fx.list, "seed.example.com").unwrap());
+            let barrier = Arc::new(Barrier::new(2));
+            // Set by a thread that panics, so the other stops; every thread is joined before
+            // anything is asserted, while the temporary folder still exists (review net-5 M-2).
+            let stop = Arc::new(AtomicBool::new(false));
+            struct StopOnPanic(Arc<AtomicBool>);
+            impl Drop for StopOnPanic {
+                fn drop(&mut self) {
+                    if std::thread::panicking() {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            let purger = {
+                let (loc, barrier, stop) = (fx.loc.clone(), barrier.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let _guard = StopOnPanic(stop.clone());
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    barrier.wait();
+                    for _ in 0..60 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let result = runtime.block_on(run_purge(
+                            &loc,
+                            DataKind::NetworkHosts,
+                            &orphaned(),
+                            false,
+                            false,
+                        ));
+                        // The lock is not fair: the writer may keep it for the whole wait. That
+                        // is reported as in use, and nothing else may go wrong.
+                        let report = result.unwrap();
+                        assert!(
+                            report.errors.iter().all(|e| e.contains("in use")),
+                            "{:?}",
+                            report.errors
+                        );
+                    }
+                })
+            };
+            let adder = {
+                let (list, barrier, stop) = (fx.list.clone(), barrier.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let _guard = StopOnPanic(stop.clone());
+                    barrier.wait();
+                    for i in 1..=40 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let mut grant = grant_for(&format!("y{i}.example.com"));
+                        grant.preapproved = true;
+                        user_hosts::add(&list, &[grant]).unwrap();
+                    }
+                })
+            };
+            let results = [purger.join(), adder.join()];
+            for result in results {
+                result.unwrap();
+            }
+            assert_eq!(user_hosts::load(&fx.list).grants().len(), 40);
+        }
+
+        /// Review net-5 N-5: the dry run and the real purge say the same about a lock file that
+        /// stays because a list stays.
+        #[tokio::test]
+        async fn a_lock_kept_for_a_list_has_one_text_in_the_dry_run_and_the_real_purge() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            let report = fx.kind().await;
+            let lock_id = by_name(&report, user_hosts::LOCK_NAME).id.clone();
+            let select = || Selector {
+                id: Some(lock_id.clone()),
+                all: false,
+                expired: false,
+                orphaned: false,
+            };
+            let dry = fx
+                .purge(DataKind::NetworkHosts, &select(), false, true)
+                .await
+                .unwrap();
+            let real = fx
+                .purge(DataKind::NetworkHosts, &select(), false, false)
+                .await
+                .unwrap();
+            assert_eq!(dry.entries[0].action, real.entries[0].action);
+            assert_eq!(
+                real.entries[0].action,
+                format!("kept: {}", user_hosts::KEPT_WITH_LIST)
+            );
+            assert!(fx.lock().exists());
+        }
+
+        /// Review net-5 N-4: the delete of the list and its temporary files goes through the
+        /// retrying remover, after the checks of `remove_file_only` (never for a folder or a
+        /// link). The Windows retry itself needs a Windows machine; this pins the wiring.
+        #[test]
+        fn the_purge_deletes_through_the_retrying_remover_after_the_checks() {
+            let fx = fx();
+            fx.add(&["github.com"]);
+            let calls = std::cell::RefCell::new(Vec::new());
+            let remover = |path: &Path| {
+                calls.borrow_mut().push(path.to_owned());
+                Ok(())
+            };
+            let root = fs::canonicalize(&fx.folder).unwrap();
+            // A folder in the place of a file is refused before the remover runs.
+            let folder = root.join("a-folder");
+            fs::create_dir(&folder).unwrap();
+            assert!(remove_file_only_with(&root, &folder, remover).is_err());
+            assert!(calls.borrow().is_empty());
+            // A plain file reaches the remover exactly once.
+            let tmp = root.join(TMP_NAME);
+            fs::write(&tmp, "x").unwrap();
+            remove_file_only_with(&root, &tmp, remover).unwrap();
+            assert_eq!(*calls.borrow(), [tmp]);
+            // A link is refused before the remover runs.
+            #[cfg(unix)]
+            {
+                let link = root.join("link.tmp");
+                std::os::unix::fs::symlink(root.join(user_hosts::FILE_NAME), &link).unwrap();
+                calls.borrow_mut().clear();
+                assert!(remove_file_only_with(&root, &link, remover).is_err());
+                assert!(calls.borrow().is_empty());
+            }
+            // The real remover treats a missing file as the raw `NotFound` the purge ignores.
+            assert_eq!(
+                user_hosts::remove_file_retrying(&root.join("nothing"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+
+        /// Review net-5 M-3: the listing reads the list the way `ww sandbox net list` does, from
+        /// the configured path, so a link as the list's folder is judged by the same reader. The
+        /// list's folder itself is the link (as in `%APPDATA%\werkworker` -> `D:\cfg`). On Unix
+        /// both readers follow it (the list is loaded); on Windows the reader refuses the junction
+        /// (untrusted), and so does the listing, which before the fix read the list through the
+        /// canonical path and showed it as loaded. The Windows case runs on the Windows CI only.
+        #[tokio::test]
+        async fn a_list_behind_a_linked_folder_is_listed_with_the_state_the_reader_gives() {
+            use crate::cli_sandbox_net::{HostListState, HostListView};
+            let dir = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            let real = base.join("real/werkworker");
+            let real_list = real.join(user_hosts::FILE_NAME);
+            let mut grant = grant_for("github.com");
+            grant.preapproved = true;
+            user_hosts::add(&real_list, &[grant]).unwrap();
+            let linked = base.join("linked");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let out = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked)
+                    .arg(&real)
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+            }
+            let configured = linked.join(user_hosts::FILE_NAME);
+            let loc = Locations {
+                config_dir: Some(linked.clone()),
+                network_hosts: Some(configured.clone()),
+                ..Default::default()
+            };
+            let expected = match HostListView::read(Some(configured)).state {
+                HostListState::Loaded(hosts) => {
+                    ("present", format!("loaded with {} host", hosts.len()))
+                }
+                HostListState::Untrusted(reason) => ("untrusted", format!("untrusted: {reason}")),
+                other => panic!("unexpected state {other:?}"),
+            };
+            let report = collect_all(&loc, Some(DataKind::NetworkHosts))
+                .await
+                .remove(0);
+            let list = by_name(&report, user_hosts::FILE_NAME);
+            assert_eq!(list.state, expected.0);
+            assert!(
+                list.detail.as_deref().unwrap().starts_with(&expected.1),
+                "{:?} vs {}",
+                list.detail,
+                expected.1
+            );
+            if cfg!(unix) {
+                assert_eq!(list.state, "present");
+            }
+            if cfg!(windows) {
+                assert_eq!(list.state, "untrusted");
+            }
+        }
+
+        #[tokio::test]
+        async fn legacy_files_say_they_name_hosts_that_are_not_used() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            let cfg = base.join("cfg/werkworker");
+            let access = cfg.join("workspace-access");
+            fs::create_dir_all(&access).unwrap();
+            let grants = r#"{"workspace_identity":"w","grants":[{"tool":"net.proxy","resource":"github.com:443"},{"tool":"net.proxy","resource":"pypi.org:443"}]}"#;
+            fs::write(access.join("net-v2-def.json"), grants).unwrap();
+            fs::write(
+                access.join("net-v2-one.json"),
+                r#"{"workspace_identity":"w","grants":[{"tool":"net.proxy","resource":"github.com:443"}]}"#,
+            )
+            .unwrap();
+            // A saved policy that still holds net.proxy entries: not read either.
+            fs::write(
+                access.join("v2-abc.json"),
+                r#"{"workspace_identity":"w","policy":{"grants":[{"tool":"net.proxy","resource":"github.com:443"}],"remembered_grants":[]}}"#,
+            )
+            .unwrap();
+            fs::write(
+                access.join("v2-plain.json"),
+                r#"{"workspace_identity":"w"}"#,
+            )
+            .unwrap();
+            let loc = Locations {
+                config_dir: Some(cfg),
+                ..Default::default()
+            };
+            let reports = collect_all(&loc, None).await;
+            let report = |kind: DataKind| reports.iter().find(|r| r.kind == kind).unwrap();
+            let detail =
+                |kind: DataKind, name: &str| by_name(report(kind), name).detail.clone().unwrap();
+            let two = detail(DataKind::NetworkGrants, "net-v2-def.json");
+            assert!(two.ends_with("· names 2 hosts, not used"), "{two}");
+            let one = detail(DataKind::NetworkGrants, "net-v2-one.json");
+            assert!(one.ends_with("· names 1 host, not used"), "{one}");
+            assert!(!one.contains("approved"), "{one}");
+            let access = detail(DataKind::Access, "v2-abc.json");
+            assert!(
+                access.ends_with("· holds 1 net.proxy entry, not read"),
+                "{access}"
+            );
+            assert!(!access.contains("approved"), "{access}");
+            let plain = detail(DataKind::Access, "v2-plain.json");
+            assert!(
+                !plain.contains("net.proxy") && !plain.contains("host"),
+                "{plain}"
+            );
+        }
     }
 }

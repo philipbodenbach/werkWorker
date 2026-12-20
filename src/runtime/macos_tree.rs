@@ -31,14 +31,14 @@
 //! could inherit a raw pipe end. The codebase has no process-wide spawn lock and none is
 //! invented here; the inherited end would only keep a pipe open, never expose the token.
 use super::{
-    LiveOutput, MacosProcessTreeConfig, NetworkObservation, ProcessObservations, ProcessOutput,
-    Sandbox, Workspace, drain_redacted,
+    LiveOutput, MacosProcessTreeConfig, ProcessObservations, ProcessOutput, Sandbox, Workspace,
+    drain_redacted,
     macos::{self, MachSetupError, review},
     macos_tree_membership::{self as membership, JobDir, WorkspaceId},
     macos_tree_profile::{self as profile, ProfileParams},
     macos_tree_spawn::{SpawnedHelper, spawn_helper},
     macos_tree_supervisor::{FileIdentity, JobDescription, unique_id},
-    run_redactor, workspace_macos,
+    net_failure, run_redactor, workspace_macos,
 };
 use crate::{core::*, net_proxy, net_proxy::ProxyHandle, policy::relative_path};
 use serde_json::{Value, json};
@@ -103,6 +103,13 @@ pub(super) mod hooks {
         pub resolve: Vec<(String, std::net::IpAddr)>,
         /// Receives every generated proxy token.
         pub token_sink: Option<Arc<Mutex<Vec<String>>>>,
+        /// Names another CA bundle file than the system one. The checks on it are the same, so
+        /// it can only make the CA check fail (for example with a missing file), never skip it.
+        pub ca_bundle: Option<PathBuf>,
+        /// Makes the start of the proxy fail where the listeners are bound. Set only from
+        /// `tests/macos_tree_run.rs` while its `SERIAL` lock is held (the hooks are
+        /// process-global).
+        pub fail_proxy_start: bool,
     }
 
     static HOOKS: Mutex<Option<TreeHooks>> = Mutex::new(None);
@@ -214,15 +221,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn unavailable(message: impl Into<String>) -> WorkerError {
     WorkerError::new("sandbox_unavailable", message)
-}
-
-fn network_unavailable(detail: impl std::fmt::Display) -> WorkerError {
-    WorkerError::new(
-        "network_unavailable",
-        format!(
-            "The approved network could not be set up for this run; the program did not start: {detail}"
-        ),
-    )
 }
 
 fn euid() -> u32 {
@@ -490,19 +488,27 @@ pub(super) fn validate(sandbox: &Sandbox, workspace: &Path) -> Result<Validated>
     })
 }
 
-/// Why this run is offline although hosts were approved, or `None` for no hosts / network.
+/// Whether this run is offered the allowlist proxy. Approved hosts that cannot be served never
+/// become an offline run: [`network_plan`] fails instead (design 3.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Network {
-    Offline(Option<String>),
+    Offline,
     Proxy { hosts: usize, cargo: bool },
 }
 
-fn cargo_online(allow: &net_proxy::Allowlist) -> bool {
-    ["index.crates.io:443", "static.crates.io:443"]
-        .iter()
-        .all(|host| {
-            net_proxy::allowlist::parse_authority(host, 443)
-                .is_ok_and(|target| allow.allows(&target))
-        })
+/// The CA bundle file this sandbox trusts. Test builds may name another path (it still goes
+/// through every check of [`ca_bundle_ok`]).
+fn ca_bundle_path() -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(path) = hooks::get().ca_bundle {
+        return path;
+    }
+    PathBuf::from(profile::CA_BUNDLE)
+}
+
+/// The CA check of the network option with the system bundle, as an error of the failure rule.
+pub(super) fn ca_readiness() -> Result<()> {
+    ca_bundle_ok(&ca_bundle_path(), Path::new(CA_DIR)).map_err(net_failure::ca_missing)
 }
 
 /// The CA bundle the sandbox trusts must be one a local user cannot have planted: inside
@@ -536,18 +542,18 @@ fn ca_bundle_ok(path: &Path, dir: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn network_plan(sandbox: &Sandbox) -> Network {
+/// No hosts: offline. Hosts with a CA bundle that cannot be trusted: `sandbox_network_ca_missing`
+/// (the run does not start).
+fn network_plan(sandbox: &Sandbox) -> Result<Network> {
     let hosts = sandbox.native.net_allowlist.len();
     if hosts == 0 {
-        return Network::Offline(None);
+        return Ok(Network::Offline);
     }
-    match ca_bundle_ok(Path::new(profile::CA_BUNDLE), Path::new(CA_DIR)) {
-        Ok(()) => Network::Proxy {
-            hosts,
-            cargo: cargo_online(&sandbox.native.net_allowlist),
-        },
-        Err(reason) => Network::Offline(Some(format!("{reason}; the job runs without network"))),
-    }
+    ca_readiness()?;
+    Ok(Network::Proxy {
+        hosts,
+        cargo: net_proxy::cargo_online(&sandbox.native.net_allowlist),
+    })
 }
 
 /// The `seatbelt-tree` approval descriptor (design section 10).
@@ -559,14 +565,17 @@ pub(super) fn description(
     let validated = validate(sandbox, &workspace.path)?;
     // The workspace binding and the task-access exception are the single-process backend's.
     let single = macos::description(sandbox, workspace, writable)?;
+    // A CA problem keeps the descriptor of the offline run (D7-5): such a run never starts, the
+    // failure rule refuses it before approval and again at launch.
+    let network = network_plan(sandbox).unwrap_or(Network::Offline);
     let mut description = json!({
         "backend": BACKEND, "version": profile::PROFILE_VERSION,
         "launcher": LAUNCHER, "launcher_sha256": validated.launcher_sha256,
         "profile_sha256": super::hash(profile::tree_profile().as_bytes()),
         "protected_paths": crate::protected_paths::POLICY_VERSION,
-        "environment": profile::environment_entries(match network_plan(sandbox) {
+        "environment": profile::environment_entries(match network {
             Network::Proxy { cargo, .. } => Some(cargo),
-            Network::Offline(_) => None,
+            Network::Offline => None,
         }),
         "gate_sha256": super::hash(profile::GATE.as_bytes()),
         "supervisor": validated.helper, "supervisor_sha256": validated.helper_sha256,
@@ -593,7 +602,7 @@ pub(super) fn description(
         // Absent when empty, so the descriptor of a profile without the opt-in is unchanged.
         description["toolchain_dirs"] = json!(validated.toolchain_dirs);
     }
-    if let Network::Proxy { hosts, cargo } = network_plan(sandbox) {
+    if let Network::Proxy { hosts, cargo } = network {
         description["network_proxy"] = json!({
             "hosts": hosts,
             "listener": "host-owned 127.0.0.1 and [::1], ephemeral port",
@@ -1427,9 +1436,13 @@ pub(super) async fn run(
     // here, before any job directory exists. From here on every path ends in the post-run
     // check, which may block up to the lock wait of the review store; a cancellation therefore
     // waits for it as well (the run is already over by then).
+    // The network is decided before anything exists: approved hosts whose CA bundle cannot be
+    // trusted fail here (no review run file, no job directory, the lease stays free).
+    let network = network_plan(sandbox)?;
     let reviewed = review::begin(sandbox, &workspace.root, &root_path, writable).await?;
     let result = run_launched(
         sandbox,
+        network,
         workspace,
         writable,
         argv,
@@ -1452,6 +1465,7 @@ pub(super) async fn run(
 #[allow(clippy::too_many_arguments)]
 async fn run_launched(
     sandbox: &Sandbox,
+    plan: Network,
     workspace: &Workspace,
     writable: bool,
     argv: &[String],
@@ -1512,22 +1526,31 @@ async fn run_launched(
     };
 
     // Network: both loopback listeners or no run at all.
-    let mut note = None;
     let mut network = None;
     let mut hosts = 0;
     let mut token = None;
-    match network_plan(sandbox) {
-        Network::Offline(reason) => note = reason,
+    match plan {
+        Network::Offline => {}
         Network::Proxy {
             hosts: count,
             cargo,
         } => {
+            #[cfg(any(test, feature = "test-support"))]
+            if hooks::get().fail_proxy_start {
+                return Err(net_failure::unavailable(
+                    net_failure::Reason::ProxyStart,
+                    "forced by a test hook",
+                ));
+            }
             let listeners = net_proxy::server::bind_loopback_dual_strict().map_err(|error| {
-                network_unavailable(format!("{}; IPv6 loopback is required", error.message))
+                net_failure::unavailable(
+                    net_failure::Reason::Listener,
+                    format!("{}; IPv6 loopback is required", error.message),
+                )
             })?;
             let port = listeners[0]
                 .local_addr()
-                .map_err(network_unavailable)?
+                .map_err(|error| net_failure::unavailable(net_failure::Reason::Listener, error))?
                 .port();
             let secret = net_proxy::server::generate_token();
             note_token(&secret);
@@ -1543,19 +1566,15 @@ async fn run_launched(
                 resolver,
             )
             .await
-            .map_err(|error| network_unavailable(error.message))?;
+            .map_err(|error| {
+                net_failure::unavailable(net_failure::Reason::ProxyStart, error.message)
+            })?;
             guard.proxy = Some(handle);
             network = Some((port, cargo));
             hosts = count;
             token = Some(secret);
         }
     }
-    let offline_note = note.map(|reason| NetworkObservation {
-        hosts_approved: sandbox.native.net_allowlist.len() as u64,
-        unavailable: Some(reason),
-        ..Default::default()
-    });
-
     let launch = build_launch(
         sandbox,
         validated,
@@ -1754,7 +1773,7 @@ async fn run_launched(
                             let message =
                                 format!("The sandbox process failed the start gate check: {why}");
                             admission_error = Some(if network.is_some() && why.contains("proxy") {
-                                network_unavailable(message)
+                                net_failure::unavailable(net_failure::Reason::ProxyStart, message)
                             } else {
                                 unavailable(message)
                             });
@@ -1885,7 +1904,7 @@ async fn run_launched(
     let status = done["status"].as_i64().map(|status| status as i32);
     let network_observation = match (&guard.proxy, hosts) {
         (Some(proxy), hosts) if hosts > 0 => Some(super::network_observation(proxy, hosts)),
-        _ => offline_note,
+        _ => None,
     };
     Ok(ProcessOutput {
         exit_code: status
@@ -2133,6 +2152,59 @@ mod tests {
         ] {
             assert_eq!(described[key], before[key], "{key}");
         }
+    }
+
+    /// D4b-2: the descriptor binds the exact host set (`hosts_digest`), not only its number.
+    /// Two sandboxes with one host each give descriptions that differ in the digest, and
+    /// verifying the `{a}` description against the `{b}` sandbox ends `sandbox_contract_changed`.
+    /// A proxy needs the CA bundle to pass `ca_bundle_ok`; where it does not, the test says so
+    /// and returns, unless `REQUIRE_MACOS_TREE` is set (CI), where it fails.
+    #[tokio::test]
+    async fn the_descriptor_binds_the_exact_hosts_not_their_number() {
+        if let Err(reason) = ca_bundle_ok(Path::new(profile::CA_BUNDLE), Path::new(CA_DIR)) {
+            assert!(
+                std::env::var_os("REQUIRE_MACOS_TREE").is_none(),
+                "REQUIRE_MACOS_TREE is set but the CA bundle is not usable: {reason}"
+            );
+            eprintln!("SKIP hosts_digest descriptor test: {reason}");
+            return;
+        }
+        let base = base();
+        let helper = fake_helper(base.path());
+        let workspace = base.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = Workspace::open(&workspace).await.unwrap();
+        let with_hosts = |entry: &str| {
+            let mut sandbox = sandbox(&helper);
+            sandbox.native.net_allowlist = crate::net_proxy::Allowlist::from_entries([entry]);
+            sandbox
+        };
+        let a = with_hosts("a.example:443");
+        let b = with_hosts("b.example:443");
+        let described_a = a.execution_description(&workspace, false).await.unwrap();
+        let described_b = b.execution_description(&workspace, false).await.unwrap();
+        for described in [&described_a, &described_b] {
+            assert_eq!(described["network"], "proxy");
+            assert_eq!(described["network_proxy"]["hosts"], 1);
+        }
+        assert_eq!(
+            described_a["hosts_digest"],
+            json!(a.native.net_allowlist.digest())
+        );
+        assert_eq!(
+            described_b["hosts_digest"],
+            json!(b.native.net_allowlist.digest())
+        );
+        assert_ne!(described_a["hosts_digest"], described_b["hosts_digest"]);
+        // The same sandbox verifies its own description; the other host set does not.
+        a.verify_execution_description(&workspace, false, &described_a)
+            .await
+            .unwrap();
+        let error = b
+            .verify_execution_description(&workspace, false, &described_a)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "sandbox_contract_changed");
     }
 
     #[tokio::test]
@@ -2427,6 +2499,33 @@ mod tests {
             "{live_text}"
         );
         assert!(live_text.contains("<redacted>"));
+    }
+
+    /// The network plan is a decision, not a downgrade (design 3.8): no hosts is `Offline`
+    /// whatever the CA looks like, and hosts with a CA problem are an error with the CA code,
+    /// never an offline plan. Pure: it does not install the process-global hooks.
+    #[test]
+    fn the_network_plan_is_offline_without_hosts_and_an_error_without_a_trusted_ca() {
+        let none = Sandbox::default();
+        assert_eq!(network_plan(&none).unwrap(), Network::Offline);
+        let mut hosts = Sandbox::default();
+        hosts.native.net_allowlist = crate::net_proxy::Allowlist::from_entries(["example.com"]);
+        let ca = ca_bundle_ok(Path::new(profile::CA_BUNDLE), Path::new(CA_DIR));
+        match (network_plan(&hosts), ca) {
+            (Ok(Network::Proxy { hosts, .. }), Ok(())) => assert_eq!(hosts, 1),
+            (Err(error), Err(_)) => assert_eq!(error.code, "sandbox_network_ca_missing"),
+            (plan, ca) => panic!("the plan {plan:?} does not follow the CA check {ca:?}"),
+        }
+        // A bundle that does not exist is an error of the rule, with this platform's fix.
+        let reason = ca_bundle_ok(Path::new("/nonexistent/ca.pem"), Path::new(CA_DIR))
+            .expect_err("a missing bundle is not trusted");
+        let error = net_failure::ca_missing(reason);
+        assert_eq!(error.code, "sandbox_network_ca_missing");
+        assert!(
+            error.message.contains("/private/etc/ssl/cert.pem"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 """Check CI orchestration; native tests themselves always use the real backend."""
 
+import ast
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
@@ -15,9 +16,10 @@ from unittest.mock import patch
 WORKFLOW = (
     Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
 ).read_text()
-STEPS = (
-    ("Test native platform integration", 4, "windows_sandbox"),
-    ("Check native SDK and lint", 4, "examples/sdk-consumer/Cargo.toml"),
+# Each step and a word of its last command; the number of commands comes from the step itself.
+STEP_FINAL_CHECKS = (
+    ("Test native platform integration", "windows_sandbox"),
+    ("Check native SDK and lint", "examples/sdk-consumer/Cargo.toml"),
 )
 DIAGNOSTICS_PATH = Path(__file__).resolve().parents[1] / "macos-native-diagnostics.py"
 _spec = importlib.util.spec_from_file_location("macos_native_diagnostics", DIAGNOSTICS_PATH)
@@ -36,6 +38,26 @@ def script_for(name):
             break
         lines.append(line[10:])
     return "\n".join(lines)
+
+
+def command_count(name):
+    """The number of entries of the step script's `commands = [...]` list.
+
+    Every listed command must run, so this is the number of calls the script makes; a filter
+    added to the list does not need a second edit here.
+    """
+    lists = [
+        node.value
+        for node in ast.walk(ast.parse(script_for(name)))
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "commands" for target in node.targets)
+    ]
+    if len(lists) != 1:
+        raise AssertionError(f"{name}: expected one `commands = [...]` list, found {len(lists)}")
+    return len(ast.literal_eval(lists[0]))
+
+
+STEPS = tuple((name, command_count(name), final) for name, final in STEP_FINAL_CHECKS)
 
 
 class NativeCiFailureCollection(unittest.TestCase):

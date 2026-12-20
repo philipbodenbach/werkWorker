@@ -429,6 +429,13 @@ impl Tool for Builtin {
         }
     }
     async fn prepare(&self, mut args: Value, ctx: &ToolContext) -> Result<Value> {
+        // First check of `prepare` (design D12): a sandboxed start is refused while the user
+        // host list is unusable, before any other work here. The engine refuses the same tools
+        // even earlier (before the lease, `prepare` and approval, also on recovery); this check
+        // guarantees it for callers outside the engine.
+        if crate::runtime::NETWORK_GATED_TOOLS.contains(&self.name.as_str()) {
+            ctx.sandbox.refuse_unusable_network_hosts()?;
+        }
         #[cfg(windows)]
         let admitted = if self.name.starts_with("files.")
             || matches!(
@@ -441,6 +448,13 @@ impl Tool for Builtin {
         };
         #[cfg(windows)]
         let ctx = &admitted;
+        // The failure rule (design 3.8, D13): approved hosts that the sandbox cannot serve
+        // refuse the start before any approval. The engine checks the same just before
+        // `prepare`; this guarantees it for callers outside the engine.
+        if matches!(self.name.as_str(), "process.run" | "process.start") {
+            ctx.sandbox
+                .refuse_unavailable_network(ctx.workspace_lease.as_deref())?;
+        }
 
         if matches!(
             self.name.as_str(),
@@ -632,6 +646,9 @@ impl Tool for Builtin {
             },
             "process.run"|"process.start"=>{
                 ctx.jobs.verify_cleanup()?;
+                // The failure rule comes before the descriptor check: a CA that broke after approval
+                // flips a tree descriptor, and "approve again" would be the wrong advice (D7-4).
+                ctx.sandbox.refuse_unavailable_network(ctx.workspace_lease.as_deref())?;
                 ctx.sandbox.verify_execution_description(&ctx.workspace,ctx.writable,&args["sandbox"]).await?;
                 let argv:Vec<String>=serde_json::from_value(args["argv"].clone())?;let cwd=args["cwd"].as_str().unwrap_or(".");
                 if self.name=="process.start"{json!({"job_id":ctx.jobs.start_managed(&ctx.run_id,ProcessJob { sandbox:ctx.sandbox.clone(),workspace:ctx.workspace.clone(),writable:ctx.writable,argv,cwd:cwd.into(),lease:ctx.workspace_lease.clone(),backend:args["sandbox"]["backend"].as_str().map(str::to_owned) }).await?})}
@@ -644,8 +661,7 @@ impl Tool for Builtin {
                     result["sandbox_receipt"] = crate::observability::receipt_for_output(args["sandbox"]["backend"].as_str().unwrap_or("unknown"), started.elapsed().as_millis() as u64, &output);
                     // Host names the proxy refused come from the sandboxed process: untrusted text that
                     // never enters the result a model sees or a stored session. Only an opaque note id
-                    // does; the local console looks the hosts up. The reason an approved network was not
-                    // offered is host-written text and may be shown.
+                    // does; the local console looks the hosts up.
                     for (key, value) in output.local_notes() { result[key] = value; }
                     // A completed zero exit confirms execution. Cancellation can precede payload admission.
                     if output.exit_code == Some(0) && !output.timed_out && !output.cancelled {

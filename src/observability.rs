@@ -201,11 +201,7 @@ pub fn receipt_for_output(backend: &str, duration_ms: u64, output: &ProcessOutpu
         output.observations.total_processes,
         true,
     );
-    if let Some(net) = output
-        .network
-        .as_ref()
-        .filter(|net| net.unavailable.is_none())
-    {
+    if let Some(net) = output.network.as_ref() {
         receipt["network"] = json!({
             "allowed_connections": net.allowed_connections,
             "denied_connections": net.denied_connections,
@@ -1037,7 +1033,6 @@ pub(crate) mod tests {
             denied_connections: 2,
             denied_hosts: vec!["secret-host.example:443".into()],
             hosts_approved: 4,
-            unavailable: None,
         });
         let receipt = receipt_for_output("windows-account-job-tree", 1, &out);
         assert_eq!(receipt["schema"], 1);
@@ -1046,13 +1041,6 @@ pub(crate) mod tests {
             json!({"allowed_connections": 3, "denied_connections": 2})
         );
         assert!(!receipt.to_string().contains("secret-host"));
-        // A network that was not offered reports no counts at all.
-        out.network.as_mut().unwrap().unavailable = Some("probe failed".into());
-        assert!(
-            receipt_for_output("windows-account-job-tree", 1, &out)
-                .get("network")
-                .is_none()
-        );
     }
 
     #[test]

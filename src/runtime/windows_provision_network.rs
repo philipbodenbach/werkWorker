@@ -108,8 +108,22 @@ pub enum NetworkAccess {
         ca_bundle: PathBuf,
         probe_exe: PathBuf,
     },
-    /// Provisioned, but verification failed: run without network and say why.
-    Unavailable(String),
+    /// Provisioned, but verification failed. A run with approved hosts fails before the payload
+    /// with this code (`sandbox_network_ca_missing` for the CA copy, `network_unavailable` for
+    /// everything else) and the message (design 3.8); a run without hosts is unaffected. A
+    /// struct (not `WorkerError`) because this type derives `Eq`.
+    Unavailable { code: &'static str, message: String },
+}
+
+/// The code of a launch problem with the CA copy of the provisioning.
+const CA_MISSING: &str = "sandbox_network_ca_missing";
+/// The code of every other launch problem with the proxy option.
+const NET_UNAVAILABLE: &str = "network_unavailable";
+
+/// Tags a launch problem with the CA copy, so that the failure rule reports it with its own
+/// code on every platform.
+fn ca_problem(error: WorkerError) -> WorkerError {
+    WorkerError::new(CA_MISSING, error.message)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -929,8 +943,9 @@ fn open_pinned(path: &Path, guards: &mut Vec<File>) -> Result<Vec<u8>> {
 }
 
 /// Independent launch check of the proxy option. A problem with the option downgrades to
-/// [`NetworkAccess::Unavailable`] (no network, plain message); a permit filter that was changed
-/// since setup refuses the launch (`network_permit_changed`).
+/// [`NetworkAccess::Unavailable`] (a code and a plain message: a run with approved hosts fails
+/// with them before the payload, a run without hosts is unaffected); a permit filter that was
+/// changed since setup refuses the launch (`network_permit_changed`).
 pub fn verify_launch(
     manifest: &ProvisionManifest,
     guards: &mut Vec<File>,
@@ -941,14 +956,21 @@ pub fn verify_launch(
     launch_outcome(verify_launch_inner(manifest, proxy, guards))
 }
 
-/// A problem with the proxy option downgrades the launch to "no network", except a recorded
+/// A problem with the proxy option becomes `Unavailable` (with its code), except a recorded
 /// permit filter that exists but differs from its definition: that filter stays active in the
 /// system and cannot be trusted, so the launch is refused.
 fn launch_outcome(checked: Result<NetworkAccess>) -> Result<NetworkAccess> {
     match checked {
         Ok(access) => Ok(access),
         Err(error) if error.code == PERMIT_CHANGED => Err(error),
-        Err(error) => Ok(NetworkAccess::Unavailable(error.message)),
+        Err(error) => Ok(NetworkAccess::Unavailable {
+            code: if error.code == CA_MISSING {
+                CA_MISSING
+            } else {
+                NET_UNAVAILABLE
+            },
+            message: error.message,
+        }),
     }
 }
 
@@ -1012,11 +1034,11 @@ fn verify_launch_files(
     }
     let ca = proxy.tree.join(CA_BUNDLE_FILE);
     let probe = proxy.tree.join(PROBE_FILE);
-    let ca_bytes = open_pinned(&ca, guards)?;
+    let ca_bytes = open_pinned(&ca, guards).map_err(ca_problem)?;
     if format!("{:x}", Sha256::digest(&ca_bytes)) != proxy.ca_bundle_sha256 {
-        return Err(fail("The provisioned CA bundle changed"));
+        return Err(ca_problem(fail("The provisioned CA bundle changed")));
     }
-    validate_ca_bundle(&ca_bytes)?;
+    validate_ca_bundle(&ca_bytes).map_err(ca_problem)?;
     if format!("{:x}", Sha256::digest(open_pinned(&probe, guards)?)) != manifest.runner_sha256 {
         return Err(fail("The provisioned network probe changed"));
     }
@@ -1522,11 +1544,14 @@ mod tests {
             let refused = check(s).expect_err("a differing permit must refuse the launch");
             assert_eq!(refused.code, "network_permit_changed");
         }
-        // Simply absent: no network for this run (the range is still held by the caller).
+        // Simply absent: `Unavailable`, so a run with hosts fails (the caller holds the range).
         let mut s = copy();
         s.filters.remove(&first);
         match check(s).unwrap() {
-            NetworkAccess::Unavailable(message) => assert!(message.contains("missing")),
+            NetworkAccess::Unavailable { code, message } => {
+                assert_eq!(code, "network_unavailable");
+                assert!(message.contains("missing"));
+            }
             other => panic!("{other:?}"),
         }
         // The loopback exemption missing is not a differing permit either.
@@ -1535,7 +1560,10 @@ mod tests {
         let outcome = verify_policy(&mut s, &mut empty, &m, &p, SD);
         assert!(matches!(
             launch_outcome(outcome.map(|_| NetworkAccess::Off)),
-            Ok(NetworkAccess::Unavailable(_))
+            Ok(NetworkAccess::Unavailable {
+                code: "network_unavailable",
+                ..
+            })
         ));
     }
 
@@ -1727,9 +1755,34 @@ mod tests {
         m.schema_version = SCHEMA;
         m.network_proxy = Some(proxy());
         match verify_launch(&m, &mut guards).unwrap() {
-            NetworkAccess::Unavailable(message) => assert!(message.contains("schema 18")),
+            NetworkAccess::Unavailable { code, message } => {
+                assert_eq!(code, "network_unavailable");
+                assert!(message.contains("schema 18"));
+            }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_ca_problem_keeps_its_code_through_the_launch_outcome() {
+        // The CA copy problems of `verify_launch_files` are tagged by `ca_problem`; everything
+        // else is `network_unavailable` (design 3.8, D7-8).
+        let tagged = ca_problem(fail("The provisioned CA bundle changed"));
+        assert_eq!(tagged.code, "sandbox_network_ca_missing");
+        match launch_outcome(Err(tagged)).unwrap() {
+            NetworkAccess::Unavailable { code, message } => {
+                assert_eq!(code, "sandbox_network_ca_missing");
+                assert!(message.contains("CA bundle"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match launch_outcome(Err(fail("The provisioned network probe changed"))).unwrap() {
+            NetworkAccess::Unavailable { code, .. } => assert_eq!(code, "network_unavailable"),
+            other => panic!("{other:?}"),
+        }
+        // A changed permit still refuses the launch.
+        let changed = launch_outcome(Err(WorkerError::new(PERMIT_CHANGED, "x"))).unwrap_err();
+        assert_eq!(changed.code, PERMIT_CHANGED);
     }
 
     #[test]

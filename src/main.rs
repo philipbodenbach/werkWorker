@@ -8,6 +8,8 @@ mod cli_console;
 mod cli_data;
 #[path = "cli_effort.rs"]
 mod cli_effort;
+#[path = "cli_net_flags.rs"]
+mod cli_net_flags;
 #[path = "cli_observe.rs"]
 mod cli_observe;
 #[path = "cli_sandbox.rs"]
@@ -73,6 +75,11 @@ struct Cli {
     workspace: PathBuf,
     #[arg(long)]
     grants: Option<PathBuf>,
+    // The network flags in front of the command (`ww --net-allow h run ...`); `tui`, `run`,
+    // `resume` and `rpc` accept the same flags after their name, and both places are merged.
+    // Not `global`: clap would drop the values of one place when the other repeats the flag.
+    #[command(flatten)]
+    net: NetFlags,
     /// Host-owned inference and subagent limits JSON.
     #[arg(long)]
     execution_config: Option<PathBuf>,
@@ -114,6 +121,52 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
+// The network flags (design 3.1). They stand in front of the command and, flattened, after
+// `tui`, `run`, `resume` and `rpc`; `cli_net_flags` merges both places. (A plain comment: a doc
+// comment here would become the help text of those commands.)
+#[derive(Clone, Default, clap::Args)]
+struct NetFlags {
+    /// Allow the sandbox network to reach this exact host (default port 443; no wildcards) in
+    /// this process only; nothing is stored. Repeatable.
+    #[arg(long, value_name = "HOST[:PORT]")]
+    net_allow: Vec<String>,
+    /// Allow the hosts of a suggested group (`rust`, `python`, `github`; see `ww sandbox net
+    /// presets`) in this process only; nothing is stored. Repeatable.
+    #[arg(long, value_name = "NAME")]
+    net_preset: Vec<String>,
+    /// Let `ww rpc` also use your own approved host list (network-hosts.json). `tui`, `run` and
+    /// `resume` always do; a host that wants exact control of its sessions leaves this off.
+    #[arg(long)]
+    net_user_hosts: bool,
+    /// Use no approved network hosts in this process: not your host list, no `--net-allow`, and
+    /// no `net.proxy` grant of `--grants` or of a session. Nothing is stored. The way out when
+    /// the sandbox cannot serve approved hosts and you want to work without them.
+    #[arg(long)]
+    net_off: bool,
+}
+impl Cli {
+    /// The command to run; without one, the interactive UI.
+    fn effective_command(&self) -> Command {
+        self.command.clone().unwrap_or_else(Command::default_tui)
+    }
+}
+impl Command {
+    fn default_tui() -> Self {
+        Command::Tui {
+            input: None,
+            profile: "general-readonly".into(),
+            demo: false,
+            session: None,
+            run_id: None,
+            net: NetFlags::default(),
+        }
+    }
+}
+/// Whether the host chose the session policy itself (`--grants`): then no saved tool policy
+/// is used. `--net-allow` and `--net-preset` are not a policy and do not change this.
+fn explicit_policy(cli: &Cli) -> bool {
+    cli.grants.is_some()
+}
 #[derive(Clone, Subcommand)]
 enum Command {
     /// Inspect and remove old WerkWorker temporary files.
@@ -151,6 +204,8 @@ enum Command {
         session: Option<String>,
         #[arg(long, requires = "session")]
         run_id: Option<String>,
+        #[command(flatten)]
+        net: NetFlags,
     },
     Run {
         input: String,
@@ -158,10 +213,14 @@ enum Command {
         profile: String,
         #[arg(long)]
         demo: bool,
+        #[command(flatten)]
+        net: NetFlags,
     },
     Resume {
         session_id: String,
         run_id: String,
+        #[command(flatten)]
+        net: NetFlags,
     },
     Sessions {
         #[command(subcommand)]
@@ -184,7 +243,10 @@ enum Command {
         action: DoctorCommand,
     },
     Diagnose,
-    Rpc,
+    Rpc {
+        #[command(flatten)]
+        net: NetFlags,
+    },
 }
 #[derive(Clone, Subcommand)]
 enum SessionCommand {
@@ -268,7 +330,7 @@ enum DoctorCommand {
     Review(cli_sandbox_setup::ReviewArgs),
     /// Windows: load the project's dependencies into the sandbox's offline cargo cache (runs `cargo fetch --locked` outside the sandbox; copies only manifests; no project code runs).
     Fetch(cli_sandbox_fetch::FetchArgs),
-    /// Approve, list or revoke the exact hosts the sandbox's local proxy may reach (git, pip).
+    /// Approve, list or revoke the exact hosts the sandbox's local proxy may reach (git, pip) for every project (`allow --global`). For one run only, use `--net-allow` on `ww run` or `ww tui`.
     Net(cli_sandbox_net::NetArgs),
 }
 #[tokio::main]
@@ -318,13 +380,8 @@ async fn execute(mut cli: Cli) -> Result<()> {
     }
 }
 async fn execute_once(cli: Cli) -> Result<bool> {
-    let command = cli.command.unwrap_or(Command::Tui {
-        input: None,
-        profile: "general-readonly".into(),
-        demo: false,
-        session: None,
-        run_id: None,
-    });
+    let command = cli.effective_command();
+    cli_net_flags::check_command(&cli, &command)?;
     if matches!(
         &command,
         Command::Tui { demo: true, .. } | Command::Run { demo: true, .. }
@@ -407,7 +464,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
         Command::Sandbox {
             action: DoctorCommand::Net(args),
         } => {
-            cli_sandbox_net::run(args, &cli.workspace).await?;
+            cli_sandbox_net::run(args)?;
             return Ok(false);
         }
         Command::Observe { action } => {
@@ -523,28 +580,26 @@ async fn execute_once(cli: Cli) -> Result<bool> {
     let mut sandbox = Sandbox {
         bubblewrap: cli
             .bubblewrap
+            .clone()
             .unwrap_or_else(|| Sandbox::default().bubblewrap),
         limits,
         native,
     };
-    // Hosts approved for this workspace with `ww sandbox net allow`; sessions add their own.
-    if let Ok(workspace) = werk_worker::runtime::Workspace::open(&cli.workspace).await
-        && let Some(file) = cli_sandbox_net::grants_file_of(&workspace)
-    {
-        let grants = werk_worker::net_proxy::grants::active(
-            &file,
-            &workspace.identity,
-            werk_worker::now_ms(),
-        );
-        let policy = werk_worker::policy::HostPolicy {
-            grants,
-            ..Default::default()
-        };
-        sandbox.native.net_allowlist =
-            werk_worker::net_proxy::Allowlist::from_policy(&policy, werk_worker::now_ms());
-        sandbox.native.net_grants_file = Some((file, workspace.identity.clone()));
-    }
+    // The process-wide network inputs, all in `cli_net_flags` (design 3.1): the `--grants`
+    // file is read once (only by the commands that start sessions), then one function sets the
+    // session hosts, the user host list file and the startup view of the sandbox, and returns
+    // the policy the sessions get.
+    let grants = cli_net_flags::read_grants(&cli, &command).await?;
+    let user_hosts_path = werk_worker::net_proxy::user_hosts::default_path();
+    // The one decision whether this process reads the user host list, made once from the same
+    // inputs `wire` uses (it calls the same function), and recorded for the TUI panel.
+    let list_use =
+        cli_net_flags::list_use(&cli, &command, grants.as_ref(), user_hosts_path.as_deref());
+    let mut grants_policy =
+        cli_net_flags::wire(&cli, &command, grants, user_hosts_path, &mut sandbox)?;
+    cli_net_flags::announce(&sandbox);
     cli_sandbox::set_host_sandbox(&sandbox);
+    cli_sandbox::set_host_list_use(list_use);
     if let Command::Sandbox { action } = &command {
         match action {
             DoctorCommand::Doctor {
@@ -578,13 +633,23 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                         .as_ref()
                         .and_then(|tree| tree.provisioning.parent())
                         .and_then(cli_sandbox::run_active_in);
+                    // The user host list is reported on its own, like the text form does: its
+                    // path, its state and, when it is unusable, the reason and the fix (the
+                    // processes that read the list refuse every sandboxed start then).
+                    let network_hosts = cli_sandbox_net::HostListView::read_default().json();
                     if let Some(object) = report.as_object_mut() {
                         object.insert("run_active".into(), serde_json::json!(run_active));
+                        object.insert("network_hosts".into(), network_hosts);
                     }
                     println!("{report}");
                 } else {
                     let report = sandbox.doctor().await?;
-                    let ctx = cli_sandbox::context_for_blocking(&sandbox).await;
+                    // `ww sandbox doctor` starts no session and reads no list.
+                    let ctx = cli_sandbox::context_for_blocking(
+                        &sandbox,
+                        cli_sandbox_net::ListUse::NoSession,
+                    )
+                    .await;
                     print!("{}", cli_sandbox::render_doctor(&report, &ctx, *verbose));
                     if !cli_sandbox::process_available(&report) {
                         cli_console::restore();
@@ -633,7 +698,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
     let mut setup_limits = Limits::default();
     let mut setup_profile = None;
     let mut reuse_project_access = true;
-    let explicit_policy = cli.grants.is_some();
+    let explicit_policy = explicit_policy(&cli);
     let host_workspace = if matches!(&command, Command::Tui { .. } | Command::Run { .. }) {
         Some(runtime::Workspace::open(&cli.workspace).await?)
     } else {
@@ -667,7 +732,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
         let Some(connected) = cli_setup::show(
             seed,
             cli.secret_env.clone(),
-            cli.grants.is_some(),
+            explicit_policy,
             &cli.workspace,
             &project,
             explicit_profile,
@@ -754,10 +819,10 @@ async fn execute_once(cli: Cli) -> Result<bool> {
             "Select --werk-config, --openai-compatible-config or --script; run --demo is explicitly offline",
         ));
     };
-    let policy = if let Some(path) = cli.grants {
-        serde_json::from_slice(&tokio::fs::read(path).await?)?
-    } else {
-        setup_access.policy()
+    // The `--grants` policy was read at startup, without its `net.proxy` grants.
+    let policy = match grants_policy.take() {
+        Some(policy) => policy,
+        None => setup_access.policy(),
     };
     let store_path = match cli.store {
         Some(path) => path,
@@ -971,7 +1036,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                 }
             }
         }
-        Command::Rpc => {
+        Command::Rpc { .. } => {
             RpcHost::new(engine.clone(), cli.workspace, policy)
                 .serve(
                     tokio::io::BufReader::new(tokio::io::stdin()),
@@ -1008,7 +1073,9 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                 .await?;
             display(&run).await
         }
-        Command::Resume { session_id, run_id } => {
+        Command::Resume {
+            session_id, run_id, ..
+        } => {
             let run = engine.resume_run(&session_id, &run_id).await?;
             display(&run).await
         }
@@ -1091,7 +1158,7 @@ async fn display(run: &RunHandle) -> Result<()> {
         {line}");}
                         if let Some(line)=cli_sandbox::receipt_line(&result.data){eprintln!("{line}");}},
                     EventKind::ApprovalRequested{request}=>{
-                        if let Some(line)=cli_sandbox::boundary_line(&request.description["arguments"]["sandbox"]){eprintln!("{line}");}
+                        if let Some(lines)=cli_sandbox::approval_prompt_lines(&request.description){eprintln!("{lines}");}
                         eprintln!("\nApproval {}:\n{}\nAllow once? [y/N]",request.request_id,serde_json::to_string_pretty(&request.description)?);
                         let mut line=String::new();tokio::select!{_=tokio::signal::ctrl_c()=>{run.cancel("Ctrl-C",&id("cancel")).await?;},_=input.read_line(&mut line)=>{run.respond_to_approval(&request.request_id,if line.trim()=="y"{ApprovalDecision::AllowOnce}else{ApprovalDecision::Deny},&id("approval_command")).await?;}}
                     },
@@ -1213,8 +1280,7 @@ mod tests {
             "output":{"exit_code":0},
             "sandbox_receipt":{"schema":1,"backend":"windows-account-job-tree",
                 "exit_class":"zero","network":{"allowed_connections":1,"denied_connections":1}},
-            "net_note":id_hosts,"attach_note":id_scan,
-            "net_unavailable":"The proxy could not start."});
+            "net_note":id_hosts,"attach_note":id_scan});
         let mut huge = base.clone();
         huge["output"]["stdout"] = serde_json::json!("x".repeat(20_000));
         for (label, data) in [("small", base), ("oversized", huge)] {
@@ -1270,8 +1336,8 @@ mod tests {
                 "network: 1 allowed",
                 "1 denied host",
                 "denied hosts (requested by the sandbox, not verified): other.example:443",
-                "ww sandbox net allow other.example:443",
-                "network not available: The proxy could not start.",
+                "`ww run --net-allow other.example:443`",
+                "ww sandbox net allow --global",
                 "protected new repository metadata: C:/p/sub/.git",
             ] {
                 assert!(line.contains(part), "{label}: {part}\n{line}");

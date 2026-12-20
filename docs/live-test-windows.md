@@ -84,16 +84,27 @@ In `ww` (workspace `C:\Temp\ww-live\proj`): "Run `cargo test` with process.run."
 
 ```powershell
 ww sandbox net presets
-ww sandbox net allow --preset python          # answer n: nothing is allowed
-ww sandbox net allow --preset github --yes --project
+ww sandbox net allow --global --preset python   # answer n: nothing is allowed
+ww sandbox net allow --global --preset github --yes
 ww sandbox net list
 ```
+
+The sandbox of this test must have been set up with `ww sandbox setup --network`: without it every process
+start that carries approved hosts fails with `network_unavailable` (the way out is `ww --net-off`, or revoking
+the hosts). The approvals are global (the user host list, every project); there is no per-project scope. A
+change of the list applies from the next tool call. For a single start, `ww --net-allow <host>` or
+`--net-preset <name>` needs no list.
+
+The automated tests prove the route from the list to the proxy (a listed host passes the allowlist, an unlisted
+host gets 403, a hard deny gives no network) on macOS and Linux against the real sandbox, and on Windows at the
+level of the run preparation with the real proxy; what the payload itself sees of the proxy (its environment and
+the fence from inside) is re-qualified only by the next live run of this section.
 
 In `ww`, each with process.run:
 
 1. `git clone https://github.com/rust-lang/rustlings.git C:\Temp\ww-live\proj\tmp-clone` → expected: works (also with the relative target `tmp-clone`, and `git init -q tmp-g1`; also `git -C . status` in the attached repo without "dubious ownership" and no `git credential-manager` attempt). Requires schema 17/18 and re-attaching the folder with `ww sandbox attach`.
-2. `python -m pip download --no-deps -d C:\Temp\ww-live\proj\tmp-pip requests` → expected: rejected; the receipt shows "Denied: pypi.org …" with a ready-made `ww sandbox net allow` command.
-3. Run the displayed command (or `--preset python --yes --project`), then repeat step 2 → expected: works.
+2. `python -m pip download --no-deps -d C:\Temp\ww-live\proj\tmp-pip requests` → expected: rejected; the receipt shows "denied hosts (requested by the sandbox, not verified): pypi.org …" with the per-run command `ww run --net-allow pypi.org` and a pointer to `ww sandbox net allow --global`.
+3. Approve with `ww sandbox net allow --global --preset python --yes` (or start `ww` with `--net-preset python`), then repeat step 2 → expected: works. The approval dialog lists "Reachable hosts" with their origin ("your user list (every project)" or "this process (...)").
 4. Payload console (schema 17/18, own hidden console): `cmd /d /c git --version` → expected: exit 0 and "git version …" in the output (previously crash 0xC0000008); `python -c "import subprocess; subprocess.run(['git','--version'])"` → expected: exit 0, the Git output is in the captured output. No console window appears on your desktop. One more process in the Job is normal (`conhost.exe`); the process limit must be at least 3.
 
 During a run, in a second PowerShell:
@@ -167,8 +178,10 @@ At the end the script prints a notice that the sandbox now needs `remove` + `set
 ww sandbox detach C:\Temp\ww-live\proj      # UAC; report lists open findings and skipped objects
 icacls C:\Temp\ww-live\proj                 # expected: no sandbox SIDs any more
 ww data list
-ww data purge --kind network-grants --all --dry-run
-ww data purge --kind network-grants --all
+ww sandbox net revoke --global <host>       # once for every host of step 6, or:
+ww data purge --kind network-hosts --all --include-config --dry-run
+ww data purge --kind network-hosts --all --include-config
+ww data purge --kind network-grants --all --dry-run   # only if older versions left per-project files
 ww sandbox remove --dry-run
 ww sandbox remove --remove-workspace        # UAC
 ww sandbox status                           # expected: not set up

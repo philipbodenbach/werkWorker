@@ -39,7 +39,8 @@ pub struct SetupArgs {
     /// Allow network for approved hosts (git, pip) through a local proxy. Adds loopback-only
     /// permit filters for the sandbox account on a fixed port range and a loopback exemption
     /// for its app container; unknown hosts stay blocked. Approve hosts afterwards with
-    /// `ww sandbox net allow <host>`.
+    /// `ww sandbox net allow --global <host>` (every project) or `--net-allow <host>` on
+    /// `ww run` / `ww tui` (this run only).
     #[arg(long)]
     pub network: bool,
     /// Loopback port range of the proxy, `START-END`, at most 16 ports inside 1024-65535
@@ -1887,7 +1888,8 @@ pub(crate) mod windows {
             limits: limits.clone(),
             ..Sandbox::default()
         };
-        crate::cli_sandbox::summary(&sandbox, false).await
+        crate::cli_sandbox::summary(&sandbox, false, crate::cli_sandbox_net::ListUse::NoSession)
+            .await
     }
 
     pub async fn setup(args: &SetupArgs, plain: bool) -> Result<()> {
@@ -2053,7 +2055,11 @@ pub(crate) mod windows {
         println!("\nSelf-check (starts a small program inside the sandbox)...\n");
         match sandbox.doctor().await {
             Ok(report) => {
-                let ctx = crate::cli_sandbox::context_for_blocking(&sandbox).await;
+                let ctx = crate::cli_sandbox::context_for_blocking(
+                    &sandbox,
+                    crate::cli_sandbox_net::ListUse::NoSession,
+                )
+                .await;
                 print!(
                     "{}",
                     crate::cli_sandbox::render_doctor(&report, &ctx, false)

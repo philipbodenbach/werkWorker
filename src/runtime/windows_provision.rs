@@ -1461,8 +1461,9 @@ fn load_checked(path: &Path, workspace: Option<&Path>) -> Result<Provisioning> {
     // `session_id` is informational only.
     check_user_binding(&manifest.host_sid, &host, current_session()?)?;
     // After every mandatory check above (the user binding included): the optional proxy
-    // policy is verified on its own; a problem downgrades this launch to "no network", a
-    // permit filter changed since setup refuses it.
+    // policy is verified on its own; a problem makes it `NetworkAccess::Unavailable` (a run with
+    // approved hosts then fails before the payload, a run without hosts is unaffected), a
+    // permit filter changed since setup refuses the launch.
     let network = network::verify_launch(&manifest, &mut guards)?;
     Ok(Provisioning {
         network,

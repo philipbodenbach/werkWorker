@@ -762,6 +762,68 @@ pub async fn run_leased(
     (result, free)
 }
 
+/// Like [`run_leased`], but the lease is polled for up to `wait` after the call returned: a
+/// start that failed after the job directory existed settles its cleanup on a blocking thread,
+/// and the lease is free once that settled. Returns the result and whether the lease became
+/// free within `wait`.
+pub async fn run_leased_settled(
+    sandbox: &Sandbox,
+    workspace: &Workspace,
+    writable: bool,
+    argv: &[String],
+    cancel: CancellationToken,
+    wait: Duration,
+) -> (crate::core::Result<ProcessOutput>, bool) {
+    let access = Arc::new(crate::parallel::WorkspaceAccess::default());
+    let lease = access
+        .try_acquire(workspace, true, "test")
+        .expect("a fresh access has no lease");
+    let result = sandbox
+        .run_managed(workspace, writable, argv, ".", cancel, None, Some(lease))
+        .await;
+    let started = Instant::now();
+    loop {
+        if access.try_acquire(workspace, true, "again").is_some() {
+            return (result, true);
+        }
+        if started.elapsed() > wait {
+            return (result, false);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Like [`run_leased`], but into the tree backend directly, past the static checks of
+/// `run_observed` (the failure rule's `refuse_unavailable_network` included). It proves what
+/// the backend itself does when approved hosts cannot be served: the network is decided before
+/// the review run file and the job directory exist, and the lease stays free.
+pub async fn run_backend_leased(
+    sandbox: &Sandbox,
+    workspace: &Workspace,
+    writable: bool,
+    argv: &[String],
+    cancel: CancellationToken,
+) -> (crate::core::Result<ProcessOutput>, bool) {
+    let access = Arc::new(crate::parallel::WorkspaceAccess::default());
+    let lease = access
+        .try_acquire(workspace, true, "test")
+        .expect("a fresh access has no lease");
+    let result = super::macos_tree::run(
+        sandbox,
+        workspace,
+        writable,
+        argv,
+        ".",
+        cancel,
+        None,
+        None,
+        Some(lease),
+    )
+    .await;
+    let free = access.try_acquire(workspace, true, "again").is_some();
+    (result, free)
+}
+
 /// Start a managed run, drop its future after `after`, and report how long it took until the
 /// lease was free again (`None` if it was not within `wait`).
 pub async fn drop_leased_run(

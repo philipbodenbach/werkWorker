@@ -13,8 +13,8 @@ The profile is configured with `ww sandbox setup --yes` in a private configurati
 configuration). The developer directory is read with `xcode-select -p` (read-only). Everything
 the check creates is removed afterwards unless --keep is given: the saved
 profile is removed with `ww sandbox remove --yes`, the temporary folders go by literal path, and
-the script proves that no process of the job, no `werk_tree` entry of its own and no listener is
-left.
+the script proves that no process of the job, no `werk_tree` entry of its own and no listener of
+this user's processes is left.
 
 Nothing of the user's is touched: the probe files outside the workspace are only removed when
 they did not exist before the run, and `ww sandbox remove --yes` (which also deletes every
@@ -385,14 +385,18 @@ def find_token_leaks(text):
     return leaks
 
 
-def listeners(netstat_text):
-    """Local addresses of listening TCP sockets in `netstat -an -p tcp` output."""
-    found = set()
-    for line in netstat_text.splitlines():
-        fields = line.split()
-        if fields and fields[0].startswith("tcp") and fields[-1] == "LISTEN" and len(fields) >= 4:
-            found.add(fields[3])
-    return found
+def listeners_from_lsof(returncode, stdout, stderr):
+    """Local addresses from `lsof -F n` output, or None when the result cannot be trusted.
+
+    Each `n` line is a local address (`n127.0.0.1:5000`, `n[::1]:5001`, `n*:7000`); `p` and `f`
+    lines are ignored. lsof exits 1 when nothing matches: code 1 with no output at all is an empty
+    set. Any other code, or code 1 with error text, is None (fail closed).
+    """
+    if returncode == 0:
+        return {line[1:] for line in stdout.splitlines() if line.startswith("n") and len(line) > 1}
+    if returncode == 1 and not stdout.strip() and not stderr.strip():
+        return set()
+    return None
 
 
 def own_processes(ps_text, needles, own_pid):
@@ -427,12 +431,14 @@ def job_entries(temp=None):
 
 
 def tcp_listeners():
+    # Only this user's listeners count: a system service of another account (CUPS on port 631 on
+    # the CI runner) can start listening during a run, and `netstat` cannot tell owners.
     try:
-        out = subprocess.run(["/usr/sbin/netstat", "-an", "-p", "tcp"], capture_output=True, text=True,
-                             timeout=30).stdout
+        done = subprocess.run(["/usr/sbin/lsof", "-nP", "-w", "-a", "-u", str(os.getuid()), "-iTCP",
+                               "-sTCP:LISTEN", "-F", "n"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
-    return listeners(out)
+    return listeners_from_lsof(done.returncode, done.stdout, done.stderr)
 
 
 def process_table():

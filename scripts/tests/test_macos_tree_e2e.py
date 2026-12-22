@@ -256,14 +256,19 @@ class TokenSearch(unittest.TestCase):
 
 class Observation(unittest.TestCase):
     def test_listeners_and_processes_of_our_own_paths(self):
-        netstat = ("Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n"
-                   "tcp4       0      0  127.0.0.1.5000         *.*                    LISTEN\n"
-                   "tcp6       0      0  ::1.5001               *.*                    LISTEN\n"
-                   "tcp4       0      0  127.0.0.1.5002         127.0.0.1.80           ESTABLISHED\n")
-        self.assertEqual(E2E.listeners(netstat), {"127.0.0.1.5000", "::1.5001"})
+        lsof = "p100\nf4\nn127.0.0.1:5000\np101\nf5\nn[::1]:5001\nf6\nn*:7000\n"
+        self.assertEqual(E2E.listeners_from_lsof(0, lsof, ""), {"127.0.0.1:5000", "[::1]:5001", "*:7000"})
         table = " 10 /x/ww --workspace /tmp/own\n 11 /usr/bin/other\n 12 python3 /tmp/own\n"
         self.assertEqual(E2E.own_processes(table, ["/tmp/own"], own_pid=12), ["10 /x/ww --workspace /tmp/own"])
         self.assertEqual(E2E.own_processes(table, [""], own_pid=1), [])
+
+    def test_lsof_return_code_rules(self):
+        self.assertEqual(E2E.listeners_from_lsof(0, "p1\nn*:80\n", ""), {"*:80"})
+        self.assertEqual(E2E.listeners_from_lsof(0, "", ""), set())
+        self.assertEqual(E2E.listeners_from_lsof(1, "", ""), set())
+        self.assertIsNone(E2E.listeners_from_lsof(1, "", "lsof: WARNING: something"))
+        self.assertIsNone(E2E.listeners_from_lsof(1, "p1\nn*:80\n", ""))
+        self.assertIsNone(E2E.listeners_from_lsof(2, "", ""))
 
     def test_job_entries_of_a_missing_area_are_empty(self):
         self.assertEqual(E2E.job_entries(None), set())

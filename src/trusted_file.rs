@@ -794,7 +794,8 @@ fn create_new_with(
 /// - macOS: the atomic creation without inherited ACL entries that the writer uses for its
 ///   temporary file (`openx_np`, `trusted_file_acl_macos.rs`); the descriptor is checked and a
 ///   file that fails is removed;
-/// - Windows: `CREATE_NEW` with the protected DACL.
+/// - Windows: `CREATE_NEW` with the protected DACL; a folder or junction at the path, which
+///   `CREATE_NEW` reports as "access denied", is mapped to "exists".
 ///
 /// An existing path is `ErrorKind::AlreadyExists`.
 pub(crate) fn create_new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
@@ -1673,11 +1674,24 @@ pub(crate) mod acl {
     /// [`create_protected_file`] with the raw OS error, so a caller can tell "exists"
     /// (`ErrorKind::AlreadyExists`) from a failure ([`create_new_private_file`]). The file is
     /// not shared for reading while it is held.
+    ///
+    /// `CREATE_NEW` reports a folder or a directory junction at the path as "access denied", not
+    /// as "file exists". When that error comes and `symlink_metadata` (which does not follow a
+    /// link) finds something at the path, the result is `ErrorKind::AlreadyExists` with the OS
+    /// error as its source. Any other failure, also a failed `symlink_metadata`, stays as it is.
     pub fn create_protected_file_io(path: &Path) -> std::io::Result<File> {
         let sddl = protected_sddl(false).map_err(|e| std::io::Error::other(e.message))?;
         let (attributes, _descriptor) =
             security_attributes(&sddl).map_err(|e| std::io::Error::other(e.message))?;
-        create_new_handle(path, &attributes, false)
+        create_new_handle(path, &attributes, false).map_err(|error| {
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                && std::fs::symlink_metadata(path).is_ok()
+            {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, error)
+            } else {
+                error
+            }
+        })
     }
 
     pub fn create_file_with_sddl(path: &Path, sddl: &str, share_read: bool) -> Result<File> {

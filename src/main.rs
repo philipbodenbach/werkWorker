@@ -2,6 +2,8 @@
 mod cli_cleanup;
 #[path = "cli_config.rs"]
 mod cli_config;
+#[path = "cli_config_files.rs"]
+mod cli_config_files;
 #[path = "cli_console.rs"]
 mod cli_console;
 #[path = "cli_data.rs"]
@@ -135,7 +137,8 @@ struct NetFlags {
     #[arg(long, value_name = "NAME")]
     net_preset: Vec<String>,
     /// Let `ww rpc` also use your own approved host list (network-hosts.json). `tui`, `run` and
-    /// `resume` always do; a host that wants exact control of its sessions leaves this off.
+    /// `resume` use it without this flag, unless `--net-off` or a `net.proxy` deny in `--grants`
+    /// switches it off; a host that wants exact control of its sessions leaves this off.
     #[arg(long)]
     net_user_hosts: bool,
     /// Use no approved network hosts in this process: not your host list, no `--net-allow`, and
@@ -615,6 +618,13 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                     .as_ref()
                     .map(|config| config.provisioning.clone())
                     .or_else(|| {
+                        // Documented exception to "never treat an inspection failure as no
+                        // file" (design F-3, D-H9): this is only the fallback of the audit,
+                        // which is about the whole host. The normal start loads the host file
+                        // loudly (`load_default()?` above), so a file that fails a check is
+                        // reported there, except when both `--native-sandbox-config` and
+                        // `--process-limits` are given: then the start does not load the host
+                        // file at all, and this is the only read of it.
                         werk_worker::native_host_config::load_default()
                             .ok()
                             .flatten()
@@ -883,7 +893,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                                 &profile
                             },
                             &cli.workspace,
-                            cli_setup::settings_path()?.parent().expect("config parent"),
+                            &cli_config_files::config_anchor()?,
                         )
                         .await?
                 }
@@ -918,7 +928,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                                 .scoped_profile(
                                     project.config.profile.as_deref().unwrap_or(&profile.name),
                                     &cli.workspace,
-                                    cli_setup::settings_path()?.parent().expect("config parent"),
+                                    &cli_config_files::config_anchor()?,
                                 )
                                 .await?
                         };
@@ -1060,7 +1070,7 @@ async fn execute_once(cli: Cli) -> Result<bool> {
                                 &profile
                             },
                             &cli.workspace,
-                            cli_setup::settings_path()?.parent().expect("config parent"),
+                            &cli_config_files::config_anchor()?,
                         )
                         .await?,
                     selected_workspace,
@@ -1205,13 +1215,8 @@ fn failed_tool_line(result: &ToolResult) -> Option<String> {
 }
 
 fn default_store_path() -> Result<PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
-    base.map(|base| base.join("werk-worker/sessions.sqlite"))
+    werk_worker::user_dirs::state_home()
+        .join("werk-worker/sessions.sqlite")
         .ok_or_else(|| {
             WorkerError::new(
                 "invalid_store",

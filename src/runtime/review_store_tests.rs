@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::review_guard::Settings;
 use crate::runtime::review_guard::test_support::Env;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -70,6 +71,94 @@ fn the_default_store_lies_below_a_hard_directory() {
         dirs.iter().any(|d| store.starts_with(d)),
         "{store:?} is not covered by {dirs:?}"
     );
+}
+
+/// The environment variable that tells [`guard_child`] which open to perform.
+const GUARD_CHILD_VAR: &str = "WW_REVIEW_GUARD_CHILD";
+
+/// The child half of the guard tests: does nothing unless the parent test asks for one open.
+/// The guard ends this process, so the open never returns when it works.
+#[test]
+fn guard_child() {
+    let Ok(entry) = std::env::var(GUARD_CHILD_VAR) else {
+        return;
+    };
+    let real = default_store_dir().unwrap();
+    let wait = Duration::from_millis(10);
+    let uid = unsafe { libc::geteuid() };
+    match entry.as_str() {
+        "open" => drop(Store::open(&real)),
+        "open_as" => drop(Store::open_as(&real, uid, wait)),
+        "open_existing" => drop(Store::open_existing(&real)),
+        "open_existing_as" => drop(Store::open_existing_as(&real, uid, wait)),
+        "dir_state" => drop(dir_state(&real, uid)),
+        "settings_open_store" => drop(Settings::standard().unwrap().open_store()),
+        "settings_open_existing_store" => drop(Settings::standard().unwrap().open_existing_store()),
+        other => panic!("unknown guard entry {other}"),
+    }
+}
+
+/// Runs [`guard_child`] for `entry` in a fresh process (this test binary, run again) with a
+/// private state home, and asserts that the guard ended it and touched nothing.
+fn assert_guard_ends_process(entry: &str) {
+    let state = tempfile::tempdir().unwrap();
+    let test = module_path!().split_once("::").unwrap().1;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{test}::guard_child")])
+        .args(["--nocapture", "--test-threads=1"])
+        .env(GUARD_CHILD_VAR, entry)
+        .env("XDG_STATE_HOME", state.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(GUARD_EXIT_CODE),
+        "{entry}: the guard did not end the process\n{stderr}"
+    );
+    assert!(
+        stderr.contains("a lib test opened the user's real review store at"),
+        "{entry}: {stderr}"
+    );
+    let left: Vec<_> = std::fs::read_dir(state.path()).unwrap().collect();
+    assert!(left.is_empty(), "{entry}: the guard touched {left:?}");
+}
+
+#[test]
+fn opening_the_real_store_ends_the_process() {
+    assert_guard_ends_process("open");
+}
+
+#[test]
+fn open_as_on_the_real_store_ends_the_process() {
+    assert_guard_ends_process("open_as");
+}
+
+#[test]
+fn open_existing_on_the_real_store_ends_the_process() {
+    assert_guard_ends_process("open_existing");
+}
+
+#[test]
+fn open_existing_as_on_the_real_store_ends_the_process() {
+    assert_guard_ends_process("open_existing_as");
+}
+
+#[test]
+fn dir_state_on_the_real_store_ends_the_process() {
+    assert_guard_ends_process("dir_state");
+}
+
+#[test]
+fn the_standard_settings_open_the_real_store_only_through_the_guard() {
+    assert_guard_ends_process("settings_open_store");
+    assert_guard_ends_process("settings_open_existing_store");
+}
+
+#[test]
+fn another_folder_is_not_guarded() {
+    let env = Env::new();
+    assert!(Store::open(&env.base().join("private")).is_ok());
 }
 
 #[test]

@@ -318,6 +318,24 @@ async fn read_optional(
     }
 }
 
+/// `<global>/profiles/<name>.toml` through the trusted reader with `global` as the anchor, at most
+/// 64 KiB. `Ok(None)` only when the file does not exist. The blocking read runs on the blocking
+/// pool; a task that did not finish is an error, never a panic or a missing file.
+async fn read_global_profile(global: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let anchor = global.to_path_buf();
+    let path = global.join("profiles").join(format!("{name}.toml"));
+    tokio::task::spawn_blocking(move || {
+        crate::trusted_file::read_trusted_in(&anchor, &path, 65_536)
+    })
+    .await
+    .map_err(|_| {
+        WorkerError::new(
+            "io_error",
+            "The profile read did not finish; the profile was not used",
+        )
+    })?
+}
+
 /// macOS and Linux counterpart of `project_metadata_trusted` (design P, 10.5 I2): a sandboxed
 /// program may have written `.werkworker/`, and the post-run check only blocks the next
 /// sandbox run, not host reads. Refused while the review store holds an open finding, an
@@ -585,12 +603,12 @@ impl Project {
             let bytes = if let Some(bytes) = local {
                 bytes
             } else {
-                let workspace = Workspace::open(global).await?;
-                optional(&workspace, &format!("profiles/{name}.toml"), 65_536)
-                    .await?
-                    .ok_or_else(|| {
-                        WorkerError::new("unknown_profile", "Custom profile not found")
-                    })?
+                // A profile of the user decides the tool set, so it is read with the trusted
+                // reader (the anchor is `global`): a missing file is `unknown_profile`, a file
+                // that fails the rule is a loud error with the fix (design D-H5).
+                read_global_profile(global, name).await?.ok_or_else(|| {
+                    WorkerError::new("unknown_profile", "Custom profile not found")
+                })?
             };
             let text = String::from_utf8(bytes)
                 .map_err(|_| WorkerError::new("invalid_profile", "Profile must be UTF-8"))?;
@@ -998,5 +1016,128 @@ mod review_store_trust_tests {
         std::fs::create_dir(fx.root.join(".vscode")).unwrap();
         guard.finish_blocking();
         assert_eq!(fx.read("AGENTS.md").await.unwrap().unwrap(), b"rules");
+    }
+}
+
+/// The user's own profiles (`<anchor>/profiles/<name>.toml`) go through the trusted reader with
+/// `global` as the anchor (design D-H4, D-H5). These tests call `read_global_profile`, the file
+/// part of `profile_inner`, because the other part reads the workspace-local profile, which
+/// consults the user's own review store (tests/project.rs covers the whole call on Linux CI).
+#[cfg(all(test, unix))]
+mod global_profile_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        anchor: std::path::PathBuf,
+        file: std::path::PathBuf,
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A 0700 anchor with `profiles/reviewer.toml` (0600).
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path().join("werkworker");
+        let folder = anchor.join("profiles");
+        std::fs::create_dir_all(&folder).unwrap();
+        mode(&anchor, 0o700);
+        mode(&folder, 0o700);
+        let file = folder.join("reviewer.toml");
+        std::fs::write(&file, b"schema_version = 1\n").unwrap();
+        mode(&file, 0o600);
+        Fixture {
+            _dir: dir,
+            anchor,
+            file,
+        }
+    }
+
+    async fn read(f: &Fixture) -> Result<Option<Vec<u8>>> {
+        read_global_profile(&f.anchor, "reviewer").await
+    }
+
+    #[tokio::test]
+    async fn a_trusted_profile_is_read_and_a_missing_one_is_none() {
+        let f = fixture();
+        assert_eq!(read(&f).await.unwrap().unwrap(), b"schema_version = 1\n");
+        assert_eq!(
+            read_global_profile(&f.anchor, "other").await.unwrap(),
+            None,
+            "missing stays missing (unknown_profile for the caller)"
+        );
+        let nowhere = f.anchor.join("nowhere");
+        assert_eq!(read_global_profile(&nowhere, "x").await.unwrap(), None);
+        assert!(!nowhere.exists(), "reading creates nothing");
+    }
+
+    #[tokio::test]
+    async fn a_profile_of_mode_0666_is_a_loud_error_with_the_fix() {
+        let f = fixture();
+        mode(&f.file, 0o666);
+        let error = read(&f).await.unwrap_err();
+        assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+        assert!(
+            error
+                .message
+                .ends_with(&format!("chmod go-w '{}', or delete it", f.file.display())),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_as_the_profile_is_a_loud_error() {
+        let f = fixture();
+        let real = f.anchor.join("real.toml");
+        std::fs::rename(&f.file, &real).unwrap();
+        symlink(&real, &f.file).unwrap();
+        let error = read(&f).await.unwrap_err();
+        assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+        assert!(error.message.contains("is a link"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn an_anchor_or_profiles_folder_of_mode_0775_is_a_loud_error_with_the_folder_fix() {
+        let f = fixture();
+        for folder in [f.anchor.clone(), f.file.parent().unwrap().to_path_buf()] {
+            mode(&folder, 0o775);
+            let error = read(&f).await.unwrap_err();
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            assert!(
+                error.message.ends_with(&format!(
+                    "run: find '{}' -type d -exec chmod go-w {{}} +",
+                    f.anchor.display()
+                )),
+                "{}",
+                error.message
+            );
+            mode(&folder, 0o700);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_over_the_limit_is_too_large() {
+        let f = fixture();
+        std::fs::write(&f.file, vec![b' '; 65_537]).unwrap();
+        mode(&f.file, 0o600);
+        assert_eq!(read(&f).await.unwrap_err().code, "trusted_file_too_large");
+    }
+
+    /// A name grants nothing: the name is listed while the file is untrusted, and reading it
+    /// fails.
+    #[tokio::test]
+    async fn the_name_of_an_untrusted_profile_is_listed_but_reading_it_fails() {
+        let f = fixture();
+        mode(&f.file, 0o666);
+        let workspace = tempfile::tempdir().unwrap();
+        let names = Project::profile_names(workspace.path(), &f.anchor)
+            .await
+            .unwrap();
+        assert!(names.contains(&"reviewer".to_owned()), "{names:?}");
+        assert!(read(&f).await.is_err());
     }
 }

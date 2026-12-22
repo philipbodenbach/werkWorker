@@ -31,15 +31,24 @@ else
   xcrun --find clang >/dev/null || die 'Install the Xcode command-line tools with xcode-select --install.'
 fi
 
+# A release binary must not carry the test seam of feature test-support (design D-H10 b).
+refuse_test_seam() {
+  if grep -aqF WW_TEST_TREE_TEMP_DIR "$1"; then
+    die "$1 contains the test seam WW_TEST_TREE_TEMP_DIR; build without feature test-support."
+  fi
+}
+
 cargo "$alias"
 build="${CARGO_TARGET_DIR:-target}/$target/release"
 for binary in werk-worker ww; do
   [[ -x "$build/$binary" ]] || die "Expected executable not found: $build/$binary"
+  refuse_test_seam "$build/$binary"
   "$build/$binary" --version
 done
 if [[ "$platform" == macos ]]; then
   # The process-tree helper is only started by ww with a fixed contract, never run here.
   [[ -x "$build/ww-macos-tree-supervisor" ]] || die "Expected executable not found: $build/ww-macos-tree-supervisor"
+  refuse_test_seam "$build/ww-macos-tree-supervisor"
 fi
 reference=$(mktemp -d)
 trap 'rm -rf -- "$reference"' EXIT

@@ -576,6 +576,18 @@ pub(super) fn is_job_entry_name(name: &str) -> bool {
     is_job_id(name.strip_suffix(PRIVATE_SUFFIX).unwrap_or(name))
 }
 
+/// Releases a lock taken only to probe `owner.lock`, for every duplicate of its descriptor.
+///
+/// A flock belongs to the open file description, so closing the descriptor does not release it
+/// while a child forked by another thread still holds a duplicate (until that child execs or
+/// exits). `LOCK_UN` releases it at once. Locks a live job holds on purpose are not released
+/// here.
+fn release_probe_lock(lock: File) {
+    // SAFETY: `lock` is an open descriptor owned by this function.
+    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    drop(lock);
+}
+
 /// Orphaned entries under `<base>/werk_tree`, sorted:
 /// - job directories whose `owner.lock` can be locked (no live owner);
 /// - job directories without `owner.lock` that are older than 60 s;
@@ -623,7 +635,7 @@ pub(super) fn list_orphans_in(base: &Path) -> Result<Vec<PathBuf>> {
             continue;
         };
         // Shared lock at open, never O_CREAT: the probe cannot create the file or take it from
-        // a live owner, and the lock is released when `lock` drops.
+        // a live owner, and the lock is released by `release_probe_lock`.
         match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | O_SHLOCK)
@@ -640,6 +652,7 @@ pub(super) fn list_orphans_in(base: &Path) -> Result<Vec<PathBuf>> {
                         && std::fs::symlink_metadata(path.join("owner.lock"))
                             .is_ok_and(|now| now.dev() == opened.dev() && now.ino() == opened.ino())
                 });
+                release_probe_lock(lock);
                 if linked {
                     orphans.push(path);
                 }
@@ -675,6 +688,28 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_released_probe_lock_is_free_while_a_duplicate_descriptor_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owner.lock");
+        std::fs::write(&path, b"").unwrap();
+        let probe = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | O_SHLOCK)
+            .open(&path)
+            .unwrap();
+        // What a child forked at this moment inherits.
+        let duplicate = probe.try_clone().unwrap();
+        release_probe_lock(probe);
+        let other = File::open(&path).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "the duplicate descriptor still holds the probe lock"
+        );
+        drop(duplicate);
+    }
 
     /// A running job: the child (process group leader) and its fingerprint directory.
     struct Job {

@@ -6,17 +6,13 @@
 //! The file selects the Windows process-tree provisioning, the Linux process-tree toolchain or
 //! the macOS process-tree profile and the process limits when the host did not pass
 //! `--native-sandbox-config` / `--process-limits`. It is host-owned trusted input and is never
-//! read from a workspace. On Linux and macOS it is only accepted when it is a plain file
-//! (never a symlink) owned by the current user or root and neither it nor its directory is
-//! writable by group or others.
-//! On Windows it is only accepted when
+//! read from a workspace. It is read and written through `crate::trusted_file` with the anchor
+//! `<config root>/werkworker` (its own folder), so the one folder rule of that module applies on
+//! every platform: the file and the anchor are not links, are owned by the current user or root
+//! (Windows: Administrators or SYSTEM), and cannot be written by anyone else (Windows: no other
+//! principal in the DACL; macOS: no extended-ACL entry either).
 //!
-//! - it is an ordinary file (no reparse point),
-//! - it is owned by the current user, Administrators or SYSTEM, and
-//! - neither the file nor its directory grants write, delete or ACL-change access to
-//!   anyone except SYSTEM, Administrators and the current user.
-//!
-//! The file is written with a protected DACL (SYSTEM, Administrators, current user).
+//! The file is written with mode 0600 or a protected DACL (SYSTEM, Administrators, current user).
 use crate::core::{Result, WorkerError};
 use crate::runtime::{
     LinuxProcessTreeConfig, MacosProcessTreeConfig, NativeSandboxConfig, ProcessLimits,
@@ -159,49 +155,49 @@ fn invalid(message: impl Into<String>) -> WorkerError {
     WorkerError::new("invalid_sandbox_config", message)
 }
 
-/// Per-user configuration root: `%APPDATA%` on Windows, else `$XDG_CONFIG_HOME` or
-/// `$HOME/.config`. The `werkworker` folder below it holds `config.json` and the host file.
-pub fn user_config_root() -> Option<PathBuf> {
-    config_root_from(
-        cfg!(windows),
-        std::env::var_os("APPDATA"),
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
-    )
-}
-
-fn config_root_from(
-    windows: bool,
-    appdata: Option<std::ffi::OsString>,
-    xdg: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    if windows {
-        appdata.map(PathBuf::from)
-    } else {
-        xdg.map(PathBuf::from)
-            .or_else(|| home.map(|home| PathBuf::from(home).join(".config")))
-    }
-}
-
 /// `%APPDATA%\werkworker\native-sandbox.json` on Windows and
 /// `$XDG_CONFIG_HOME/werkworker/native-sandbox.json` (else `~/.config/...`) on Linux and
-/// macOS; `None` on other systems.
+/// macOS; `None` on other systems. The root comes from [`crate::user_dirs::config_root`].
 pub fn default_path() -> Option<PathBuf> {
     if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         return None;
     }
-    let root = user_config_root().filter(|root| !root.as_os_str().is_empty())?;
-    Some(root.join("werkworker").join("native-sandbox.json"))
+    crate::user_dirs::config_anchor().join("native-sandbox.json")
 }
 
 /// Load the default file. `Ok(None)` when none exists (or on an unsupported system); an existing file that
-/// fails any trust check is an error, never silently ignored.
+/// fails any trust check, or that cannot be inspected at all, is an error, never silently
+/// ignored.
 pub fn load_default() -> Result<Option<HostConfig>> {
-    match default_path() {
-        Some(path) if path.symlink_metadata().is_ok() => load(&path).map(Some),
+    load_at(default_path())
+}
+
+/// [`load_default`] for a given default path (the tests inject one).
+fn load_at(path: Option<PathBuf>) -> Result<Option<HostConfig>> {
+    match path {
+        Some(path) if exists(&path)? => load(&path).map(Some),
         _ => Ok(None),
     }
+}
+
+/// Whether something is at `path`: not found is `false`, a link counts as present, and any
+/// other failure to inspect it is an error (`invalid_sandbox_config`), never "absent" (design
+/// F-3). The one helper for every place that asks before it loads the host file.
+pub fn exists(path: &Path) -> Result<bool> {
+    crate::trusted_file::exists(path).map_err(host_error)
+}
+
+#[cfg(unix)]
+pub use crate::trusted_file::{
+    FileToCheck, FolderFix, TightenEntry, apply_folder_fix, fix_json, fix_text,
+};
+
+/// The plan of the folder fix of setup for the host file `host_file` in `anchor` (see
+/// `trusted_file::plan_folder_fix`). A tree that cannot be inspected is an
+/// `invalid_sandbox_config`, like every other failure to inspect the host file (`exists`).
+#[cfg(unix)]
+pub fn plan_folder_fix(anchor: &Path, host_file: &Path, euid: u32) -> Result<FolderFix> {
+    crate::trusted_file::plan_folder_fix(anchor, host_file, euid).map_err(host_error)
 }
 
 /// Load and verify `path`, then parse it. A non-empty `macos_toolchain_dirs` is validated
@@ -221,9 +217,79 @@ pub fn load(path: &Path) -> Result<HostConfig> {
 /// so the removal of a setup still works when a saved directory has vanished or become
 /// invalid. Never used to build a sandbox.
 pub fn load_unvalidated(path: &Path) -> Result<HostConfig> {
-    let bytes = read_trusted(path)?;
+    let bytes = read_trusted_with(&anchor(path), path)?;
     serde_json::from_slice(&bytes).map_err(|e| {
         invalid(format!(
+            "{} is not a valid host sandbox configuration: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Why `ww data` could not use the host file (design F-9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListingFailure {
+    /// Nothing is at the path.
+    Missing,
+    /// The file fails the trust check or is too large. The reason is the message of
+    /// `trusted_file`, with the fix. Nothing in the file is used.
+    Untrusted(String),
+    /// An I/O error while the content was read, after the trust checks passed. Nothing in the
+    /// file is used. A refused open or a folder that cannot be searched (`EACCES`) is not this:
+    /// the reader reports it as `trusted_file_untrusted`, so it is [`Untrusted`](Self::Untrusted).
+    Unreadable(String),
+    /// The file is trusted but is not a valid host configuration.
+    Invalid(String),
+}
+
+impl ListingFailure {
+    /// The text of a listing: `untrusted: <reason>`, `unreadable: <reason>` or
+    /// `invalid: <reason>`.
+    pub fn describe(&self) -> String {
+        match self {
+            ListingFailure::Missing => "unreadable: the file does not exist".into(),
+            ListingFailure::Untrusted(reason) => format!("untrusted: {reason}"),
+            ListingFailure::Unreadable(reason) => format!("unreadable: {reason}"),
+            ListingFailure::Invalid(reason) => format!("invalid: {reason}"),
+        }
+    }
+
+    /// The failure of a read by its code: a rule failure (`trusted_file_untrusted`,
+    /// `trusted_file_too_large`) is `Untrusted`; any other failure (an I/O error while the
+    /// content was read) is `Unreadable`.
+    pub fn from_read_error(code: &str, message: String) -> Self {
+        if code == crate::trusted_file::UNTRUSTED || code == crate::trusted_file::TOO_LARGE {
+            ListingFailure::Untrusted(message)
+        } else {
+            ListingFailure::Unreadable(message)
+        }
+    }
+
+    /// The bare reason, without the `untrusted:` or `unreadable:` label.
+    pub fn reason(&self) -> &str {
+        match self {
+            ListingFailure::Missing => "the file does not exist",
+            ListingFailure::Untrusted(reason)
+            | ListingFailure::Unreadable(reason)
+            | ListingFailure::Invalid(reason) => reason,
+        }
+    }
+}
+
+/// Reads the host file at `path` for `ww data`, through the same trusted reader as the start,
+/// with the anchor of [`user_dirs::anchor_for`](crate::user_dirs::anchor_for) (design F-9). No
+/// validation of `macos_toolchain_dirs` (a listing and a purge must work for a file whose saved
+/// directory has vanished). A caller takes data only from an `Ok` result: a file that cannot be
+/// used gives no purge target. A site that refuses something must refuse for every case but
+/// `Missing`, because ww cannot tell what such a file points to.
+pub fn read_for_listing(path: &Path) -> std::result::Result<HostConfig, ListingFailure> {
+    let bytes = match crate::trusted_file::read_trusted_in(&anchor(path), path, MAX_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(ListingFailure::Missing),
+        Err(error) => return Err(ListingFailure::from_read_error(&error.code, error.message)),
+    };
+    serde_json::from_slice(&bytes).map_err(|e| {
+        ListingFailure::Invalid(format!(
             "{} is not a valid host sandbox configuration: {e}",
             path.display()
         ))
@@ -313,9 +379,17 @@ fn host_error(error: WorkerError) -> WorkerError {
     }
 }
 
-/// A missing file is an error here (callers check for existence first where it may be absent).
-fn read_trusted(path: &Path) -> Result<Vec<u8>> {
-    match crate::trusted_file::read_trusted(path, MAX_BYTES) {
+/// The anchor of the host file: `<config root>/werkworker` for the path of [`default_path`]
+/// (`user_dirs::config_anchor`), else (a path that a test or an option gives) its own folder.
+/// The file lies directly in the anchor, so its chain is that one folder.
+fn anchor(path: &Path) -> PathBuf {
+    crate::user_dirs::anchor_for(path)
+}
+
+/// Reads the host file with the trusted reader and the anchor the caller gives. A missing file is
+/// an error here (callers check for existence first where it may be absent).
+fn read_trusted_with(anchor: &Path, path: &Path) -> Result<Vec<u8>> {
+    match crate::trusted_file::read_trusted_in(anchor, path, MAX_BYTES) {
         Ok(Some(bytes)) => Ok(bytes),
         Ok(None) => Err(invalid(format!("{} does not exist", path.display()))),
         Err(error) => Err(host_error(error)),
@@ -323,7 +397,7 @@ fn read_trusted(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn write_protected(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::trusted_file::write_trusted(path, bytes).map_err(host_error)
+    crate::trusted_file::write_trusted_in(&anchor(path), path, bytes).map_err(host_error)
 }
 
 /// SID of the current process user.
@@ -556,21 +630,39 @@ mod unix_tests {
         }
     }
 
+    /// F-3 and m-1: "not found" means no host file, and so does a path below a regular file
+    /// (nothing can exist there; Windows says the same). A path that cannot be inspected
+    /// (a folder without search permission) is an error at the start, never `Ok(None)`. Catches:
+    /// `symlink_metadata().is_ok()` as the test for presence; `ENOTDIR` as an error.
     #[test]
-    fn the_config_root_follows_xdg_then_home_and_appdata_on_windows() {
-        let os = |text: &str| Some(std::ffi::OsString::from(text));
-        assert_eq!(
-            config_root_from(false, os("A"), os("/x"), os("/h")),
-            Some(PathBuf::from("/x"))
+    fn load_default_does_not_take_an_uninspectable_path_for_no_file() {
+        let dir = private_dir();
+        let path = dir.path().join("werkworker").join("native-sandbox.json");
+        assert!(load_at(Some(path.clone())).unwrap().is_none());
+        assert!(load_at(None).unwrap().is_none());
+        save(&path, &linux_config()).unwrap();
+        assert!(load_at(Some(path)).unwrap().is_some());
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        // A regular file in the place of a folder: missing, as on Windows.
+        assert!(
+            load_at(Some(blocker.join("werkworker").join("native-sandbox.json")))
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(
-            config_root_from(false, os("A"), None, os("/h")),
-            Some(PathBuf::from("/h/.config"))
-        );
-        assert_eq!(config_root_from(false, None, None, None), None);
-        assert_eq!(
-            config_root_from(true, os("appdata"), os("/x"), os("/h")),
-            Some(PathBuf::from("appdata"))
+        // A folder that cannot be searched: an error.
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let file = closed.join("werkworker").join("native-sandbox.json");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = load_at(Some(file));
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "invalid_sandbox_config");
+        assert!(
+            error.message.starts_with("cannot inspect "),
+            "{}",
+            error.message
         );
     }
 
@@ -927,5 +1019,64 @@ mod unix_tests {
                 ..setup_limits.clone()
             }
         ));
+    }
+}
+
+/// `read_for_listing` (design F-9), on every platform with a folder of its own as the anchor.
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    fn file_in(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("werkworker").join("native-sandbox.json")
+    }
+
+    #[test]
+    fn a_missing_a_valid_and_an_invalid_file_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_in(&dir);
+        assert_eq!(
+            read_for_listing(&path).unwrap_err(),
+            ListingFailure::Missing
+        );
+        crate::trusted_file::write_trusted(&path, br#"{"process_limits":null}"#).unwrap();
+        assert!(read_for_listing(&path).is_ok());
+        crate::trusted_file::write_trusted(&path, b"{ not json").unwrap();
+        let failure = read_for_listing(&path).unwrap_err();
+        assert!(matches!(failure, ListingFailure::Invalid(_)), "{failure:?}");
+        assert!(failure.describe().starts_with("invalid: "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_fails_the_rule_is_untrusted_and_nothing_in_it_is_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_in(&dir);
+        crate::trusted_file::write_trusted(&path, br#"{"macos_toolchain_dirs":["/x"]}"#).unwrap();
+        assert!(read_for_listing(&path).is_ok(), "baseline");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let failure = read_for_listing(&path).unwrap_err();
+        assert!(
+            matches!(failure, ListingFailure::Untrusted(_)),
+            "{failure:?}"
+        );
+        assert!(failure.describe().starts_with("untrusted: "));
+        assert!(failure.reason().contains("writable by group or others"));
+    }
+
+    /// N-5: only a rule failure is "untrusted"; any other read failure is "unreadable".
+    #[test]
+    fn a_plain_read_failure_is_unreadable_not_untrusted() {
+        let io = ListingFailure::from_read_error("io_error", "denied".into());
+        assert_eq!(io, ListingFailure::Unreadable("denied".into()));
+        assert_eq!(io.describe(), "unreadable: denied");
+        for code in [
+            crate::trusted_file::UNTRUSTED,
+            crate::trusted_file::TOO_LARGE,
+        ] {
+            let rule = ListingFailure::from_read_error(code, "r".into());
+            assert_eq!(rule, ListingFailure::Untrusted("r".into()), "{code}");
+        }
     }
 }

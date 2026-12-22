@@ -508,35 +508,34 @@ fn ca_bundle_path() -> PathBuf {
 
 /// The CA check of the network option with the system bundle, as an error of the failure rule.
 pub(super) fn ca_readiness() -> Result<()> {
-    ca_bundle_ok(&ca_bundle_path(), Path::new(CA_DIR)).map_err(net_failure::ca_missing)
+    ca_bundle_ok(&ca_bundle_path(), Path::new(CA_DIR))
+        .map_err(|problem| net_failure::ca_missing(net_failure::Detail::Fixed(problem)))
 }
 
 /// The CA bundle the sandbox trusts must be one a local user cannot have planted: inside
 /// `/private/etc/ssl` after resolving links, a regular file owned by root, and neither it nor
-/// any directory above it writable by group or others.
-fn ca_bundle_ok(path: &Path, dir: &Path) -> std::result::Result<(), String> {
+/// any directory above it writable by group or others. A problem is one fixed sentence: it
+/// reaches the model, so it names no path.
+fn ca_bundle_ok(path: &Path, dir: &Path) -> std::result::Result<(), &'static str> {
     let real = std::fs::canonicalize(path).map_err(|_| "the CA bundle does not exist")?;
     let dir = std::fs::canonicalize(dir).map_err(|_| "the CA directory does not exist")?;
     if !real.starts_with(&dir) {
-        return Err(format!(
-            "the CA bundle does not resolve into {}",
-            dir.display()
-        ));
+        return Err("the CA bundle does not resolve into the system certificate directory");
     }
     let root_private = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
     let metadata = std::fs::metadata(&real).map_err(|_| "the CA bundle cannot be read")?;
-    if !metadata.is_file() || !root_private(&metadata) {
-        return Err(
-            "the CA bundle must be a regular file owned by root and not writable by others".into(),
-        );
+    if !metadata.is_file() {
+        return Err("the CA bundle is not a regular file");
+    }
+    if !root_private(&metadata) {
+        return Err("the CA bundle must be owned by root and not writable by others");
     }
     for directory in real.ancestors().skip(1) {
         let metadata = std::fs::metadata(directory).map_err(|_| "a CA directory cannot be read")?;
         if !root_private(&metadata) {
-            return Err(format!(
-                "{} must be owned by root and not writable by others",
-                directory.display()
-            ));
+            return Err(
+                "a directory above the CA bundle must be owned by root and not writable by others",
+            );
         }
     }
     Ok(())
@@ -1270,6 +1269,28 @@ fn setup_error(stage: u64, detail: i64) -> WorkerError {
     }
 }
 
+/// The error of a start gate check that failed with `why`. In a network run the text of `why`
+/// never reaches the error (it can name host paths and the error goes to the model): a failure
+/// that concerns the proxy becomes the `network_unavailable` of the failure rule, every other
+/// one a fixed `sandbox_unavailable` sentence that points to `ww sandbox doctor`. Without the
+/// network the text stays as it was.
+fn gate_failure(network: bool, why: &str) -> WorkerError {
+    if !network {
+        return unavailable(format!(
+            "The sandbox process failed the start gate check: {why}"
+        ));
+    }
+    if why.contains("proxy") {
+        return net_failure::unavailable(
+            net_failure::Reason::ProxyStart,
+            net_failure::Detail::Fixed("the sandbox process failed the start gate check"),
+        );
+    }
+    unavailable(
+        "The sandbox process failed the start gate check; run `ww sandbox doctor` and retry",
+    )
+}
+
 /// Errors that a `done` event stands for, or `None` for an outcome that is a result.
 fn done_error(done: &Value) -> Option<WorkerError> {
     let reason = done["reason"].as_str().unwrap_or("");
@@ -1539,18 +1560,25 @@ async fn run_launched(
             if hooks::get().fail_proxy_start {
                 return Err(net_failure::unavailable(
                     net_failure::Reason::ProxyStart,
-                    "forced by a test hook",
+                    net_failure::Detail::Fixed("forced by a test hook"),
                 ));
             }
-            let listeners = net_proxy::server::bind_loopback_dual_strict().map_err(|error| {
+            let listeners = net_proxy::server::bind_loopback_dual_strict().map_err(|_| {
                 net_failure::unavailable(
                     net_failure::Reason::Listener,
-                    format!("{}; IPv6 loopback is required", error.message),
+                    net_failure::Detail::Fixed(
+                        "the IPv4 and IPv6 loopback addresses could not both be bound",
+                    ),
                 )
             })?;
             let port = listeners[0]
                 .local_addr()
-                .map_err(|error| net_failure::unavailable(net_failure::Reason::Listener, error))?
+                .map_err(|error| {
+                    net_failure::unavailable(
+                        net_failure::Reason::Listener,
+                        net_failure::Detail::of(&error),
+                    )
+                })?
                 .port();
             let secret = net_proxy::server::generate_token();
             note_token(&secret);
@@ -1566,8 +1594,8 @@ async fn run_launched(
                 resolver,
             )
             .await
-            .map_err(|error| {
-                net_failure::unavailable(net_failure::Reason::ProxyStart, error.message)
+            .map_err(|_| {
+                net_failure::unavailable(net_failure::Reason::ProxyStart, net_failure::Detail::None)
             })?;
             guard.proxy = Some(handle);
             network = Some((port, cargo));
@@ -1770,13 +1798,7 @@ async fn run_launched(
                             guard.stop();
                         }
                         Gate::Failed(why) => {
-                            let message =
-                                format!("The sandbox process failed the start gate check: {why}");
-                            admission_error = Some(if network.is_some() && why.contains("proxy") {
-                                net_failure::unavailable(net_failure::Reason::ProxyStart, message)
-                            } else {
-                                unavailable(message)
-                            });
+                            admission_error = Some(gate_failure(network.is_some(), &why));
                         }
                     }
                     break;
@@ -2519,13 +2541,44 @@ mod tests {
         // A bundle that does not exist is an error of the rule, with this platform's fix.
         let reason = ca_bundle_ok(Path::new("/nonexistent/ca.pem"), Path::new(CA_DIR))
             .expect_err("a missing bundle is not trusted");
-        let error = net_failure::ca_missing(reason);
+        let error = net_failure::ca_missing(net_failure::Detail::Fixed(reason));
         assert_eq!(error.code, "sandbox_network_ca_missing");
+        assert!(!error.message.contains("nonexistent"), "{}", error.message);
         assert!(
             error.message.contains("/private/etc/ssl/cert.pem"),
             "{}",
             error.message
         );
+    }
+
+    /// A start gate failure in a network run reaches the model: no part of its text may be in
+    /// the error. Outside a network run the text stays as it was.
+    #[test]
+    fn a_gate_failure_in_a_network_run_carries_no_text_of_the_check() {
+        let proxy = "the proxy listener of /Users/someone/x proxy is not owned by the helper";
+        let error = gate_failure(true, proxy);
+        assert_eq!(error.code, "network_unavailable", "{}", error.message);
+        assert!(error.message.contains("the program did not start"));
+        let other = "the canary of /Users/someone/x leaked";
+        let error = gate_failure(true, other);
+        assert_eq!(error.code, "sandbox_unavailable", "{}", error.message);
+        assert!(
+            error.message.contains("ww sandbox doctor"),
+            "{}",
+            error.message
+        );
+        for (why, error) in [(proxy, gate_failure(true, proxy)), (other, error)] {
+            for part in [why, "/Users", "someone", "canary", "listener of"] {
+                assert!(!error.message.contains(part), "{part}: {}", error.message);
+            }
+        }
+        // Without the network the text stays: the general audit of tool errors is out of scope.
+        let error = gate_failure(false, other);
+        assert_eq!(error.code, "sandbox_unavailable");
+        assert!(error.message.contains(other), "{}", error.message);
+        let error = gate_failure(false, proxy);
+        assert_eq!(error.code, "sandbox_unavailable");
+        assert!(error.message.contains(proxy), "{}", error.message);
     }
 
     #[test]

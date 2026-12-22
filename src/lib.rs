@@ -39,7 +39,9 @@ pub mod sessions;
 pub mod skills;
 pub mod tools;
 pub mod transport;
-pub(crate) mod trusted_file;
+#[doc(hidden)]
+pub mod trusted_file;
+pub mod user_dirs;
 mod work_cycle;
 mod working_state;
 

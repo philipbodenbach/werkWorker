@@ -285,6 +285,18 @@ async fn custom_profiles_tools_skills_and_explicit_access_are_separate() {
         "profiles/reviewer.toml",
         &toml::to_string(&custom).unwrap(),
     );
+    // The user's own profile is read with the trusted reader: not writable by group or others,
+    // whatever the umask of the machine is.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = global.path().join("profiles/reviewer.toml");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            file.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
     write(
         dir.path(),
         CONFIG,
@@ -339,6 +351,76 @@ async fn custom_profiles_tools_skills_and_explicit_access_are_separate() {
             .skills,
         ["unknown"]
     );
+}
+/// Design D-H5 row `profiles/<name>.toml`: a profile of the user that fails the trust check is a
+/// loud error with the fix (never "unknown" and never used); a missing one is `unknown_profile`.
+#[tokio::test]
+async fn an_untrusted_global_profile_is_a_loud_error_and_a_missing_one_is_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let global = tempfile::tempdir().unwrap();
+    let custom = AgentProfile {
+        schema_version: 1,
+        name: "reviewer".into(),
+        prompt: "global marker".into(),
+        tools: vec!["files.read".into()],
+        skills: vec![],
+    };
+    write(
+        global.path(),
+        "profiles/reviewer.toml",
+        &toml::to_string(&custom).unwrap(),
+    );
+    let file = global.path().join("profiles/reviewer.toml");
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    mode(global.path(), 0o700);
+    mode(file.parent().unwrap(), 0o700);
+    mode(&file, 0o600);
+    let project = Project::load(dir.path()).await.unwrap();
+    assert_eq!(
+        project
+            .profile("reviewer", dir.path(), global.path())
+            .await
+            .unwrap()
+            .prompt,
+        "global marker"
+    );
+    assert_eq!(
+        project
+            .profile("absent", dir.path(), global.path())
+            .await
+            .unwrap_err()
+            .code,
+        "unknown_profile"
+    );
+    mode(&file, 0o666);
+    let error = project
+        .profile("reviewer", dir.path(), global.path())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+    assert!(
+        error
+            .message
+            .ends_with(&format!("chmod go-w '{}', or delete it", file.display())),
+        "{}",
+        error.message
+    );
+    mode(&file, 0o600);
+    mode(global.path(), 0o775);
+    let error = project
+        .scoped_profile("reviewer", dir.path(), global.path())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+    assert!(
+        error.message.contains("-type d -exec chmod go-w"),
+        "{}",
+        error.message
+    );
+    mode(global.path(), 0o700);
 }
 #[tokio::test]
 async fn save_detects_conflicts_and_never_grants_authority() {

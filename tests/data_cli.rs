@@ -29,7 +29,9 @@ impl Fx {
         let fx = Self {
             root: tempfile::tempdir().unwrap(),
         };
-        for name in ["home", "appdata", "data", "state", "tmp", "install", "work"] {
+        for name in [
+            "home", "appdata", "data", "state", "tmp", "tree", "install", "work",
+        ] {
             fs::create_dir_all(fx.p(name)).unwrap();
         }
         fx
@@ -69,6 +71,9 @@ impl Fx {
             ("TMPDIR", "tmp"),
             ("TMP", "tmp"),
             ("TEMP", "tmp"),
+            // macOS: the tree-orphan area of `ww tmp` and `ww sandbox` is private too (the seam
+            // exists in test builds only).
+            ("WW_TEST_TREE_TEMP_DIR", "tree"),
             ("WERK_WORKER_INSTALL_DIR", "install"),
         ] {
             command.env(variable, self.p(name));
@@ -225,6 +230,8 @@ async fn populate(fx: &Fx) -> (Stored, Stored) {
     old(&fx.artifacts().join("artifact_loose"));
     // Settings.
     fx.write(&fx.cfg().join("config.json"), "{}");
+    // The saved layout of the TUI belongs to the kind `config`.
+    fx.write(&fx.cfg().join("ui.json"), "{\"layout\":\"cockpit\"}");
     fx.write(&fx.cfg().join("observe-api-key"), "0123456789abcdef0123");
     fx.write(
         &fx.cfg().join("native-sandbox.json"),
@@ -326,7 +333,8 @@ async fn list_reports_every_kind_with_path_size_count_and_state() {
     assert_eq!(artifacts["items"], 3);
     // One referenced and expired, one unreferenced and older than the retention.
     assert_eq!(artifacts["state"], "2 expired");
-    assert_eq!(find(&list, "config")["items"], 1);
+    // `config.json` and `ui.json`.
+    assert_eq!(find(&list, "config")["items"], 2);
     assert_eq!(find(&list, "host-config")["items"], 1);
     assert_eq!(find(&list, "observe-key")["items"], 1);
     let connections = find(&list, "connections");
@@ -429,7 +437,9 @@ async fn dry_run_never_deletes_and_each_kind_purges_only_itself() {
     purge("access", &["--include-config"]);
     assert!(!fx.cfg().join("workspace-access").exists());
     assert!(fx.cfg().join("config.json").exists());
+    assert!(fx.cfg().join("ui.json").exists());
     purge("config", &["--include-config"]);
+    assert!(!fx.cfg().join("ui.json").exists());
     assert!(!fx.cfg().exists(), "{:?}", fx.remaining("appdata"));
 }
 
@@ -523,6 +533,89 @@ async fn settings_need_include_config_and_all_skips_them_without_it() {
             .code()
             != Some(0)
     );
+}
+
+/// `ww data` reads the saved files with the reader of the program (design F-9): an access file
+/// and a host configuration that others can write are listed as untrusted.
+#[cfg(unix)]
+#[test]
+fn untrusted_access_and_host_files_are_listed_as_untrusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let mode = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let access = fx.cfg().join("workspace-access/v2-abc.json");
+    let host = fx.cfg().join("native-sandbox.json");
+    fx.write(&access, r#"{"workspace_identity":"w"}"#);
+    fx.write(&host, r#"{"process_limits":null}"#);
+    for folder in [fx.cfg(), access.parent().unwrap().to_path_buf()] {
+        mode(&folder, 0o700);
+    }
+    for file in [&access, &host] {
+        mode(file, 0o600);
+    }
+    let detail = |kind: &str| {
+        fx.kind(kind)["entries"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(
+        !detail("access").starts_with("untrusted"),
+        "{}",
+        detail("access")
+    );
+    assert!(!detail("host-config").starts_with("untrusted"));
+    for file in [&access, &host] {
+        mode(file, 0o666);
+    }
+    for kind in ["access", "host-config"] {
+        let text = detail(kind);
+        assert!(text.starts_with("untrusted: "), "{kind}: {text}");
+        assert!(text.contains("chmod go-w"), "{kind}: {text}");
+    }
+    // A folder that others can write makes the files untrusted too.
+    for file in [&access, &host] {
+        mode(file, 0o600);
+    }
+    mode(&fx.cfg(), 0o775);
+    for kind in ["access", "host-config"] {
+        let text = detail(kind);
+        assert!(text.starts_with("untrusted: "), "{kind}: {text}");
+        assert!(text.contains("-type d -exec chmod go-w"), "{kind}: {text}");
+    }
+    mode(&fx.cfg(), 0o700);
+}
+
+/// `ww observe key generate` through the real binary (design D-H4, F-10): exclusive without
+/// `--force`, an atomic replace with it, and a refusal with the fix in a folder others can write.
+#[cfg(unix)]
+#[test]
+fn observe_key_generate_is_exclusive_replaces_atomically_and_refuses_an_untrusted_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let key = fx.cfg().join("observe-api-key");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let first = fx.output(&["observe", "key", "generate"]);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(mode(&key), 0o600);
+    let before = fs::read(&key).unwrap();
+    let error = fx.failure(&["observe", "key", "generate"]);
+    assert!(error.contains("An exporter key already exists"), "{error}");
+    assert_eq!(fs::read(&key).unwrap(), before);
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o666)).unwrap();
+    let forced = fx.output(&["observe", "key", "generate", "--force"]);
+    assert!(forced.status.success(), "{forced:?}");
+    assert_eq!(mode(&key), 0o600);
+    assert_ne!(fs::read(&key).unwrap(), before);
+    // A folder that others can write: refused with the fix, and the key is untouched.
+    let kept = fs::read(&key).unwrap();
+    fs::set_permissions(fx.cfg(), fs::Permissions::from_mode(0o775)).unwrap();
+    let error = fx.failure(&["observe", "key", "generate", "--force"]);
+    assert!(error.contains("-type d -exec chmod go-w"), "{error}");
+    assert_eq!(fs::read(&key).unwrap(), kept);
+    fs::set_permissions(fx.cfg(), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[tokio::test]
@@ -1969,4 +2062,185 @@ fn review_findings_labels_an_earlier_folder_and_lists_leftover_folders() {
     let output = fx.output(&["uninstall", "--yes"]);
     assert!(output.status.success());
     assert!(!leftover.exists() && !review.store.exists());
+}
+
+// ---- relative variables are ignored and named (design D-H3) ----
+// Variables are set on the spawned `ww` only, never in this process.
+
+/// `ww data list` names a relative variable it ignored: one note in the text output and one
+/// entry in `ignored_variables` of the JSON output, with the folder used instead.
+#[cfg(unix)]
+#[test]
+fn data_list_names_a_relative_variable_it_ignored_and_the_folder_it_uses() {
+    let fx = Fx::new();
+    let list = |extra: &[(&str, &str)], args: &[&str]| {
+        let mut command = fx.command();
+        for (name, value) in extra {
+            command.env(name, value);
+        }
+        let output = command.args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let using = fx.p("home").join(".config");
+    let relative = [("XDG_CONFIG_HOME", "relative/config")];
+    let text = list(&relative, &["data", "list"]);
+    let note = format!(
+        "XDG_CONFIG_HOME is relative and ignored; using {}",
+        using.display()
+    );
+    assert_eq!(text.matches(&note).count(), 1, "{text}");
+    let json: Value = serde_json::from_str(&list(&relative, &["data", "list", "--json"])).unwrap();
+    assert_eq!(
+        json["ignored_variables"],
+        json!([{
+            "variable": "XDG_CONFIG_HOME",
+            "value": "relative/config",
+            "using": using,
+        }])
+    );
+    // The listing shows the default folder, not one below the current folder.
+    assert!(!fx.p("work/relative").exists());
+    // A relative HOME with no usable XDG value leaves no folder: `using` is null.
+    let json: Value = serde_json::from_str(&list(
+        &[("HOME", "relative-home"), ("XDG_CONFIG_HOME", "")],
+        &["data", "list", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(
+        json["ignored_variables"],
+        json!([{"variable": "HOME", "value": "relative-home", "using": null}])
+    );
+    // An empty value is unset, and absolute values are used: nothing to report.
+    for extra in [&[("XDG_CONFIG_HOME", "")][..], &[][..]] {
+        let json: Value = serde_json::from_str(&list(extra, &["data", "list", "--json"])).unwrap();
+        assert_eq!(json["ignored_variables"], json!([]), "{extra:?}");
+        assert!(!list(extra, &["data", "list"]).contains("ignored"));
+    }
+}
+
+/// The same on Windows, where `APPDATA` is the configuration root and has no fallback.
+#[cfg(windows)]
+#[test]
+fn data_list_names_a_relative_appdata_it_ignored() {
+    let fx = Fx::new();
+    let output = fx
+        .command()
+        .env("APPDATA", "relative\\appdata")
+        .args(["data", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["ignored_variables"],
+        json!([{"variable": "APPDATA", "value": "relative\\appdata", "using": null}])
+    );
+}
+
+/// `ww data purge` refuses while a variable it depends on is ignored: `cleanup_path`, the
+/// variable is named, and nothing is removed (also not in the default folder).
+#[cfg(unix)]
+#[test]
+fn data_purge_refuses_a_relative_variable_and_removes_nothing() {
+    let fx = Fx::new();
+    fx.write(&fx.p("state/werk-worker/backups/v1/ww"), "backup");
+    fx.write(&fx.cfg().join("config.json"), "{}");
+    fx.write(&fx.p("home/.local/share/werk-worker/tools/x"), "tool");
+    for (variable, args) in [
+        (
+            "XDG_DATA_HOME",
+            vec!["data", "purge", "--kind", "tools", "--all"],
+        ),
+        (
+            "XDG_DATA_HOME",
+            vec!["data", "purge", "--kind", "tools", "--all", "--dry-run"],
+        ),
+        (
+            "XDG_CONFIG_HOME",
+            vec!["data", "purge", "--kind", "all", "--all"],
+        ),
+    ] {
+        let output = fx
+            .command()
+            .env(variable, "relative/dir")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{variable} {args:?}");
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            text.contains("cleanup_path") && text.contains(variable),
+            "{variable} {args:?}: {text}"
+        );
+    }
+    for kept in [
+        "state/werk-worker/backups/v1/ww",
+        "appdata/werkworker/config.json",
+        "home/.local/share/werk-worker/tools/x",
+    ] {
+        assert!(fx.p(kept).exists(), "{kept}");
+    }
+    // An empty value is unset: the default data home is used and the purge goes on.
+    fx.command()
+        .env("XDG_DATA_HOME", "")
+        .args(["data", "purge", "--kind", "tools", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(!fx.p("home/.local/share/werk-worker/tools/x").exists());
+}
+
+/// `ww uninstall` refuses a relative `WERK_WORKER_INSTALL_DIR` (it would delete below the
+/// current folder) and a relative `HOME`, with `cleanup_path`, naming the variable. Nothing is
+/// changed, not even by `--dry-run`.
+#[cfg(unix)]
+#[test]
+fn uninstall_refuses_a_relative_install_dir_or_home_and_changes_nothing() {
+    let fx = Fx::new();
+    let marker = "werkWorker general-purpose local agent engine";
+    // The folder a relative value would name, below the current folder of the command.
+    fx.write(&fx.p("work/relative-bin/ww"), &format!("MZ {marker}"));
+    fx.write(&fx.cfg().join("config.json"), "{}");
+    for (variable, value) in [
+        ("WERK_WORKER_INSTALL_DIR", "relative-bin"),
+        ("HOME", "relative-home"),
+    ] {
+        for args in [
+            vec!["uninstall", "--yes"],
+            vec!["uninstall", "--dry-run"],
+            vec!["uninstall", "--yes", "--keep-data"],
+        ] {
+            let output = fx
+                .command()
+                .env(variable, value)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{variable} {args:?}");
+            let text = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(
+                text.contains("cleanup_path") && text.contains(variable),
+                "{variable} {args:?}: {text}"
+            );
+        }
+    }
+    assert!(fx.p("work/relative-bin/ww").exists());
+    assert!(fx.cfg().join("config.json").exists());
+    // An empty install folder is unset: the default below HOME is used, which holds nothing.
+    let output = fx
+        .command()
+        .env("WERK_WORKER_INSTALL_DIR", "")
+        .args(["uninstall", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fx.p("work/relative-bin/ww").exists());
 }

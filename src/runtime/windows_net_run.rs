@@ -8,7 +8,7 @@
 //! failed or could not run, the proxy could not start, the environment could not be built)
 //! fails before the payload, with the code and text of the failure rule
 //! (`super::net_failure`, design 3.8). There is no offline run with a reason.
-use super::net_failure::{self, Reason};
+use super::net_failure::{self, Detail, Reason};
 use super::windows_net_env;
 use super::windows_net_probe::{self, ProbeArgs, ProbeReport};
 use super::windows_provision::NetworkAccess;
@@ -35,17 +35,17 @@ pub(super) trait ProbeRunner: Send + Sync {
 /// Probe outcome per provisioning (manifest digest) for the life of the host process: the
 /// first network-enabled run pays for it, later runs reuse the verdict.
 #[derive(Default)]
-pub(super) struct ProbeCache(Mutex<HashMap<String, std::result::Result<(), String>>>);
+pub(super) struct ProbeCache(Mutex<HashMap<String, std::result::Result<(), &'static str>>>);
 
 impl ProbeCache {
-    fn get(&self, key: &str) -> Option<std::result::Result<(), String>> {
+    fn get(&self, key: &str) -> Option<std::result::Result<(), &'static str>> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .cloned()
     }
-    fn put(&self, key: &str, verdict: std::result::Result<(), String>) {
+    fn put(&self, key: &str, verdict: std::result::Result<(), &'static str>) {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -75,30 +75,28 @@ pub(super) enum Plan {
 /// How a probe ended. Only a parsed and evaluated report is a verdict (and is cached); a probe
 /// that could not run says nothing about the fence and is never cached (plan I-1).
 enum ProbeEnd {
-    /// The report was parsed and evaluated and the fence failed: the cached message.
-    Verdict(String),
+    /// The report was parsed and evaluated and the fence failed: the cached fixed sentence.
+    Verdict(&'static str),
     /// The probe did not run to a report: `cancelled`, `cleanup_failed` or an unconfirmed
     /// fence (`network_unavailable`).
     NotRun(WorkerError),
 }
 
 impl ProbeEnd {
-    /// A setup problem of the probe itself (no proxy, no decoy): the fence is unconfirmed.
-    fn unchecked(detail: impl std::fmt::Display) -> Self {
+    /// A setup problem of the probe itself (no proxy, no decoy): the fence is unconfirmed. The
+    /// detail is a [`Detail`], so no text of a lower error gets into the message.
+    fn unchecked(detail: Detail) -> Self {
         ProbeEnd::NotRun(net_failure::unavailable(Reason::FenceUnchecked, detail))
     }
-}
 
-/// Setup problems of the probe are plain text; `?` makes them an unconfirmed fence.
-impl From<String> for ProbeEnd {
-    fn from(detail: String) -> Self {
-        ProbeEnd::unchecked(detail)
+    /// An unconfirmed fence because of a fixed sentence.
+    fn unconfirmed(text: &'static str) -> Self {
+        Self::unchecked(Detail::Fixed(text))
     }
-}
 
-impl From<&str> for ProbeEnd {
-    fn from(detail: &str) -> Self {
-        ProbeEnd::unchecked(detail)
+    /// An unconfirmed fence because of an I/O error: only its kind is kept.
+    fn io(error: &std::io::Error) -> Self {
+        Self::unchecked(Detail::of(error))
     }
 }
 
@@ -191,8 +189,10 @@ async fn run_probe(
     // Reserved like the real run: a foreign service on any range port makes this fail.
     let proxy = start_proxy(ports, &Allowlist::default(), true)
         .await
-        .map_err(|e| e.message)?;
-    let proxy_port = proxy.port().ok_or("The probe proxy has no port")?;
+        .map_err(|_| ProbeEnd::unconfirmed("the probe proxy could not be started"))?;
+    let proxy_port = proxy
+        .port()
+        .ok_or_else(|| ProbeEnd::unconfirmed("the probe proxy has no port"))?;
     // Decoys the fence must keep the sandbox from ever reaching: TCP listeners and UDP sockets
     // on loopback IPv4 and IPv6 outside the provisioned range, and on the host's own
     // non-loopback address. A TCP connection, or a UDP datagram carrying this run's random
@@ -201,18 +201,19 @@ async fn run_probe(
     let udp_arrivals = Arc::new(AtomicUsize::new(0));
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut watchers = Watchers(Vec::new());
-    let mut decoy = |ip: IpAddr, udp: bool| -> std::result::Result<Option<u16>, String> {
+    let mut decoy = |ip: IpAddr, udp: bool| -> std::result::Result<Option<u16>, ProbeEnd> {
         for _ in 0..16 {
             let (port, task) = if udp {
                 let Ok(socket) = std::net::UdpSocket::bind((ip, 0)) else {
                     return Ok(None);
                 };
-                let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+                let port = socket.local_addr().map_err(|e| ProbeEnd::io(&e))?.port();
                 if (ports.0..=ports.1).contains(&port) {
                     continue;
                 }
-                socket.set_nonblocking(true).map_err(|e| e.to_string())?;
-                let socket = tokio::net::UdpSocket::from_std(socket).map_err(|e| e.to_string())?;
+                socket.set_nonblocking(true).map_err(|e| ProbeEnd::io(&e))?;
+                let socket =
+                    tokio::net::UdpSocket::from_std(socket).map_err(|e| ProbeEnd::io(&e))?;
                 let (counter, token) = (udp_arrivals.clone(), token.clone());
                 let task = tokio::spawn(async move {
                     let mut buffer = [0u8; 2048];
@@ -227,13 +228,15 @@ async fn run_probe(
                 let Ok(listener) = std::net::TcpListener::bind((ip, 0)) else {
                     return Ok(None);
                 };
-                let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                let port = listener.local_addr().map_err(|e| ProbeEnd::io(&e))?.port();
                 if (ports.0..=ports.1).contains(&port) {
                     continue;
                 }
-                listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|e| ProbeEnd::io(&e))?;
                 let listener =
-                    tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+                    tokio::net::TcpListener::from_std(listener).map_err(|e| ProbeEnd::io(&e))?;
                 let counter = accepts.clone();
                 let task = tokio::spawn(async move {
                     while listener.accept().await.is_ok() {
@@ -249,16 +252,17 @@ async fn run_probe(
     };
     let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
-    let decoy_v4 =
-        decoy(loopback_v4, false)?.ok_or("No loopback port outside the proxy range is free")?;
+    let decoy_v4 = decoy(loopback_v4, false)?
+        .ok_or_else(|| ProbeEnd::unconfirmed("no loopback port outside the proxy range is free"))?;
     let decoy_v6 = decoy(loopback_v6, false)?.unwrap_or(0);
     let host_ip = own_address();
     let decoy_host = match host_ip {
         Some(ip) => decoy(ip, false)?,
         None => None,
     };
-    let udp_v4 =
-        decoy(loopback_v4, true)?.ok_or("No loopback UDP port outside the proxy range is free")?;
+    let udp_v4 = decoy(loopback_v4, true)?.ok_or_else(|| {
+        ProbeEnd::unconfirmed("no loopback UDP port outside the proxy range is free")
+    })?;
     let udp_v6 = decoy(loopback_v6, true)?.unwrap_or(0);
     let udp_host = match host_ip {
         Some(ip) => decoy(ip, true)?,
@@ -290,10 +294,10 @@ async fn run_probe(
     // the fence.
     let stdout = outcome.map_err(|e| match e.code.as_str() {
         "cancelled" | "cleanup_failed" => ProbeEnd::NotRun(e),
-        _ => ProbeEnd::unchecked(format!("the network probe could not run: {}", e.message)),
+        _ => ProbeEnd::unconfirmed("the network probe could not run"),
     })?;
     // From here on the report decides: only a parsed and evaluated report is a verdict.
-    let report: ProbeReport = windows_net_probe::parse(&stdout)?;
+    let report: ProbeReport = windows_net_probe::parse(&stdout).map_err(ProbeEnd::unconfirmed)?;
     windows_net_probe::evaluate(
         &report,
         accepts.load(Ordering::SeqCst),
@@ -415,15 +419,31 @@ fn hold_shared(
 /// with the proxy option whose launch verification passed.
 pub(super) fn access_ready(access: &NetworkAccess) -> Result<()> {
     match access {
-        NetworkAccess::Off => Err(net_failure::unavailable(Reason::NotProvisioned, "")),
-        NetworkAccess::Unavailable { code, message } => {
-            Err(if *code == "sandbox_network_ca_missing" {
-                net_failure::ca_missing(message)
-            } else {
-                net_failure::unavailable(Reason::SetupChanged, message)
-            })
-        }
+        NetworkAccess::Off => Err(net_failure::unavailable(
+            Reason::NotProvisioned,
+            Detail::None,
+        )),
+        // The message of the provisioning check is not passed on: it can name host paths.
+        // `ww sandbox doctor` reports the cause.
+        NetworkAccess::Unavailable { code, .. } => Err(if *code == "sandbox_network_ca_missing" {
+            net_failure::ca_missing(Detail::Fixed(
+                "the copy of the CA bundle made at setup failed its check",
+            ))
+        } else {
+            net_failure::unavailable(Reason::SetupChanged, Detail::None)
+        }),
         NetworkAccess::Proxy { .. } => Ok(()),
+    }
+}
+
+/// The stored cause of an `Unavailable` provisioning (for example that the filters changed, or
+/// that the CA copy changed). It is **local only**: `ww sandbox doctor` shows it, and it never
+/// becomes part of an error the model can see (it can name host paths); [`access_ready`] keeps
+/// its fixed text.
+pub(super) fn access_cause(access: &NetworkAccess) -> Option<String> {
+    match access {
+        NetworkAccess::Unavailable { message, .. } => Some(message.clone()),
+        NetworkAccess::Off | NetworkAccess::Proxy { .. } => None,
     }
 }
 
@@ -431,7 +451,10 @@ pub(super) fn access_ready(access: &NetworkAccess) -> Result<()> {
 /// hosts would get; `Ok` when there is no verdict or it is positive.
 pub(super) fn cached_verdict(digest: &str, cache: &ProbeCache) -> Result<()> {
     match cache.get(digest) {
-        Some(Err(message)) => Err(net_failure::unavailable(Reason::FenceFailed, message)),
+        Some(Err(message)) => Err(net_failure::unavailable(
+            Reason::FenceFailed,
+            Detail::Fixed(message),
+        )),
         _ => Ok(()),
     }
 }
@@ -451,7 +474,10 @@ pub(super) async fn prepare_provision(
         return Ok(Plan::Off);
     }
     let Some(provision) = provision else {
-        return Err(net_failure::unavailable(Reason::NotProvisioned, ""));
+        return Err(net_failure::unavailable(
+            Reason::NotProvisioned,
+            Detail::None,
+        ));
     };
     prepare(
         &provision.network,
@@ -498,7 +524,7 @@ pub(super) async fn prepare(
             Err(ProbeEnd::Verdict(message)) => {
                 // A real verdict (a report that was parsed and evaluated) is kept for the life
                 // of the process, which the message says.
-                cache.put(digest, Err(message.clone()));
+                cache.put(digest, Err(message));
                 Err(message)
             }
             // The probe did not run to a report: nothing is cached, the next run probes again.
@@ -506,15 +532,18 @@ pub(super) async fn prepare(
         },
     };
     if let Err(message) = verdict {
-        return Err(net_failure::unavailable(Reason::FenceFailed, message));
+        return Err(net_failure::unavailable(
+            Reason::FenceFailed,
+            Detail::Fixed(message),
+        ));
     }
     let handle = start_proxy(ports, allowlist, true)
         .await
-        .map_err(|error| net_failure::unavailable(Reason::ProxyStart, error.message))?;
+        .map_err(|_| net_failure::unavailable(Reason::ProxyStart, Detail::None))?;
     let Some(port) = handle.port() else {
         return Err(net_failure::unavailable(
             Reason::ProxyStart,
-            "The proxy has no port",
+            Detail::Fixed("the proxy has no port"),
         ));
     };
     match windows_net_env::build(port, handle.token(), ports, ca, workspace) {
@@ -525,7 +554,7 @@ pub(super) async fn prepare(
         })),
         Err(message) => Err(net_failure::unavailable(
             Reason::EnvironmentRefused,
-            message,
+            Detail::Fixed(message),
         )),
     }
 }
@@ -652,11 +681,16 @@ mod tests {
         let changed = prepare(&down, "d", &hosts, ws(), &fake, &cache).await;
         let (code, text) = reason(&changed).unwrap();
         assert_eq!(code, "network_unavailable");
-        assert!(text.contains("filters changed"), "{text}");
+        assert!(text.contains("no longer matches"), "{text}");
+        assert!(!text.contains("filters changed"), "{text}");
         let missing = prepare(&ca, "d", &hosts, ws(), &fake, &cache).await;
         let (code, text) = reason(&missing).unwrap();
         assert_eq!(code, "sandbox_network_ca_missing");
-        assert!(text.contains("CA bundle changed"), "{text}");
+        assert!(text.contains("failed its check"), "{text}");
+        assert!(
+            !text.contains("The provisioned CA bundle changed"),
+            "{text}"
+        );
         assert_eq!(fake.calls(), 0, "a static failure never probes");
         // No error says the run goes on without network.
         for result in [&off, &changed, &missing] {
@@ -698,6 +732,22 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(ca.code, "sandbox_network_ca_missing");
+    }
+
+    /// The doctor keeps the stored cause (Windows, CI only), and the error of the failure rule
+    /// stays fixed: it never carries the stored text.
+    #[test]
+    fn the_doctor_keeps_the_stored_cause_and_the_error_never_carries_it() {
+        let stored = "The permit filters changed at C:\\secret\\place";
+        let unavailable = NetworkAccess::Unavailable {
+            code: "network_unavailable",
+            message: stored.into(),
+        };
+        assert_eq!(access_cause(&unavailable).as_deref(), Some(stored));
+        let error = access_ready(&unavailable).unwrap_err();
+        assert!(!error.message.contains("secret"), "{}", error.message);
+        assert!(access_cause(&NetworkAccess::Off).is_none());
+        assert!(access_cause(&access()).is_none());
     }
 
     #[tokio::test]
@@ -1319,7 +1369,7 @@ mod tests {
         assert!(cached_verdict("d", &cache).is_ok());
         cache.put("d", Ok(()));
         assert!(cached_verdict("d", &cache).is_ok());
-        cache.put("e", Err("external address reachable".into()));
+        cache.put("e", Err("external address reachable"));
         let error = cached_verdict("e", &cache).unwrap_err();
         assert_eq!(error.code, "network_unavailable");
         assert!(error.message.contains("kept until ww restarts"));

@@ -1575,7 +1575,7 @@ remove`, then `ww sandbox setup --network`). The user binding is unchanged.
 
 The host starts the proxy only when the provisioning has the option **and** the effective allowlist yields at
 least one approved host (the user host list, the hosts of the process and the session policy; see
-[Network approvals](cli.md#network-approvals)). When approved hosts exist on a provisioning without the
+[Network approvals](sandbox-commands.md#network-approvals)). When approved hosts exist on a provisioning without the
 option, the run does not start: `network_unavailable` ("the sandbox was set up without the network option",
 fix: `ww sandbox remove`, then `ww sandbox setup --network`). With the option, it then:
 
@@ -1699,7 +1699,7 @@ refused host names are untrusted text from the sandboxed process: they are kept 
 (`runtime::network_notes`), referenced from the tool result by an opaque id only, sanitized and
 shown below the receipt on this machine, never in metrics, the model's result or a stored
 session. Approve a host for every project with `ww sandbox net allow --global <host[:port]>`, or for one
-process with `--net-allow <host[:port]>` (details in [cli.md](cli.md#network-approvals)). The approval
+process with `--net-allow <host[:port]>` (details in [sandbox-commands.md](sandbox-commands.md#network-approvals)). The approval
 boundary line and the doctor say "Network: only approved hosts through the local proxy (N hosts
 approved)"; the approved sandbox description also carries `hosts_digest`, a digest of the exact host set,
 so changing the approved hosts (not only their number) asks again.

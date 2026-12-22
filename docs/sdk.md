@@ -104,7 +104,7 @@ import paths. Library-only consumers still use `default-features = false`.
 
 The library stays policy-neutral: a host chooses what its sessions may reach. Approved hosts reach the
 sandbox through `NativeSandboxConfig`; the CLI sets these fields the same way (see
-[Network approvals](cli.md#network-approvals) and the design record
+[Network approvals](sandbox-commands.md#network-approvals) and the design record
 [Network approvals: design](network-approvals-design.md)). All of them are `#[serde(skip)]`, so none is
 read from or written to JSON configuration.
 

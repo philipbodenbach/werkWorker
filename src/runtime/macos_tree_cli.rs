@@ -495,6 +495,44 @@ mod tests {
         (root, private)
     }
 
+    /// How long a test waits for a lock that only a sibling test's forked child still holds.
+    const LOCK_RETRY: Duration = Duration::from_secs(2);
+
+    /// Other tests in this binary spawn children (pre_exec fork). A fork that happens while a
+    /// probe holds `owner.lock` open makes the child inherit the open file description, so the
+    /// flock stays held for a moment after the probe is done (until the child execs or exits).
+    /// A test that created an orphan as "not held" must therefore retry while that is the only
+    /// reason it is not listed or removed. Tests about held locks keep their own logic.
+    ///
+    /// Lists the orphans of `base`, waiting up to [`LOCK_RETRY`] until `want` are listed.
+    fn list_retrying(base: &Path, want: usize) -> Vec<TreeOrphan> {
+        let deadline = std::time::Instant::now() + LOCK_RETRY;
+        loop {
+            let listed = list_tree_orphans_in(base).unwrap();
+            if listed.len() >= want || std::time::Instant::now() >= deadline {
+                return listed;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// [`remove_tree_orphan_in`], repeated up to [`LOCK_RETRY`] while the only reason it was not
+    /// removed is a held lock.
+    fn remove_retrying(base: &Path, path: &Path) -> OrphanOutcome {
+        let deadline = std::time::Instant::now() + LOCK_RETRY;
+        loop {
+            let outcome = remove_tree_orphan_in(base, path).unwrap();
+            let held = outcome
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("a live job holds"));
+            if outcome.removed || !held || std::time::Instant::now() >= deadline {
+                return outcome;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn only_job_entries_of_the_area_are_accepted() {
         let base = base();
@@ -521,11 +559,11 @@ mod tests {
         }
         let base = base();
         let (root, private) = make_orphan(base.path());
-        let listed = list_tree_orphans_in(base.path()).unwrap();
+        let listed = list_retrying(base.path(), 1);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path, root);
         assert!(listed[0].fingerprint && listed[0].processes.is_empty());
-        let outcome = remove_tree_orphan_in(base.path(), &root).unwrap();
+        let outcome = remove_retrying(base.path(), &root);
         assert!(outcome.removed, "{outcome:?}");
         assert!(!root.exists() && !private.exists());
         assert!(base.path().join(DIRECTORY).is_dir(), "the area stays");
@@ -573,10 +611,10 @@ mod tests {
         let base = base();
         let (root, private) = make_orphan(base.path());
         std::fs::remove_dir_all(&root).unwrap();
-        let listed = list_tree_orphans_in(base.path()).unwrap();
+        let listed = list_retrying(base.path(), 1);
         assert_eq!(listed.len(), 1);
         assert!(listed[0].stray_private);
-        let outcome = remove_tree_orphan_in(base.path(), &private).unwrap();
+        let outcome = remove_retrying(base.path(), &private);
         assert!(outcome.removed, "{outcome:?}");
         assert!(!private.exists());
     }
@@ -590,7 +628,7 @@ mod tests {
         std::fs::write(target.join("file"), b"data").unwrap();
         std::fs::remove_dir_all(&private).unwrap();
         std::os::unix::fs::symlink(&target, &private).unwrap();
-        let outcome = remove_tree_orphan_in(base.path(), &root).unwrap();
+        let outcome = remove_retrying(base.path(), &root);
         assert!(!outcome.removed && outcome.note.is_some(), "{outcome:?}");
         assert!(target.join("file").exists(), "the link target is untouched");
         assert!(private.symlink_metadata().is_ok(), "the link itself stays");
@@ -618,10 +656,10 @@ mod tests {
         let (root, private) = make_orphan(base.path());
         std::fs::remove_file(root.join("canary")).unwrap();
         std::fs::remove_file(root.join(FENCE)).unwrap();
-        let listed = list_tree_orphans_in(base.path()).unwrap();
+        let listed = list_retrying(base.path(), 1);
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].fingerprint, "no processes can be matched");
-        let outcome = remove_tree_orphan_in(base.path(), &root).unwrap();
+        let outcome = remove_retrying(base.path(), &root);
         assert!(outcome.removed, "{outcome:?}");
         let note = outcome.note.expect("the missing fingerprint is stated");
         assert!(note.contains("fingerprint files are missing"), "{note}");
@@ -654,9 +692,9 @@ mod tests {
         assert!(!outcome.removed && outcome.note.is_some(), "{outcome:?}");
         assert!(root.exists() && private.exists());
         age(&root, 120);
-        let listed = list_tree_orphans_in(base.path()).unwrap();
+        let listed = list_retrying(base.path(), 1);
         assert_eq!(listed.len(), 1);
-        let outcome = remove_tree_orphan_in(base.path(), &root).unwrap();
+        let outcome = remove_retrying(base.path(), &root);
         assert!(outcome.removed, "{outcome:?}");
         assert!(!root.exists() && !private.exists());
     }
@@ -672,7 +710,7 @@ mod tests {
             std::fs::write(dir.join("keep"), b"x").unwrap();
             age(&dir, 3600);
         }
-        let listed = list_tree_orphans_in(base.path()).unwrap();
+        let listed = list_retrying(base.path(), 1);
         assert_eq!(listed.len(), 1, "only the job entry: {listed:?}");
         for name in ["foo", "foo.private", "bar.private"] {
             let path = area.join(name);

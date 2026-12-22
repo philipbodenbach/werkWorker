@@ -1501,9 +1501,43 @@ fn unusable(path: &Path, why: &dyn Display) -> WorkerError {
     )
 }
 
+/// Exit code of a lib test process that tried to open the user's real review store (see
+/// [`refuse_real_store_in_tests`]).
+#[cfg(test)]
+const GUARD_EXIT_CODE: i32 = 87;
+
+/// Lib unit tests never touch the user's real review store (design D-H10 a). Opening the store at
+/// exactly the path `default_store_dir()` returns prints a message and ends the test process with
+/// [`GUARD_EXIT_CODE`] before any filesystem access. If that path cannot be computed, there is
+/// nothing to guard.
+///
+/// It exits instead of panicking because two places swallow a panic that crosses a
+/// `spawn_blocking` (`src/project.rs` and `src/runtime/review_guard.rs` turn the `JoinError` into
+/// an error code), so a test that expects an error would pass. It exits instead of aborting
+/// because an abort leaves a crash report on macOS.
+///
+/// Only the exact path `default_store_dir()` returns is caught; another spelling of the same
+/// folder (a link, a `..` segment) is not. Integration tests and test-built binaries link the
+/// library without `cfg(test)` and are not covered: see D-H10 (a') and the section on running the
+/// tests in `CONTRIBUTING.md`.
+#[cfg(test)]
+fn refuse_real_store_in_tests(dir: &Path) {
+    if default_store_dir().is_ok_and(|real| real == dir) {
+        eprintln!(
+            "a lib test opened the user's real review store at {}; set \
+             `sandbox.native.review_store` (feature `test-support`), use \
+             `review_guard::with_private_store`, or pass `Settings::at(<tempdir>)`",
+            dir.display()
+        );
+        std::process::exit(GUARD_EXIT_CODE);
+    }
+}
+
 /// Opens the store folder by its path. `create`: make it (mode 0700) and tighten a looser mode;
 /// otherwise a missing folder is `None` and nothing is created or changed.
 fn open_dir(dir: &Path, uid: u32, create: bool) -> Result<Option<OwnedFd>> {
+    #[cfg(test)]
+    refuse_real_store_in_tests(dir);
     let unusable = |why: &dyn Display| unusable(dir, why);
     if create {
         std::fs::DirBuilder::new()

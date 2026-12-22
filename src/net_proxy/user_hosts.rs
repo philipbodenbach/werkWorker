@@ -53,8 +53,12 @@ pub const MAX_BYTES: u64 = 64 * 1024;
 /// How long [`add`] and [`remove`] wait for another writer.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maps a [`trusted_file`] failure to this module's codes: a pure I/O failure stays
-/// `io_error`, a size violation is an invalid list, everything else is an untrusted one.
+/// Maps a [`trusted_file`] failure of the **writer and the lock open** to this module's codes: a
+/// pure I/O failure stays `io_error` (a refused stat, creation, write or rename), a size
+/// violation is an invalid list, everything else is an untrusted one. Readers do not come here:
+/// they go through [`classify`], which gives `Untrusted` for anything that cannot be inspected
+/// (the reader returns `trusted_file_untrusted` for that, so an inspection failure of the list
+/// or its folder is `network_hosts_untrusted`; it used to be `io_error`).
 fn list_error(error: WorkerError) -> WorkerError {
     match error.code.as_str() {
         trusted_file::IO => error,
@@ -109,37 +113,26 @@ impl UserHosts {
     }
 }
 
-/// `<root>/werkworker/network-hosts.json` where the root is `%APPDATA%` on Windows and
-/// `$XDG_CONFIG_HOME` else `$HOME/.config` elsewhere. A root that is not absolute is not
-/// used (a relative root would resolve against the current folder): `None` then, and the
-/// list is unavailable.
+/// `<root>/werkworker/network-hosts.json` where the root is the configuration root of
+/// [`crate::user_dirs::config_root_from`]: `%APPDATA%` on Windows and `$XDG_CONFIG_HOME` else
+/// `$HOME/.config` elsewhere. A value that is not absolute is not used (a relative root would
+/// resolve against the current folder): `None` when no usable root is left, and the list is
+/// unavailable.
 pub fn path_from(
     windows: bool,
     appdata: Option<OsString>,
     xdg: Option<OsString>,
     home: Option<OsString>,
 ) -> Option<PathBuf> {
-    let absolute = |value: OsString| Some(PathBuf::from(value)).filter(|p| p.is_absolute());
-    let root = if windows {
-        appdata.and_then(absolute)
-    } else {
-        xdg.and_then(absolute)
-            .or_else(|| home.and_then(absolute).map(|home| home.join(".config")))
-    };
-    root.map(|root| root.join("werkworker").join(FILE_NAME))
+    crate::user_dirs::config_anchor_from(windows, appdata, xdg, home).join(FILE_NAME)
 }
 
-/// [`path_from`] with the real environment; `None` on systems without a config root.
+/// The list file of this machine; `None` on systems without a config root.
 pub fn default_path() -> Option<PathBuf> {
     if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         return None;
     }
-    path_from(
-        cfg!(windows),
-        std::env::var_os("APPDATA"),
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
-    )
+    crate::user_dirs::config_anchor().join(FILE_NAME)
 }
 
 /// The lock file that belongs to a list file.
@@ -259,7 +252,8 @@ fn list_state(read: Result<Option<Vec<u8>>>, path: &Path, now_ms: u64) -> UserHo
 /// Reads the list at `path` as of `now_ms`. A list that cannot be read is
 /// [`UserHosts::Untrusted`] here (it is not used, and the reason says why).
 pub fn load_at(path: &Path, now_ms: u64) -> UserHosts {
-    list_state(trusted_file::read_trusted(path, MAX_BYTES), path, now_ms)
+    let read = trusted_file::read_trusted_in(&crate::user_dirs::anchor_for(path), path, MAX_BYTES);
+    list_state(read, path, now_ms)
 }
 
 /// Reads the list at `path` now.
@@ -405,7 +399,8 @@ fn update(
             ),
         ));
     }
-    trusted_file::write_trusted(path, &bytes).map_err(list_error)?;
+    trusted_file::write_trusted_in(&crate::user_dirs::anchor_for(path), path, &bytes)
+        .map_err(list_error)?;
     Ok(true)
 }
 
@@ -652,7 +647,10 @@ fn names_the_locked_file(_file: &std::fs::File, _path: &Path) -> bool {
 /// [`trusted_file::open_lock_file`]); only the codes are mapped to this module's.
 #[cfg(any(unix, windows))]
 fn open_lock_file(path: &Path, deadline: Instant) -> Result<std::fs::File> {
-    trusted_file::open_lock_file(path, deadline).map_err(list_error)
+    // The anchor is the folder of the list (`<config root>/werkworker`), which also holds the
+    // lock file.
+    trusted_file::open_lock_file_in(&crate::user_dirs::anchor_for(path), path, deadline)
+        .map_err(list_error)
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -676,14 +676,21 @@ pub fn root_inside_protected(root: &Path, hard_dirs: &[PathBuf]) -> Option<(Clas
 /// Directories the file tools may never touch when they lie under the workspace: the user
 /// settings directory and werkWorker's data and state roots. Pure so it is testable.
 ///
-/// On Unix the code paths that compute these homes disagree about an empty or a relative
-/// `XDG_*` value (design 19.7; the review store ignores both, the session store, the host
-/// configuration, the exporter key, the tools folder and the browser runtime take the value as
-/// given, the data home of `ww data` ignores only an empty one). This function covers the UNION
-/// of their results: the folder below the value as given (an empty or relative value is made
-/// absolute against the current directory, which those code paths use too) and, when the value
-/// is unset, empty or relative, the folder below the default (`~/.config`, `~/.local/share`,
-/// `~/.local/state`). An absolute value gives exactly one folder, as before.
+/// Since design D-H1 every place that decides where werkWorker stores a file uses
+/// [`crate::user_dirs`], which ignores an empty or a relative `XDG_*` value, so the code paths
+/// agree. This function still covers the UNION of every spelling, as defense in depth, because
+/// over-protecting is safe and under-protecting after a change of the resolver is not (the
+/// coverage test in this file compares every folder a resolver result gives with this list):
+/// the folder below the value as given (an empty or relative value is made absolute against
+/// the current directory, as an older version of the code paths did) and, when the value is
+/// unset, empty or relative, the folder below the default (`~/.config`, `~/.local/share`,
+/// `~/.local/state`). An absolute value gives exactly one folder.
+///
+/// On Windows the config and state folders come from `%APPDATA%` and `%LOCALAPPDATA%`. The data
+/// home follows `XDG_DATA_HOME` and `HOME` there too (a Git-Bash habit that the resolver
+/// keeps), so `windows_home` is `HOME`; `home` is `USERPROFILE` on Windows and `HOME` on Unix,
+/// where `windows_home` is not used.
+#[allow(clippy::too_many_arguments)]
 pub fn hard_dirs_from(
     windows: bool,
     appdata: Option<std::ffi::OsString>,
@@ -692,30 +699,20 @@ pub fn hard_dirs_from(
     xdg_data: Option<std::ffi::OsString>,
     xdg_state: Option<std::ffi::OsString>,
     local_appdata: Option<std::ffi::OsString>,
+    windows_home: Option<std::ffi::OsString>,
 ) -> Vec<PathBuf> {
     let nonempty = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
-    let mut dirs = Vec::new();
-    if windows {
-        let (appdata, local_appdata) = (nonempty(appdata), nonempty(local_appdata));
-        dirs.extend(appdata.map(|p| p.join("werkworker")));
-        if let Some(local) = local_appdata {
-            dirs.push(local.join("werk-worker"));
-            dirs.push(local.join("werkWorker").join("fetch"));
-            dirs.push(local.join("werkWorker").join("sandbox"));
-        }
-        return dirs;
-    }
-    let home = nonempty(home);
     let cwd = std::env::current_dir().ok();
     let absolute = |path: PathBuf| match &cwd {
         Some(cwd) if !path.is_absolute() => cwd.join(path),
         _ => path,
     };
-    for (xdg, default, leaf) in [
-        (xdg_config, ".config", "werkworker"),
-        (xdg_data, ".local/share", "werk-worker"),
-        (xdg_state, ".local/state", "werk-worker"),
-    ] {
+    // The folders below one `XDG_*` value as given and below its default.
+    let union = |xdg: Option<std::ffi::OsString>,
+                 home: Option<&PathBuf>,
+                 default: &str,
+                 leaf: &str|
+     -> Vec<PathBuf> {
         let mut homes = Vec::new();
         if let Some(value) = &xdg {
             homes.push(absolute(PathBuf::from(value)));
@@ -724,47 +721,53 @@ pub fn hard_dirs_from(
             .as_ref()
             .is_none_or(|v| v.is_empty() || !Path::new(v).is_absolute())
         {
-            homes.extend(home.as_ref().map(|h| h.join(default)));
+            homes.extend(home.map(|h| h.join(default)));
         }
-        for base in homes {
-            let dir = base.join(leaf);
+        homes.into_iter().map(|base| base.join(leaf)).collect()
+    };
+    let mut dirs = Vec::new();
+    let mut add = |found: Vec<PathBuf>| {
+        for dir in found {
             if !dirs.contains(&dir) {
                 dirs.push(dir);
             }
         }
+    };
+    if windows {
+        let (appdata, local_appdata) = (nonempty(appdata), nonempty(local_appdata));
+        add(appdata.map(|p| p.join("werkworker")).into_iter().collect());
+        if let Some(local) = local_appdata {
+            add(vec![
+                local.join("werk-worker"),
+                local.join("werkWorker").join("fetch"),
+                local.join("werkWorker").join("sandbox"),
+            ]);
+        }
+        add(union(
+            xdg_data,
+            nonempty(windows_home).as_ref(),
+            ".local/share",
+            "werk-worker",
+        ));
+        return dirs;
+    }
+    let home = nonempty(home);
+    for (xdg, default, leaf) in [
+        (xdg_config, ".config", "werkworker"),
+        (xdg_data, ".local/share", "werk-worker"),
+        (xdg_state, ".local/state", "werk-worker"),
+    ] {
+        add(union(xdg, home.as_ref(), default, leaf));
     }
     dirs
 }
 
-/// werkWorker's state home, pure: `%LOCALAPPDATA%` on Windows, otherwise `$XDG_STATE_HOME`
-/// when set, non-empty and absolute (the XDG spec says a relative value is invalid and must be
-/// ignored), else `$HOME/.local/state`.
-pub fn state_home_from(
-    windows: bool,
-    local_appdata: Option<std::ffi::OsString>,
-    xdg_state: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    let nonempty = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
-    if windows {
-        return nonempty(local_appdata);
-    }
-    nonempty(xdg_state)
-        .filter(|p| p.is_absolute())
-        .or_else(|| nonempty(home).map(|h| h.join(".local/state")))
-}
-
-/// [`state_home_from`] for the current process environment: the one place that computes the
-/// state home (the cleanup commands and the sandbox review store use it).
+/// werkWorker's state home for the current process environment, from
+/// [`crate::user_dirs::state_home`] (the cleanup commands and the sandbox review store use
+/// it). The ignored variables are not looked at here; destructive callers use
+/// [`crate::user_dirs::state_home`] themselves and refuse them.
 pub fn state_home() -> crate::core::Result<PathBuf> {
-    let var = |n: &str| std::env::var_os(n);
-    state_home_from(
-        cfg!(windows),
-        var("LOCALAPPDATA"),
-        var("XDG_STATE_HOME"),
-        var("HOME"),
-    )
-    .ok_or_else(|| {
+    crate::user_dirs::state_home().path.ok_or_else(|| {
         crate::core::WorkerError::new(
             "cleanup_home",
             if cfg!(windows) {
@@ -823,6 +826,7 @@ fn env_hard_dirs() -> Vec<PathBuf> {
         var("XDG_DATA_HOME"),
         var("XDG_STATE_HOME"),
         var("LOCALAPPDATA"),
+        var("HOME"),
     )
 }
 
@@ -914,55 +918,6 @@ pub fn needs_step_up(tool: &str, args: &serde_json::Value) -> bool {
         let p = crate::policy::workspace_path(p).unwrap_or(p);
         protected_target(p, cfg!(windows)).is_some_and(|prot| prot.access(write) == Access::OneTime)
     })
-}
-
-#[cfg(test)]
-mod state_home_tests {
-    use super::*;
-    fn o(s: &str) -> Option<std::ffi::OsString> {
-        Some(s.into())
-    }
-
-    #[test]
-    fn the_state_home_is_xdg_state_home_or_home_local_state() {
-        assert_eq!(
-            state_home_from(false, None, o("/x"), o("/h")),
-            Some(PathBuf::from("/x"))
-        );
-        assert_eq!(
-            state_home_from(false, None, o(""), o("/h")),
-            Some(PathBuf::from("/h/.local/state")),
-            "an empty XDG_STATE_HOME counts as unset"
-        );
-        assert_eq!(
-            state_home_from(false, None, None, o("/h")),
-            Some(PathBuf::from("/h/.local/state"))
-        );
-        assert_eq!(state_home_from(false, None, None, None), None);
-        assert_eq!(
-            state_home_from(true, o("/la"), o("/x"), o("/h")),
-            Some(PathBuf::from("/la"))
-        );
-    }
-
-    #[test]
-    fn a_relative_xdg_state_home_is_ignored_as_the_xdg_spec_says() {
-        assert_eq!(
-            state_home_from(false, None, o("state"), o("/h")),
-            Some(PathBuf::from("/h/.local/state")),
-            "a relative XDG_STATE_HOME would scatter one store per current directory"
-        );
-        assert_eq!(
-            state_home_from(false, None, o("./x/../state"), None),
-            None,
-            "without a usable XDG_STATE_HOME or HOME there is no state home"
-        );
-        // A relative HOME is not repaired here: only the XDG value is covered by the rule.
-        assert_eq!(
-            state_home_from(false, None, o("/abs"), o("rel")),
-            Some(PathBuf::from("/abs"))
-        );
-    }
 }
 
 /// A workspace for the tests of the sites that read or hash a file the model names
@@ -1150,7 +1105,7 @@ mod tests {
     #[test]
     fn user_roots_cover_config_data_and_state_dirs() {
         let o = |s: &str| Some(std::ffi::OsString::from(s));
-        let dirs = hard_dirs_from(false, None, None, o("/h"), None, None, None);
+        let dirs = hard_dirs_from(false, None, None, o("/h"), None, None, None, None);
         assert_eq!(
             dirs,
             [
@@ -1160,100 +1115,161 @@ mod tests {
             ]
             .map(std::path::PathBuf::from)
         );
-        let dirs = hard_dirs_from(false, None, o("/c"), o("/h"), o("/d"), o("/s"), None);
+        let dirs = hard_dirs_from(false, None, o("/c"), o("/h"), o("/d"), o("/s"), None, None);
         assert_eq!(
             dirs,
             ["/c/werkworker", "/d/werk-worker", "/s/werk-worker"].map(std::path::PathBuf::from)
         );
-        let dirs = hard_dirs_from(true, o("/ad"), None, o("/h"), None, None, o("/la"));
+        let dirs = hard_dirs_from(true, o("/ad"), None, o("/h"), None, None, o("/la"), None);
         assert!(dirs.contains(&std::path::PathBuf::from("/ad/werkworker")));
         assert!(dirs.contains(&std::path::PathBuf::from("/la/werk-worker")));
     }
 
-    /// The folder each code path of werkWorker computes for one `XDG_*` value (design 19.7),
-    /// as an absolute path. Written out literally from the code, one entry per path:
-    /// - config: `native_host_config::config_root_from` and `observability::key::default_key_path`
-    ///   take the value as given (an empty value gives a path relative to the current directory);
-    /// - data: `cli_data::Locations::from_env` ignores an empty value; `Sandbox::default` and
-    ///   `browser::runtime_path` take it as given;
-    /// - state: `state_home_from` (the review store) ignores an empty and a relative value;
-    ///   `default_store_path` takes it as given.
-    fn computed_by_the_code_paths(variable: &str, value: Option<&str>, home: &str) -> Vec<PathBuf> {
+    /// The Windows data home follows `XDG_DATA_HOME`, else `HOME/.local/share` (a Git-Bash
+    /// habit the resolver keeps), so both spellings are protected there too. The paths are Unix
+    /// paths (absolute there), so the test runs on Unix with the Windows flag.
+    #[cfg(unix)]
+    #[test]
+    fn the_windows_data_home_is_a_hard_dir() {
+        let o = |s: &str| Some(std::ffi::OsString::from(s));
+        let dirs = hard_dirs_from(true, None, None, o("/up"), o("/d"), None, None, o("/h"));
+        assert!(dirs.contains(&PathBuf::from("/d/werk-worker")), "{dirs:?}");
+        assert!(
+            !dirs.contains(&PathBuf::from("/h/.local/share/werk-worker")),
+            "an absolute XDG_DATA_HOME gives one folder: {dirs:?}"
+        );
+        let dirs = hard_dirs_from(true, None, None, o("/up"), None, None, None, o("/h"));
+        assert!(
+            dirs.contains(&PathBuf::from("/h/.local/share/werk-worker")),
+            "{dirs:?}"
+        );
+        // A relative value is protected as given and through the default.
         let cwd = std::env::current_dir().unwrap();
-        let absolute = |p: PathBuf| if p.is_absolute() { p } else { cwd.join(p) };
-        let (default, leaf) = match variable {
-            "XDG_CONFIG_HOME" => (".config", "werkworker"),
-            "XDG_DATA_HOME" => (".local/share", "werk-worker"),
-            _ => (".local/state", "werk-worker"),
+        let dirs = hard_dirs_from(true, None, None, None, o("rel"), None, None, o("/h"));
+        assert!(dirs.contains(&cwd.join("rel/werk-worker")), "{dirs:?}");
+        assert!(
+            dirs.contains(&PathBuf::from("/h/.local/share/werk-worker")),
+            "{dirs:?}"
+        );
+    }
+
+    /// Every werkWorker folder derived from a `user_dirs` result: the config folder
+    /// (`<config root>/werkworker`, which holds `config.json`, the host files and the key), the
+    /// state folder and the data folder (`<state or data home>/werk-worker`), and on Windows the
+    /// `%LOCALAPPDATA%` folders `hard_dirs_from` lists (state, fetch work root, sandbox runtime).
+    /// The values are the variables of one process environment.
+    fn folders_from_user_dirs(
+        windows: bool,
+        env: &[(&str, Option<std::ffi::OsString>); 6],
+    ) -> Vec<(&'static str, PathBuf)> {
+        use crate::user_dirs;
+        let get = |name: &str| {
+            env.iter()
+                .find(|(n, _)| *n == name)
+                .and_then(|(_, v)| v.clone())
         };
-        let fallback = PathBuf::from(home).join(default);
-        let as_given = value.map_or_else(|| fallback.clone(), PathBuf::from);
-        let mut bases = vec![as_given];
-        match variable {
-            "XDG_DATA_HOME" => bases.push(
-                value
-                    .filter(|v| !v.is_empty())
-                    .map_or_else(|| fallback.clone(), PathBuf::from),
-            ),
-            "XDG_STATE_HOME" => bases.push(
-                state_home_from(false, None, value.map(Into::into), Some(home.into())).unwrap(),
-            ),
-            _ => {}
+        let mut folders = Vec::new();
+        let mut push = |what: &'static str, base: Option<PathBuf>, leaf: &str| {
+            folders.extend(base.map(|base| (what, base.join(leaf))));
+        };
+        push(
+            "config",
+            user_dirs::config_root_from(
+                windows,
+                get("APPDATA"),
+                get("XDG_CONFIG_HOME"),
+                get("HOME"),
+            )
+            .path,
+            "werkworker",
+        );
+        push(
+            "state",
+            user_dirs::state_home_from(
+                windows,
+                get("LOCALAPPDATA"),
+                get("XDG_STATE_HOME"),
+                get("HOME"),
+            )
+            .path,
+            "werk-worker",
+        );
+        push(
+            "data",
+            user_dirs::data_home_from(get("XDG_DATA_HOME"), get("HOME")).path,
+            "werk-worker",
+        );
+        if windows {
+            let local = user_dirs::local_app_data_from(true, get("LOCALAPPDATA")).path;
+            push("local", local.clone(), "werk-worker");
+            push("fetch", local.clone(), "werkWorker/fetch");
+            push("sandbox", local, "werkWorker/sandbox");
         }
-        bases
-            .into_iter()
-            .map(|base| absolute(base).join(leaf))
-            .collect()
+        folders
     }
 
     #[test]
-    fn every_folder_a_code_path_computes_for_an_xdg_value_is_a_hard_dir() {
+    fn every_folder_derived_from_a_user_dirs_result_is_a_hard_dir() {
         let o = |s: &str| Some(std::ffi::OsString::from(s));
-        let home = "/home/u";
-        for variable in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
-            for value in [
-                None,
-                Some(""),
-                Some("rel/dir"),
-                Some("state"),
-                Some("/abs/dir"),
-            ] {
-                let given = value.and_then(o);
+        let absolute = if cfg!(windows) {
+            r"C:\abs\dir"
+        } else {
+            "/abs/dir"
+        };
+        let values = [None, o(""), o("rel/dir"), o(absolute)];
+        let names = [
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "LOCALAPPDATA",
+            "HOME",
+        ];
+        let mut checked = 0;
+        // Every variable takes every form: 4^6 environments for each platform flag.
+        for index in 0..values.len().pow(names.len() as u32) {
+            let env: [(&str, Option<std::ffi::OsString>); 6] = std::array::from_fn(|n| {
+                (
+                    names[n],
+                    values[index / values.len().pow(n as u32) % values.len()].clone(),
+                )
+            });
+            let get = |name: &str| {
+                env.iter()
+                    .find(|(n, _)| *n == name)
+                    .and_then(|(_, v)| v.clone())
+            };
+            for windows in [false, true] {
                 let dirs = hard_dirs_from(
-                    false,
-                    None,
-                    if variable == "XDG_CONFIG_HOME" {
-                        given.clone()
-                    } else {
-                        None
-                    },
-                    o(home),
-                    if variable == "XDG_DATA_HOME" {
-                        given.clone()
-                    } else {
-                        None
-                    },
-                    if variable == "XDG_STATE_HOME" {
-                        given
-                    } else {
-                        None
-                    },
-                    None,
+                    windows,
+                    get("APPDATA"),
+                    get("XDG_CONFIG_HOME"),
+                    // `USERPROFILE` is not a source of any folder here; `HOME` is passed twice.
+                    if windows { o("/up") } else { get("HOME") },
+                    get("XDG_DATA_HOME"),
+                    get("XDG_STATE_HOME"),
+                    get("LOCALAPPDATA"),
+                    get("HOME"),
                 );
-                for computed in computed_by_the_code_paths(variable, value, home) {
+                for (what, folder) in folders_from_user_dirs(windows, &env) {
+                    checked += 1;
                     assert!(
-                        dirs.contains(&computed),
-                        "{variable}={value:?}: {computed:?} is not in {dirs:?}"
+                        dirs.contains(&folder),
+                        "windows {windows}, {what} folder {folder:?} is not protected for {env:?}: {dirs:?}"
                     );
                 }
             }
         }
+        assert!(
+            checked > 10_000,
+            "the matrix must produce folders: {checked}"
+        );
     }
 
     #[test]
     fn an_absolute_xdg_value_gives_one_folder_and_the_others_keep_their_defaults() {
         let o = |s: &str| Some(std::ffi::OsString::from(s));
-        let dirs = hard_dirs_from(false, None, o("/c"), o("/h"), None, o("/s"), None);
+        let dirs = hard_dirs_from(false, None, o("/c"), o("/h"), None, o("/s"), None, None);
         assert_eq!(
             dirs,
             [
@@ -1265,7 +1281,7 @@ mod tests {
         );
         // An empty or relative value adds the default next to the value as given.
         let cwd = std::env::current_dir().unwrap();
-        let dirs = hard_dirs_from(false, None, o(""), o("/h"), o("rel"), None, None);
+        let dirs = hard_dirs_from(false, None, o(""), o("/h"), o("rel"), None, None, None);
         for expected in [
             cwd.join("werkworker"),
             PathBuf::from("/h/.config/werkworker"),
@@ -1276,8 +1292,8 @@ mod tests {
             assert!(dirs.contains(&expected), "{expected:?} in {dirs:?}");
         }
         // The review store of the user whose `XDG_STATE_HOME` is relative lies at the default.
-        let state = state_home_from(false, None, o("state"), o("/h")).unwrap();
-        assert!(dirs.contains(&state.join("werk-worker")));
+        let state = crate::user_dirs::state_home_from(false, None, o("state"), o("/h"));
+        assert!(dirs.contains(&state.join("werk-worker").unwrap()));
     }
 
     #[test]
@@ -1285,7 +1301,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
         let o = |p: &Path| Some(p.as_os_str().to_owned());
-        let dirs = hard_dirs_from(false, None, None, o(&home), None, None, None);
+        let dirs = hard_dirs_from(false, None, None, o(&home), None, None, None, None);
         for p in [
             ".config/werkworker/config.json",
             ".config/werkworker/native-sandbox.json",
@@ -1444,7 +1460,7 @@ mod tests {
     #[test]
     fn windows_roots_include_the_fetch_and_sandbox_folders() {
         let o = |s: &str| Some(std::ffi::OsString::from(s));
-        let dirs = hard_dirs_from(true, o("/ad"), None, o("/h"), None, None, o("/la"));
+        let dirs = hard_dirs_from(true, o("/ad"), None, o("/h"), None, None, o("/la"), None);
         for want in ["/la/werkWorker/fetch", "/la/werkWorker/sandbox"] {
             assert!(dirs.contains(&std::path::PathBuf::from(want)), "{want}");
         }

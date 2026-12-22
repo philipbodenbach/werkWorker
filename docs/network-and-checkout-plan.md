@@ -10,7 +10,7 @@ The basis is the [plan for experience and observability](experience-observabilit
 > **Historical plan.** Where this plan describes approved hosts (saved per-project approvals, `ww sandbox net
 > allow` without `--global`, `--project` and `--session`, offline fallbacks after a failed proxy, probe or CA
 > check), it is superseded by [network-approvals-design.md](network-approvals-design.md). The current
-> behavior is in the [CLI reference](cli.md#network-approvals) and in [security](security.md#network-approvals).
+> behavior is in the [sandbox commands](sandbox-commands.md#network-approvals) and in [security](security.md#network-approvals).
 
 ## Inventory
 

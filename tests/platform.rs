@@ -24,7 +24,21 @@ fn native_commands_start_outside_the_checkout() {
     ] {
         let store = root.path().join(format!("{name}.sqlite"));
         let run = |args: &[&str]| {
-            let output = std::process::Command::new(binary)
+            let mut command = std::process::Command::new(binary);
+            // A private configuration and data root: the start reads the host file of the
+            // configuration folder, so the real one must not change the result.
+            for variable in [
+                "HOME",
+                "USERPROFILE",
+                "XDG_CONFIG_HOME",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+            ] {
+                command.env(variable, root.path().join("private-home"));
+            }
+            let output = command
                 .arg("--store")
                 .arg(&store)
                 .args(args)

@@ -53,6 +53,9 @@ if 'apple' in os.environ['FAKE_RUST_HOST'] and not os.environ.get('FAKE_NO_HELPE
 for name in names:
     binary = build / name
     binary.write_text('#!/bin/sh\\necho "' + name + ' 1.2.3"\\n')
+    if os.environ.get('FAKE_SEAM') == name:
+        with open(binary, 'a') as handle:
+            handle.write('# WW_TEST_TREE_TEMP_DIR\\n')
     binary.chmod(0o755)
 ''',
         }
@@ -129,6 +132,26 @@ if os.environ.get('REFERENCE_FAIL'):
                 self.assertTrue(member.isfile())
                 self.assertEqual(member.mode, 0o755, name)
         self.assertEqual(self.run_script('package-release.sh', 'linux').returncode, 1)  # wrong host
+
+    def test_a_binary_with_the_test_seam_fails_the_build(self):
+        self.env.update(FAKE_OS='Darwin', FAKE_ARCH='arm64', FAKE_RUST_HOST='aarch64-apple-darwin')
+        for name in ('werk-worker', 'ww', 'ww-macos-tree-supervisor'):
+            with self.subTest(binary=name):
+                self.env['FAKE_SEAM'] = name
+                result = self.run_script('build-macos.sh')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('WW_TEST_TREE_TEMP_DIR', result.stderr)
+                self.assertIn(name, result.stderr)
+        del self.env['FAKE_SEAM']
+        self.assertEqual(self.run_script('build-macos.sh').returncode, 0)
+
+    def test_windows_build_script_checks_the_test_seam_in_every_binary(self):
+        text = (ROOT / 'scripts/build-windows.ps1').read_text()
+        self.assertIn('WW_TEST_TREE_TEMP_DIR', text)
+        self.assertIn('[System.IO.File]::ReadAllBytes', text)
+        self.assertIn('[System.Text.Encoding]::ASCII', text)
+        # One call per executable loop: the two commands and the two helpers.
+        self.assertEqual(text.count('Assert-NoTestSeam $BinaryPath'), 2)
 
     def test_wrong_host_stops_before_build(self):
         result = self.run_script('build-macos.sh')

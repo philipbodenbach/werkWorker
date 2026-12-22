@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use werk_worker::{Result, WorkerError};
+use werk_worker::{Result, WorkerError, user_dirs};
 
 #[derive(Clone, Subcommand)]
 pub enum TmpCommand {
@@ -182,13 +182,43 @@ fn temp_candidates(root: &Path) -> io::Result<Vec<Candidate>> {
         .collect())
 }
 
+/// The folder that holds the process-tree area (`<base>/werk_tree`): the one place `ww tmp` and
+/// `ww sandbox` take their base from when they list, purge or remove tree orphans.
+///
+/// Only a build with feature `test-support` reads `WW_TEST_TREE_TEMP_DIR` (an absolute path to
+/// an existing folder) in place of the user temporary folder, so tests never see the real area.
+/// Without the feature the variable is never read, and the release build scripts check that the
+/// string is absent from the binaries. `ww data` does not use this area.
+#[cfg(target_os = "macos")]
+pub fn tree_base() -> Result<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(value) = std::env::var_os("WW_TEST_TREE_TEMP_DIR") {
+        let path = PathBuf::from(&value);
+        return if path.is_absolute() && path.is_dir() {
+            Ok(path)
+        } else {
+            Err(WorkerError::new(
+                "invalid_arguments",
+                "WW_TEST_TREE_TEMP_DIR must be an absolute path to an existing folder",
+            ))
+        };
+    }
+    let area = werk_worker::runtime::macos_tree_area()?;
+    area.parent().map(Path::to_path_buf).ok_or_else(|| {
+        WorkerError::new(
+            "sandbox_unavailable",
+            "The user temporary directory is unavailable",
+        )
+    })
+}
+
 /// Orphaned macOS process-tree job directories (`<user temp dir>/werk_tree/<id>`): job
 /// directories whose owner lock no live job holds. A directory whose lock is held is never
 /// listed. Empty on other systems. A listing failure comes back as a problem text.
 #[cfg(target_os = "macos")]
 fn tree_orphan_candidates() -> (Vec<Candidate>, Option<String>) {
-    match werk_worker::runtime::macos_tree_area() {
-        Ok(area) => tree_orphan_candidates_in(area.parent().unwrap_or(&area)),
+    match tree_base() {
+        Ok(base) => tree_orphan_candidates_in(&base),
         Err(error) => (
             Vec::new(),
             Some(format!(
@@ -402,14 +432,22 @@ pub fn cache(command: &CacheCommand, workspace: &Path) -> Result<()> {
         }
     }
     if scope.kind.is_none() || scope.kind == Some(Kind::Backup) {
+        // A relative `XDG_STATE_HOME` or `HOME` is ignored by the resolver; a command that
+        // deletes refuses it instead of acting on the default folder (design D-H3).
+        let state = user_dirs::state_home();
+        user_dirs::refuse_ignored(&state.ignored)?;
         let state = state_home()?;
         for suffix in ["werk-worker/backups", "werk-worker/binary-backups"] {
             add_children(&state, suffix, Kind::Backup, &mut candidates)?;
         }
     }
     if scope.shared || scope.kind == Some(Kind::Shared) {
+        let (home, cache) = (user_dirs::home(), user_dirs::cache_home());
+        let mut ignored = home.ignored.clone();
+        user_dirs::merge_ignored(&mut ignored, &cache.ignored);
+        user_dirs::refuse_ignored(&ignored)?;
         let home = user_home()?;
-        let cache = env_path("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
+        let cache = cache.path.unwrap_or_else(|| home.join(".cache"));
         let cargo = env_path("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
         for (root, suffix) in [
             (&cache, "pip"),
@@ -439,7 +477,8 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 fn user_home() -> Result<PathBuf> {
-    env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+    user_dirs::home()
+        .path
         .ok_or_else(|| WorkerError::new("cleanup_home", "User home directory is not configured"))
 }
 

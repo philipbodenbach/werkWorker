@@ -1178,12 +1178,7 @@ pub(crate) mod windows {
                     .clone()
                     .map(|p| std::path::absolute(&p).unwrap_or(p))
                     .or_else(detect_ca_bundle)
-                    .ok_or_else(|| {
-                        WorkerError::new(
-                            "sandbox_network_ca_missing",
-                            "No CA bundle was found. Install Git for Windows or pass --ca-bundle <file.pem>.",
-                        )
-                    })?;
+                    .ok_or_else(werk_worker::runtime::net_failure::setup_ca_not_found)?;
                 if !plain_drive_path(&ca) {
                     return Err(WorkerError::new(
                         "invalid_arguments",
@@ -1749,7 +1744,7 @@ pub(crate) mod windows {
         native_host_config::default_path().ok_or_else(|| {
             WorkerError::new(
                 "invalid_sandbox_config",
-                "APPDATA is not set; cannot locate the host configuration",
+                "APPDATA is not set or not absolute; cannot locate the host configuration",
             )
         })
     }
@@ -1803,7 +1798,7 @@ pub(crate) mod windows {
     /// Refuse a second setup while a usable manifest is recorded.
     pub fn ensure_not_provisioned() -> Result<()> {
         let config_path = config_path()?;
-        if config_path.symlink_metadata().is_ok() {
+        if native_host_config::exists(&config_path)? {
             let existing = native_host_config::load(&config_path)?;
             if let Some(manifest) = manifest_of(&existing).filter(|m| m.exists()) {
                 return Err(WorkerError::new(
@@ -1816,7 +1811,8 @@ pub(crate) mod windows {
             }
         }
         // Never create a second copy silently: leftover runtime folders still hold the first.
-        let orphans = env_path("LOCALAPPDATA")
+        let orphans = werk_worker::user_dirs::local_app_data()
+            .path
             .map(|base| orphan_runtimes(&base, None))
             .unwrap_or_default();
         if !orphans.is_empty() {
@@ -1845,9 +1841,11 @@ pub(crate) mod windows {
         Ok(PlanInputs {
             full_toolchain,
             runtime: runtime.map(absolute),
-            local_app_data: env_path("LOCALAPPDATA")
+            local_app_data: werk_worker::user_dirs::local_app_data()
+                .path
                 .ok_or_else(|| WorkerError::new("invalid_arguments", "LOCALAPPDATA is not set"))?,
-            user_profile: env_path("USERPROFILE")
+            user_profile: werk_worker::user_dirs::home()
+                .path
                 .ok_or_else(|| WorkerError::new("invalid_arguments", "USERPROFILE is not set"))?,
             workspace: workspace.map(absolute),
             host_sid: native_host_config::current_sid_string()?,
@@ -2342,7 +2340,7 @@ pub(crate) mod windows {
                 .ok_or_else(|| WorkerError::new("internal", "Cannot locate ww.exe"))?;
             return Ok((plan, provisioner));
         }
-        if config_path.symlink_metadata().is_err() {
+        if !native_host_config::exists(&config_path)? {
             return Err(WorkerError::new(
                 "sandbox_unavailable",
                 format!(
@@ -2617,7 +2615,7 @@ pub(crate) mod windows {
                 "The process sandbox is not set up. Run `ww sandbox setup` first.",
             )
         };
-        if config_path.symlink_metadata().is_err() {
+        if !native_host_config::exists(&config_path)? {
             return Err(not_set_up());
         }
         let config = native_host_config::load(&config_path)?;
@@ -3368,7 +3366,7 @@ pub(crate) mod windows {
 
     /// The workspace `ww sandbox setup` creates by default: `%USERPROFILE%\werkworker-workspace`.
     pub fn default_workspace() -> Option<PathBuf> {
-        env_path("USERPROFILE").map(|p| p.join("werkworker-workspace"))
+        werk_worker::user_dirs::home().join("werkworker-workspace")
     }
 
     pub struct Orphan {
@@ -3381,7 +3379,8 @@ pub(crate) mod windows {
     pub fn collect_status() -> Status {
         let mut status = collect_configured_status();
         let keep = status.root.clone().filter(|_| status.configured);
-        status.orphans = env_path("LOCALAPPDATA")
+        status.orphans = werk_worker::user_dirs::local_app_data()
+            .path
             .map(|base| orphan_runtimes(&base, keep.as_deref()))
             .unwrap_or_default()
             .into_iter()
@@ -3419,9 +3418,18 @@ pub(crate) mod windows {
             kept_workspace: None,
             config_path: config_path.clone(),
         };
-        let Some(path) = config_path.filter(|p| p.symlink_metadata().is_ok()) else {
+        let Some(path) = config_path else {
             return status;
         };
+        // Only "not found" means no settings file; a path that cannot be inspected is shown.
+        match native_host_config::exists(&path) {
+            Ok(true) => {}
+            Ok(false) => return status,
+            Err(error) => {
+                status.config_error = Some(error.message);
+                return status;
+            }
+        }
         let config = match native_host_config::load(&path) {
             Ok(config) => config,
             Err(error) => {

@@ -477,6 +477,10 @@ fn require(path: Option<&Path>) -> Result<&Path> {
 /// configuration, which on the Windows tree reads the provisioning manifest as the hint
 /// always did. The engine check after admission stays the authority.
 fn support_problem() -> Option<WorkerError> {
+    // Documented exception to "never treat an inspection failure as no file" (design F-3,
+    // D-H9): this is a hint shown to the user, not authority. A host file that fails a check
+    // gives the default sandbox here, and the engine check after admission (which loads the
+    // file loudly at the start) decides.
     let config = werk_worker::native_host_config::load_default()
         .ok()
         .flatten();
@@ -703,7 +707,8 @@ mod tests {
     fn a_sandbox_that_cannot_serve_hosts_adds_one_hint_to_allow_and_list() {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("network-hosts.json");
-        let problem = WorkerError::new("network_unavailable", "FIX TEXT");
+        // Only the message of the problem is shown; the fixture needs no network code.
+        let problem = WorkerError::new("sandbox_unavailable", "FIX TEXT");
         for (action, input) in [
             (allow("example.com", true, true), ""),
             (NetAction::List, ""),

@@ -54,7 +54,7 @@ fn config_path() -> Result<PathBuf> {
     native_host_config::default_path().ok_or_else(|| {
         WorkerError::new(
             "invalid_sandbox_config",
-            "Neither XDG_CONFIG_HOME nor HOME is set; cannot locate the host configuration",
+            "No absolute XDG_CONFIG_HOME or HOME (relative values are ignored); cannot locate the host configuration",
         )
     })
 }
@@ -102,69 +102,10 @@ fn default_toolchain(
     (found.len() == 1).then(|| found.remove(0))
 }
 
-/// What setup must do about the folder of the host file. The file is only trusted when its
-/// folder is not writable by group or others; Ubuntu's usual umask 002 leaves folders that
-/// the TUI created as 0775.
-#[derive(Debug, PartialEq, Eq)]
-enum FolderFix {
-    Fine,
-    /// Remove group/other write from a folder this user owns.
-    Tighten {
-        from: u32,
-        to: u32,
-    },
-    /// Not ours and not safe: refuse with this explanation.
-    Refuse(String),
-}
-
-fn plan_folder_fix(folder: &Path, euid: u32) -> Result<FolderFix> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = match std::fs::metadata(folder) {
-        Ok(metadata) => metadata,
-        // Created private (0700) by the save.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(FolderFix::Fine),
-        Err(error) => return Err(error.into()),
-    };
-    let mode = metadata.mode() & 0o777;
-    if mode & 0o022 == 0 {
-        return Ok(FolderFix::Fine);
-    }
-    if metadata.uid() == euid {
-        return Ok(FolderFix::Tighten {
-            from: mode,
-            to: mode & !0o022,
-        });
-    }
-    Ok(FolderFix::Refuse(format!(
-        "{} is writable by group or others and is not owned by you, so its files would not be trusted. Ask its owner to fix it (chmod go-w), or set XDG_CONFIG_HOME to a folder you own",
-        folder.display()
-    )))
-}
-
-fn apply_folder_fix(folder: &Path, fix: &FolderFix) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    match fix {
-        FolderFix::Fine => Ok(()),
-        FolderFix::Tighten { to, .. } => {
-            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(*to))?;
-            Ok(())
-        }
-        FolderFix::Refuse(message) => {
-            Err(WorkerError::new("invalid_sandbox_config", message.clone()))
-        }
-    }
-}
-
-fn fix_text(folder: &Path, fix: &FolderFix) -> Option<String> {
-    match fix {
-        FolderFix::Fine => None,
-        FolderFix::Tighten { from, to } => Some(format!(
-            "Folder permissions: {} is {from:04o} (group/other can write); it will be changed to {to:04o} so the host file is trusted",
-            folder.display()
-        )),
-        FolderFix::Refuse(message) => Some(message.clone()),
-    }
-}
+// The folder fix of setup (what to do when the anchor tree of the host file is writable by group
+// or others; Ubuntu's usual umask 002 leaves folders that the TUI created as 0775) is the one
+// function of the trusted-file rule, shared with the macOS setup (design D-H8).
+use native_host_config::{FolderFix, apply_folder_fix, fix_json, fix_text, plan_folder_fix};
 
 struct SetupPlan {
     config_path: PathBuf,
@@ -205,13 +146,17 @@ fn build_plan(args: &SetupArgs) -> Result<SetupPlan> {
         toolchain: toolchain.clone(),
         ..Default::default()
     })?;
-    let folder = config_path.parent().unwrap_or(Path::new("."));
-    let fix = plan_folder_fix(folder, euid())?;
-    let (existing, existing_unreadable) = if config_path.symlink_metadata().is_ok() {
+    // The anchor is the real one for the default host file, else the folder of the file given.
+    let folder = werk_worker::user_dirs::anchor_for(&config_path);
+    // Setup changes the mode of folders only. A host file that fails the rule is refused by the
+    // plan itself, so a load error below can only be about the folders (design hard-3c C1).
+    let fix = plan_folder_fix(&folder, &config_path, euid())?;
+    let (existing, existing_unreadable) = if native_host_config::exists(&config_path)? {
         match native_host_config::load(&config_path) {
             Ok(config) => (Some(config), false),
-            // Not trusted yet only because of the folder that setup is about to fix.
-            Err(_) if matches!(fix, FolderFix::Tighten { .. }) => (None, true),
+            // The host file passed its own check (a failing one is a `Refuse`); it is not
+            // trusted yet only because of a folder that setup is about to tighten.
+            Err(_) if fix.tightens_folders() => (None, true),
             Err(error) => return Err(error),
         }
     } else {
@@ -236,7 +181,8 @@ fn keeps_limits(plan: &SetupPlan) -> bool {
 }
 
 fn plan_json(plan: &SetupPlan, dry_run: bool) -> Value {
-    let folder = plan.config_path.parent().unwrap_or(Path::new("."));
+    let folder = werk_worker::user_dirs::anchor_for(&plan.config_path);
+    let folder = folder.as_path();
     json!({
         "platform":"linux", "action":"setup", "dry_run":dry_run,
         "profile":"bubblewrap-tree",
@@ -245,10 +191,7 @@ fn plan_json(plan: &SetupPlan, dry_run: bool) -> Value {
         "toolchain_source":if plan.from_argument {"argument"} else {"rustup default"},
         "session":{"user_id":plan.session.uid, "runtime_dir":plan.session.runtime_dir,
             "scope_launcher":plan.session.systemd_run, "delegated_controllers":plan.session.controllers},
-        "folder_fix":match &plan.fix {
-            FolderFix::Tighten{from,to} => json!({"path":folder,"mode_before":format!("{from:04o}"),"mode_after":format!("{to:04o}")}),
-            _ => Value::Null,
-        },
+        "folder_fix":fix_json(folder, &plan.fix),
         // `null` = unknown: the existing host file cannot be read before the folder is fixed.
         "keeps_process_limits":if plan.existing_unreadable {Value::Null} else {json!(keeps_limits(plan))},
         "process_limits":{
@@ -264,7 +207,8 @@ fn plan_json(plan: &SetupPlan, dry_run: bool) -> Value {
 }
 
 fn plan_text(plan: &SetupPlan, dry_run: bool) -> String {
-    let folder = plan.config_path.parent().unwrap_or(Path::new("."));
+    let folder = werk_worker::user_dirs::anchor_for(&plan.config_path);
+    let folder = folder.as_path();
     let mut text = format!(
         "Linux process-tree sandbox (bubblewrap in a per-job systemd scope)\n  Toolchain: {} ({})\n  Host file: {}\n  systemd user session: ok (delegated controllers: {})\n",
         plan.toolchain.display(),
@@ -297,7 +241,7 @@ fn plan_text(plan: &SetupPlan, dry_run: bool) -> String {
         ));
     }
     text.push_str(&format!(
-        "  The toolchain is mounted read-only at /opt/toolchain; nothing is installed. Only {} is written.\n",
+        "  The toolchain is mounted read-only at /opt/toolchain; nothing is installed. Setup writes {} and changes the mode of the folders listed above (if any); nothing else.\n",
         plan.config_path.display()
     ));
     if dry_run {
@@ -308,11 +252,7 @@ fn plan_text(plan: &SetupPlan, dry_run: bool) -> String {
 
 pub async fn setup(args: &SetupArgs, _plain: bool) -> Result<()> {
     let plan = build_plan(args)?;
-    let folder = plan
-        .config_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .to_owned();
+    let folder = werk_worker::user_dirs::anchor_for(&plan.config_path);
     if let FolderFix::Refuse(message) = &plan.fix {
         return Err(WorkerError::new("invalid_sandbox_config", message.clone()));
     }
@@ -375,7 +315,7 @@ pub async fn setup(args: &SetupArgs, _plain: bool) -> Result<()> {
 
 pub async fn remove(args: &RemoveArgs, _plain: bool) -> Result<()> {
     let path = config_path()?;
-    let present = path.symlink_metadata().is_ok();
+    let present = native_host_config::exists(&path)?;
     let config = if present {
         Some(native_host_config::load(&path)?)
     } else {
@@ -468,11 +408,19 @@ pub async fn remove(args: &RemoveArgs, _plain: bool) -> Result<()> {
 }
 
 fn status_json() -> Value {
-    let path = config_path().ok();
-    let loaded = path
-        .as_ref()
-        .filter(|p| p.symlink_metadata().is_ok())
-        .map(|p| native_host_config::load(p));
+    status_json_for(config_path().ok())
+}
+
+/// [`status_json`] for a given host file path (the tests inject one).
+fn status_json_for(path: Option<PathBuf>) -> Value {
+    // Only "not found" means no host file; a path that cannot be inspected is shown in
+    // `config_error` as "cannot inspect <path>: <error>" and the status still succeeds.
+    let present = path.as_ref().map(|p| native_host_config::exists(p));
+    let loaded = match (&path, &present) {
+        (Some(p), Some(Ok(true))) => Some(native_host_config::load(p)),
+        (_, Some(Err(error))) => Some(Err(error.clone())),
+        _ => None,
+    };
     let (config, config_error) = match loaded {
         Some(Ok(config)) => (Some(config), None),
         Some(Err(error)) => (None, Some(error.message)),
@@ -486,7 +434,7 @@ fn status_json() -> Value {
         "profile":"bubblewrap-tree",
         "configured":tree.is_some(),
         "config_path":path,
-        "config_present":path.as_ref().is_some_and(|p| p.symlink_metadata().is_ok()),
+        "config_present":matches!(present, Some(Ok(true))),
         "config_error":config_error,
         "toolchain":tree.as_ref().map(|t| &t.toolchain),
         "toolchain_ok":toolchain.as_ref().map(Result::is_ok),
@@ -578,53 +526,67 @@ mod tests {
         let folder = dir.path().join("werkworker");
         std::fs::create_dir(&folder).unwrap();
         mode(&folder, 0o775);
-        let fix = plan_folder_fix(&folder, euid()).unwrap();
+        let host = folder.join("native-sandbox.json");
+        let fix = plan_folder_fix(&folder, &host, euid()).unwrap();
+        let FolderFix::Tighten {
+            folders,
+            files_to_check,
+        } = &fix
+        else {
+            panic!("{fix:?}");
+        };
+        assert!(files_to_check.is_empty());
         assert_eq!(
-            fix,
-            FolderFix::Tighten {
-                from: 0o775,
-                to: 0o755
-            }
+            (folders[0].mode_before, folders[0].mode_after),
+            (0o775, 0o755)
         );
         assert!(fix_text(&folder, &fix).unwrap().contains("0775"));
         apply_folder_fix(&folder, &fix).unwrap();
         let after = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
         assert_eq!(after, 0o755);
-        assert_eq!(plan_folder_fix(&folder, euid()).unwrap(), FolderFix::Fine);
-        // Other-writable too.
-        mode(&folder, 0o757);
         assert_eq!(
-            plan_folder_fix(&folder, euid()).unwrap(),
-            FolderFix::Tighten {
-                from: 0o757,
-                to: 0o755
-            }
+            plan_folder_fix(&folder, &host, euid()).unwrap(),
+            FolderFix::Fine
         );
     }
 
+    /// F-3 (hard-3c C11), the twin of the macOS test of the same name: a host file path that
+    /// cannot be inspected (here a folder below a regular file) is not "no file". Status shows
+    /// `cannot inspect <path>: <error>` in `config_error` and still succeeds. Catches:
+    /// `symlink_metadata().is_ok()` as the test for presence. Runs on Linux CI.
     #[test]
-    fn a_missing_folder_is_fine_and_a_foreign_writable_one_is_refused() {
+    fn a_host_file_path_that_cannot_be_inspected_is_reported_not_taken_for_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can search any folder
+        }
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            plan_folder_fix(&dir.path().join("absent"), euid()).unwrap(),
-            FolderFix::Fine
+        // A regular file in the place of a folder is "no file" (m-1), with no error.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let below = blocker.join("werkworker").join("native-sandbox.json");
+        let status = status_json_for(Some(below));
+        assert_eq!(status["config_present"], false);
+        assert!(status["config_error"].is_null(), "{status}");
+        // A folder without search permission cannot be inspected: not "no file".
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let path = closed.join("werkworker").join("native-sandbox.json");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let status = status_json_for(Some(path.clone()));
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(status["config_present"], false);
+        let reported = status["config_error"].as_str().unwrap();
+        assert!(
+            reported.starts_with(&format!("cannot inspect {}", path.display())),
+            "{reported}"
         );
-        let folder = dir.path().join("werkworker");
-        std::fs::create_dir(&folder).unwrap();
-        mode(&folder, 0o775);
-        // Pretend to be another user: the folder is not ours, so it is never changed.
-        let fix = plan_folder_fix(&folder, euid().wrapping_add(5)).unwrap();
-        assert!(matches!(fix, FolderFix::Refuse(_)), "{fix:?}");
-        let error = apply_folder_fix(&folder, &fix).unwrap_err();
-        assert_eq!(error.code, "invalid_sandbox_config");
-        let after = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
-        assert_eq!(after, 0o775);
-        // Not writable by others: nothing to refuse even when foreign.
-        mode(&folder, 0o755);
-        assert_eq!(
-            plan_folder_fix(&folder, euid().wrapping_add(5)).unwrap(),
-            FolderFix::Fine
-        );
+        // A missing file is still just absent, with no error.
+        let absent = dir.path().join("absent").join("native-sandbox.json");
+        let status = status_json_for(Some(absent));
+        assert_eq!(status["config_present"], false);
+        assert!(status["config_error"].is_null());
     }
 
     #[test]

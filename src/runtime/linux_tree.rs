@@ -18,6 +18,7 @@ use super::linux_net_env::{self, CA_DIR};
 use super::linux_netns::{self, PROXY_PORT};
 use super::*;
 use crate::net_proxy::{self, Allowlist, ProxyConfig, ProxyHandle, SystemResolver};
+use crate::trusted_file::trusted_entry;
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -70,12 +71,6 @@ fn toolchain_error(detail: impl std::fmt::Display) -> WorkerError {
 fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
-}
-
-/// An entry the profile may rely on: owned by this user or root and not writable by group
-/// or others.
-fn trusted_entry(owner: u32, mode: u32, euid: u32) -> bool {
-    (owner == euid || owner == 0) && mode & 0o022 == 0
 }
 
 /// Facts about the systemd user session that the launch and the doctor share.
@@ -198,12 +193,13 @@ fn user_manager_cgroup(uid: u32) -> PathBuf {
 
 /// Validate the configured toolchain directory and return its canonical path.
 ///
-/// `home` is the invoking user's home directory (never an acceptable toolchain);
+/// `homes` are the canonical home directories of the invoking user (`$HOME` and the account
+/// database entry, see `toolchain_dirs::current_home_dirs`); none is an acceptable toolchain.
 /// `workspace` is the workspace of the run, if any. Everything fails closed.
 pub(super) fn validate_toolchain(
     configured: &Path,
     workspace: Option<&Path>,
-    home: Option<&Path>,
+    homes: &[PathBuf],
     euid: u32,
 ) -> Result<PathBuf> {
     if !configured.is_absolute() {
@@ -214,7 +210,7 @@ pub(super) fn validate_toolchain(
     if FORBIDDEN_TOOLCHAINS
         .iter()
         .any(|path| root == Path::new(path))
-        || home.is_some_and(|home| root == home)
+        || homes.contains(&root)
     {
         return Err(toolchain_error(format!(
             "{} is too broad to be a toolchain",
@@ -266,16 +262,19 @@ pub(super) fn validate_toolchain(
 /// Validate a toolchain directory for `ww sandbox setup` and `status` (no workspace known
 /// yet; every launch validates again against its workspace). Returns the canonical path.
 pub fn check_toolchain(dir: &Path) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
-    validate_toolchain(dir, None, home.as_deref(), euid())
+    validate_toolchain(
+        dir,
+        None,
+        &super::toolchain_dirs::current_home_dirs(),
+        euid(),
+    )
 }
 
 fn current_toolchain(config: &LinuxProcessTreeConfig, workspace: &Workspace) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
     validate_toolchain(
         &config.toolchain,
         Some(&workspace.path),
-        home.as_deref(),
+        &super::toolchain_dirs::current_home_dirs(),
         euid(),
     )
 }
@@ -390,9 +389,12 @@ pub(super) async fn description(
     let cargo = crate::net_proxy::cargo_online(&sandbox.native.net_allowlist);
     tokio::task::spawn_blocking(move || {
         let session = Session::check(&config)?;
-        let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
-        let toolchain =
-            validate_toolchain(&config.toolchain, Some(&workspace_path), home.as_deref(), euid())?;
+        let toolchain = validate_toolchain(
+            &config.toolchain,
+            Some(&workspace_path),
+            &super::toolchain_dirs::current_home_dirs(),
+            euid(),
+        )?;
         let mut description = json!({
             "backend":BACKEND, "version":PROFILE_VERSION,
             "launcher":launcher, "launcher_sha256":launcher_sha256,
@@ -604,7 +606,7 @@ fn offers_network(hosts: usize, ca: &Result<()>) -> bool {
 /// A network failure that keeps the payload from running at all.
 fn network_unavailable(
     reason: super::net_failure::Reason,
-    detail: impl std::fmt::Display,
+    detail: super::net_failure::Detail,
 ) -> WorkerError {
     super::net_failure::unavailable(reason, detail)
 }
@@ -871,7 +873,11 @@ impl TreePlan {
         let network = self.network.is_some();
         let fail = |error: WorkerError| {
             if network && error.code == "sandbox_unavailable" {
-                network_unavailable(super::net_failure::Reason::Listener, error.message)
+                // The text of the lower error is not passed on: it can name host paths.
+                network_unavailable(
+                    super::net_failure::Reason::Listener,
+                    super::net_failure::Detail::Fixed("the sandbox process could not be admitted"),
+                )
             } else {
                 error
             }
@@ -908,7 +914,7 @@ impl TreePlan {
         .map_err(|_| {
             network_unavailable(
                 super::net_failure::Reason::Listener,
-                "the listener worker failed",
+                super::net_failure::Detail::Fixed("the listener worker failed"),
             )
         })??;
         let config = ProxyConfig {
@@ -922,8 +928,11 @@ impl TreePlan {
             Arc::new(SystemResolver),
         )
         .await
-        .map_err(|error| {
-            network_unavailable(super::net_failure::Reason::ProxyStart, error.message)
+        .map_err(|_| {
+            network_unavailable(
+                super::net_failure::Reason::ProxyStart,
+                super::net_failure::Detail::None,
+            )
         })?;
         scope.net = Some(ProxyRun {
             handle,
@@ -1437,7 +1446,7 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         let link = base.path().join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
-        let checked = validate_toolchain(&link, Some(&workspace), None, euid()).unwrap();
+        let checked = validate_toolchain(&link, Some(&workspace), &[], euid()).unwrap();
         assert_eq!(checked, std::fs::canonicalize(&root).unwrap());
     }
 
@@ -1447,29 +1456,24 @@ mod tests {
         let root = toolchain_in(base.path());
         let me = euid();
         assert!(
-            reason(validate_toolchain(
-                Path::new("relative/dir"),
-                None,
-                None,
-                me
-            ))
-            .contains("absolute")
+            reason(validate_toolchain(Path::new("relative/dir"), None, &[], me))
+                .contains("absolute")
         );
         assert!(
             reason(validate_toolchain(
                 &base.path().join("absent"),
                 None,
-                None,
+                &[],
                 me
             ))
             .contains("does not exist")
         );
         // Not a toolchain: no cargo.
         std::fs::remove_file(root.join("bin/cargo")).unwrap();
-        assert!(reason(validate_toolchain(&root, None, None, me)).contains("bin/cargo"));
+        assert!(reason(validate_toolchain(&root, None, &[], me)).contains("bin/cargo"));
         // A symlink is not a regular file.
         std::os::unix::fs::symlink("/bin/true", root.join("bin/cargo")).unwrap();
-        assert!(reason(validate_toolchain(&root, None, None, me)).contains("regular file"));
+        assert!(reason(validate_toolchain(&root, None, &[], me)).contains("regular file"));
         std::fs::remove_file(root.join("bin/cargo")).unwrap();
         std::fs::write(root.join("bin/cargo"), b"x").unwrap();
         std::fs::set_permissions(
@@ -1477,13 +1481,13 @@ mod tests {
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
-        validate_toolchain(&root, None, None, me).unwrap();
+        validate_toolchain(&root, None, &[], me).unwrap();
         // Group or other write bits on the directory, bin/ or an executable.
         for target in [root.clone(), root.join("bin"), root.join("bin/cargo")] {
             let original = std::fs::metadata(&target).unwrap().permissions();
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
             assert!(
-                reason(validate_toolchain(&root, None, None, me)).contains("not writable"),
+                reason(validate_toolchain(&root, None, &[], me)).contains("not writable"),
                 "{}",
                 target.display()
             );
@@ -1491,7 +1495,7 @@ mod tests {
         }
         // Owned by somebody else (neither this user nor root).
         assert!(
-            reason(validate_toolchain(&root, None, None, me.wrapping_add(7777)))
+            reason(validate_toolchain(&root, None, &[], me.wrapping_add(7777)))
                 .contains("owned by")
         );
     }
@@ -1504,25 +1508,44 @@ mod tests {
         // The toolchain is the workspace, inside it, or the workspace is inside it.
         for workspace in [root.clone(), root.join("bin"), base.path().to_owned()] {
             assert!(
-                reason(validate_toolchain(&root, Some(&workspace), None, me)).contains("workspace"),
+                reason(validate_toolchain(&root, Some(&workspace), &[], me)).contains("workspace"),
                 "{}",
                 workspace.display()
             );
         }
         for broad in ["/", "/usr", "/etc", "/home"] {
             assert!(
-                reason(validate_toolchain(Path::new(broad), None, None, me)).contains("too broad")
+                reason(validate_toolchain(Path::new(broad), None, &[], me)).contains("too broad")
             );
         }
         assert!(
             reason(validate_toolchain(
                 &root,
                 None,
-                Some(&std::fs::canonicalize(&root).unwrap()),
+                &[std::fs::canonicalize(&root).unwrap()],
                 me
             ))
             .contains("too broad")
         );
+    }
+
+    /// The account home from the passwd entry is refused as well as `$HOME`, also when `$HOME`
+    /// is unset or points elsewhere (design D-H2).
+    #[test]
+    fn the_account_home_is_refused_as_a_toolchain_even_without_home() {
+        let base = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(toolchain_in(base.path())).unwrap();
+        let me = euid();
+        for env_home in [
+            None,
+            Some(std::ffi::OsString::from("/nonexistent/elsewhere")),
+        ] {
+            let homes = crate::runtime::toolchain_dirs::home_dirs(env_home, Some(root.clone()));
+            assert!(
+                reason(validate_toolchain(&root, None, &homes, me)).contains("too broad"),
+                "{homes:?}"
+            );
+        }
     }
 
     #[test]
@@ -2080,7 +2103,9 @@ mod tests {
     #[test]
     fn the_descriptor_offers_the_network_only_with_hosts_and_a_trusted_ca() {
         let ok: Result<()> = Ok(());
-        let missing: Result<()> = Err(WorkerError::new("sandbox_network_ca_missing", "x"));
+        let missing: Result<()> = Err(crate::runtime::net_failure::ca_missing(
+            crate::runtime::net_failure::Detail::None,
+        ));
         assert!(offers_network(1, &ok));
         assert!(!offers_network(0, &ok));
         assert!(!offers_network(3, &missing));

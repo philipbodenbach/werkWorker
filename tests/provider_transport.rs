@@ -180,7 +180,21 @@ async fn cli_external_config_selects_only_the_requested_provider() {
     let path = dir.path().join("provider.json");
     std::fs::write(&path, serde_json::to_vec(&config(&server, false)).unwrap()).unwrap();
     let cli = env!("CARGO_BIN_EXE_ww");
-    let output = tokio::process::Command::new(cli)
+    let mut command = tokio::process::Command::new(cli);
+    // A private configuration and data root: the start reads the host file of the configuration
+    // folder, so the real one must not change the result.
+    for variable in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        command.env(variable, dir.path().join("private-home"));
+    }
+    let output = command
         .args(["--openai-compatible-config"])
         .arg(&path)
         .arg("diagnose")

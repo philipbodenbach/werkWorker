@@ -3,7 +3,7 @@
 //! Own test binary with one plain `#[test]`, because it changes HOME and the XDG variables.
 #![cfg(unix)]
 use std::path::PathBuf;
-use werk_worker::{native_host_config::user_config_root, protected_paths};
+use werk_worker::{protected_paths, user_dirs};
 
 #[test]
 fn the_config_and_state_homes_the_code_resolves_are_hard_dirs_for_every_kind_of_value() {
@@ -28,7 +28,7 @@ fn the_config_and_state_homes_the_code_resolves_are_hard_dirs_for_every_kind_of_
             }
             let dirs = protected_paths::user_hard_dirs();
             // The folder of the host configuration and of config.json.
-            let config_dir = absolute(user_config_root().unwrap().join("werkworker"));
+            let config_dir = absolute(user_dirs::config_root().join("werkworker").unwrap());
             assert!(
                 dirs.contains(&config_dir),
                 "config {config:?}: {config_dir:?} not in {dirs:?}"

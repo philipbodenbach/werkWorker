@@ -111,6 +111,12 @@ jobs:
               ["cargo", "test", "--locked", "--lib", "runtime::net_failure"],
               ["cargo", "test", "--locked", "--lib", "runtime::net_rule_tests"],
               ["cargo", "test", "--locked", "--lib", "runtime::sandbox_contract::network_proxy_report_tests"],
+              ["cargo", "test", "--locked", "--lib", "user_dirs::"],
+              ["cargo", "test", "--locked", "--lib", "observability::key::"],
+              ["cargo", "test", "--locked", "--bin", "ww", "cli_config_files::"],
+              ["cargo", "test", "--locked", "--test", "data_cli", "data_list_names_a_relative_appdata_it_ignored"],
+              ["cargo", "test", "--locked", "--test", "cleanup_cli", "tree_orphans_of_the_fixture_base"],
+              ["cargo", "test", "--locked", "--test", "cleanup_cli", "a_bad_tree_base_variable_is_an_error_that_names_it"],
               ["cargo", "test", "--locked", "--no-fail-fast", "--test", "platform", "--test", "native_workspace", "--test", "sandbox_contract", "--test", "native_coding", "--test", "native_lifecycle", "--test", "native_policy", "--test", "contracts", "--test", "provider_routing", "--test", "provider_transport", "--test", "provider_execution_policy", "--test", "macos_process", "--test", "windows_sandbox", "--test", "net_flags", "--test", "sandbox_net_cli"],
           ]
           if sys.platform == "win32":

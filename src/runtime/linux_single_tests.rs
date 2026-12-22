@@ -540,3 +540,52 @@ async fn a_cancel_after_the_gate_opened_ends_the_whole_namespace() {
     wait_for_no_process_with(&marker).await;
     assert_eq!(run_files(&f.store), Vec::<String>::new());
 }
+
+/// Design D-H15 on the real start path: a launcher whose folder another account can write is
+/// refused before anything is executed, whether it is a copy of the system launcher or a script
+/// that would leave a mark when it ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launcher_in_a_group_writable_folder_is_refused_before_anything_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(mut f) = fixture(60_000).await else {
+        return;
+    };
+    let folder = f.root.parent().unwrap().join("launcher");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = folder.join("bwrap");
+    std::fs::copy(bubblewrap(), &copy).unwrap();
+    let mark = f.root.parent().unwrap().join("launcher-ran");
+    let script = folder.join("script");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+    for file in [&copy, &script] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o775)).unwrap();
+    for launcher in [&copy, &script] {
+        f.sandbox.bubblewrap = launcher.clone();
+        let error = f
+            .sandbox
+            .run(
+                &f.workspace,
+                true,
+                &shell("touch ran"),
+                ".",
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("a launcher in a group-writable folder must not start");
+        assert_eq!(error.code, "sandbox_unavailable", "{}", error.message);
+        assert!(
+            error.message.contains("ask the owner of") && error.message.contains("group or others"),
+            "{}",
+            error.message
+        );
+    }
+    assert!(!mark.exists(), "the refused launcher was executed");
+    assert!(!f.root.join("ran").exists());
+    assert_eq!(run_files(&f.store), Vec::<String>::new());
+    // With the folder fixed, the same copy is accepted by the check (the script is not a
+    // launcher, only the check matters here).
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    super::launcher_trust::trusted_launcher(&copy).expect("the fixed folder is trusted");
+}

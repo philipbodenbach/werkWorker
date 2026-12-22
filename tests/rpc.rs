@@ -81,7 +81,9 @@ async fn cli_rpc_stdout_is_json_only_and_bad_message_does_not_exit() {
     )
     .await
     .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_werk-worker"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_werk-worker"));
+    private_roots(&mut command, dir.path());
+    let mut child = command
         .arg("--workspace")
         .arg(dir.path())
         .arg("--store")
@@ -132,8 +134,24 @@ async fn rpc_read(
     )
     .unwrap()
 }
+/// A private configuration and data root: the start reads the host file of the configuration
+/// folder, so the real one must not change the result.
+fn private_roots(command: &mut tokio::process::Command, root: &Path) {
+    for variable in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        command.env(variable, root.join("private-home"));
+    }
+}
 fn process(path: &Path, workspace: &Path, script: &Path) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_werk-worker"));
+    private_roots(&mut c, path.parent().unwrap_or(path));
     c.arg("--workspace")
         .arg(workspace)
         .arg("--store")

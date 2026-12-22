@@ -16,7 +16,7 @@ use std::{
     io::{IsTerminal, Read},
     path::{Path, PathBuf},
 };
-use werk_worker::{Result, WorkerError};
+use werk_worker::{Result, WorkerError, user_dirs};
 
 #[derive(Clone, Args)]
 pub struct UninstallArgs {
@@ -40,44 +40,31 @@ const MARKER: &[u8] = b"werkWorker general-purpose local agent engine";
 const MAX_SCAN: u64 = 256 * 1024 * 1024;
 
 pub struct Env {
-    /// `WERK_WORKER_INSTALL_DIR`.
-    pub install_dir_override: Option<PathBuf>,
-    /// `%LOCALAPPDATA%` (Windows default location).
-    pub local_app_data: Option<PathBuf>,
+    /// Where the installer put the binaries: `WERK_WORKER_INSTALL_DIR`, else the default
+    /// location (see [`user_dirs::install_dir_from`]).
+    pub install_dir: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub windows: bool,
     /// The running executable.
     pub current_exe: Option<PathBuf>,
+    /// The variables the folders above ignored because they are relative; the uninstall
+    /// refuses while there is one (design D-H3).
+    pub ignored: Vec<user_dirs::Ignored>,
 }
 
 impl Env {
     pub fn from_env() -> Self {
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
+        let install_dir = user_dirs::install_dir();
+        let home = user_dirs::home();
+        let mut ignored = install_dir.ignored;
+        user_dirs::merge_ignored(&mut ignored, &home.ignored);
         Self {
-            install_dir_override: var("WERK_WORKER_INSTALL_DIR"),
-            local_app_data: var("LOCALAPPDATA"),
-            home: var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }),
+            install_dir: install_dir.path,
+            home: home.path,
             windows: cfg!(windows),
             current_exe: std::env::current_exe().ok(),
+            ignored,
         }
-    }
-}
-
-/// Where the installer put the binaries.
-pub fn install_dir(env: &Env) -> Option<PathBuf> {
-    if let Some(dir) = &env.install_dir_override {
-        return Some(dir.clone());
-    }
-    if env.windows {
-        env.local_app_data
-            .as_ref()
-            .map(|base| base.join("Programs").join("werkWorker").join("bin"))
-    } else {
-        env.home.as_ref().map(|home| home.join(".local/bin"))
     }
 }
 
@@ -246,11 +233,26 @@ pub fn plan(
     args: &UninstallArgs,
     user_path: Option<&str>,
 ) -> Result<Plan> {
-    if cli_data::provisioning_exists(loc) {
-        return Err(WorkerError::new(
-            "uninstall_provisioned",
-            "A Windows process-tree provisioning still exists; run `ww sandbox remove` first",
-        ));
+    // A relative variable is ignored, so the folders below would be another place than the one
+    // the user set: refuse before anything is looked at or changed (design D-H3).
+    user_dirs::refuse_ignored(&env.ignored)?;
+    if !args.keep_data {
+        user_dirs::refuse_named(
+            loc.ignored
+                .iter()
+                .map(|entry| (entry.variable.as_str(), entry.value.clone())),
+        )?;
+    }
+    match cli_data::provisioning_exists(loc) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(WorkerError::new(
+                "uninstall_provisioned",
+                "A Windows process-tree provisioning still exists; run `ww sandbox remove` first",
+            ));
+        }
+        // The host file is present but unusable: ww cannot tell, so it refuses (design D-H5).
+        Err(cannot_tell) => return Err(WorkerError::new("uninstall_provisioned", cannot_tell)),
     }
     for dir in [
         loc.store.as_deref().and_then(Path::parent),
@@ -264,7 +266,7 @@ pub fn plan(
             guard_repository(dir, env.home.as_deref())?;
         }
     }
-    let dir = install_dir(env);
+    let dir = env.install_dir.clone();
     let mut notes = Vec::new();
     let binaries = match &dir {
         Some(dir) => {
@@ -828,31 +830,82 @@ mod tests {
     }
     fn env(windows: bool, dir: Option<PathBuf>, exe: Option<PathBuf>) -> Env {
         Env {
-            install_dir_override: dir,
-            local_app_data: None,
+            install_dir: dir,
             home: None,
             windows,
             current_exe: exe,
+            ignored: Vec::new(),
         }
     }
 
+    fn args(keep_data: bool) -> UninstallArgs {
+        UninstallArgs {
+            dry_run: true,
+            remove_path: false,
+            keep_data,
+            yes: true,
+        }
+    }
+
+    /// The install folder itself follows `user_dirs::install_dir_from` (its tests hold the
+    /// matrix); the plan shows exactly that folder.
     #[test]
-    fn install_dir_follows_the_installers() {
-        let base = PathBuf::from("base");
-        let mut e = env(true, None, None);
-        e.local_app_data = Some(base.clone());
-        assert_eq!(
-            install_dir(&e),
-            Some(base.join("Programs").join("werkWorker").join("bin"))
+    fn the_plan_uses_the_resolved_install_folder() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bin = fixture.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let e = env(false, Some(bin.clone()), None);
+        let planned = plan(&e, &Locations::default(), &args(true), None).unwrap();
+        assert_eq!(planned.install_dir, Some(bin));
+        let planned = plan(
+            &env(false, None, None),
+            &Locations::default(),
+            &args(true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(planned.install_dir, None);
+    }
+
+    #[test]
+    fn the_plan_refuses_an_ignored_variable_and_names_it() {
+        let ignored = |variable: &'static str| {
+            let mut e = env(false, None, None);
+            e.ignored = vec![user_dirs::Ignored {
+                variable,
+                value: "rel".into(),
+                reason: user_dirs::Reason::Relative,
+            }];
+            e
+        };
+        let error = plan(
+            &ignored("WERK_WORKER_INSTALL_DIR"),
+            &Locations::default(),
+            &args(true),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "cleanup_path");
+        assert!(
+            error.message.contains("WERK_WORKER_INSTALL_DIR"),
+            "{}",
+            error.message
         );
-        e.install_dir_override = Some(PathBuf::from("custom"));
-        assert_eq!(install_dir(&e), Some(PathBuf::from("custom")));
-        let mut unix = env(false, None, None);
-        unix.home = Some(PathBuf::from("h"));
-        assert_eq!(
-            install_dir(&unix),
-            Some(PathBuf::from("h").join(".local/bin"))
-        );
+        // A variable of a stored-data folder matters unless the data is kept.
+        let loc = Locations {
+            ignored: vec![cli_data::IgnoredVariable {
+                variable: "XDG_DATA_HOME".into(),
+                value: "rel".into(),
+                using: None,
+            }],
+            ..Default::default()
+        };
+        let none = env(false, None, None);
+        let error = plan(&none, &loc, &args(false), None).err().unwrap();
+        assert_eq!(error.code, "cleanup_path");
+        assert!(error.message.contains("XDG_DATA_HOME"), "{}", error.message);
+        assert!(plan(&none, &loc, &args(true), None).is_ok());
     }
 
     #[test]

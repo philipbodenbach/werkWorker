@@ -53,20 +53,9 @@ impl Sandbox {
         }
         #[cfg(target_os = "linux")]
         let mut description = {
-            if !self.bubblewrap.is_absolute() {
-                return Err(WorkerError::new(
-                    "sandbox_unavailable",
-                    "Bubblewrap must be a trusted absolute executable path",
-                ));
-            }
-            let launcher = tokio::fs::canonicalize(&self.bubblewrap)
-                .await
-                .map_err(|_| {
-                    WorkerError::new(
-                        "sandbox_unavailable",
-                        "Configured Bubblewrap launcher is unavailable",
-                    )
-                })?;
+            // The launcher is read and hashed here and executed later: the same trust check as
+            // the start (design D-H15).
+            let launcher = super::launcher_trust::trusted_launcher(&self.bubblewrap)?;
             let metadata = tokio::fs::metadata(&launcher).await?;
             if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
                 return Err(WorkerError::new(
@@ -236,21 +225,21 @@ impl Sandbox {
         let mut probe_sandbox = self.clone();
         probe_sandbox.native.net_allowlist = Default::default();
         probe_sandbox.native.net_allowlist_origins = Default::default();
-        let network = {
+        // The second value is the stored cause of an unavailable provisioning. It is **local
+        // only**: it goes into this report for `ww sandbox doctor` and never into an error that
+        // the model can see (those keep the fixed text of `net_failure`).
+        let (network, network_cause): (Result<()>, Option<String>) = {
             #[cfg(windows)]
             let state = if self.native.windows_process_tree.is_some() {
                 windows_process_tree::network_state(self).await
             } else {
-                self.network_support()
+                (self.network_support(), None)
             };
             #[cfg(not(windows))]
-            let state = self.network_support();
+            let state = (self.network_support(), None);
             state
         };
-        let network_proxy = match network {
-            Ok(()) => json!({"available":true}),
-            Err(error) => json!({"available":false,"error":error}),
-        };
+        let network_proxy = network_proxy_report(network, network_cause);
         let mut probe = ProbeDir::create(base)?;
         let path = probe.path.clone();
         let files = async {
@@ -498,6 +487,22 @@ fn network_fields(description: &mut Value, allowlist: &crate::net_proxy::Allowli
 fn add_hosts_digest(description: &mut Value, allowlist: &crate::net_proxy::Allowlist) {
     if description["network"] == "proxy" {
         description["hosts_digest"] = json!(allowlist.digest());
+    }
+}
+
+/// `capabilities.network_proxy` of the doctor report. `cause` is the stored cause of an
+/// unavailable provisioning; it is added next to the (fixed) error and **only** there, for the
+/// local `ww sandbox doctor`. It never becomes part of an error.
+fn network_proxy_report(state: Result<()>, cause: Option<String>) -> Value {
+    match state {
+        Ok(()) => json!({"available":true}),
+        Err(error) => {
+            let mut report = json!({"available":false,"error":error});
+            if let Some(cause) = cause {
+                report["cause"] = json!(cause);
+            }
+            report
+        }
     }
 }
 
@@ -781,5 +786,21 @@ mod hosts_digest_tests {
         let mut without = json!({"backend": "x"});
         add_hosts_digest(&mut without, &list);
         assert_eq!(without, json!({"backend": "x"}));
+    }
+
+    /// The stored cause rides next to the fixed error, only when there is one, and an available
+    /// network never carries it.
+    #[test]
+    fn the_network_report_carries_the_cause_next_to_the_fixed_error() {
+        // Any code does: the report only carries the error it is given.
+        let error = || WorkerError::new("sandbox_unavailable", "Fixed text");
+        let failed = network_proxy_report(Err(error()), Some("filters changed".into()));
+        assert_eq!(failed["available"], json!(false));
+        assert_eq!(failed["error"]["message"], json!("Fixed text"));
+        assert_eq!(failed["cause"], json!("filters changed"));
+        let no_cause = network_proxy_report(Err(error()), None);
+        assert!(no_cause.get("cause").is_none(), "{no_cause}");
+        let ready = network_proxy_report(Ok(()), Some("stale".into()));
+        assert_eq!(ready, json!({"available": true}));
     }
 }

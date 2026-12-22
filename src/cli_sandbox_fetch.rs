@@ -5,8 +5,9 @@
 //! This command fills that cache. It runs the real toolchain `cargo fetch --locked` as the
 //! host user, but never with project code and never with project or user configuration:
 //!
-//! 1. `Cargo.lock` is required and every package source must be crates.io or an https git
-//!    host on the allowlist (default: github.com). Anything else is refused up front.
+//! 1. `Cargo.lock` is required and every package source must be crates.io or a local path
+//!    dependency. Git dependencies, other registries and every other source are refused up
+//!    front (`check_lockfile`).
 //! 2. Only `Cargo.lock` and the `Cargo.toml` of the workspace members and path dependencies
 //!    are copied (plus empty target stubs that cargo insists on) into a fresh temporary
 //!    folder. Sources, build scripts and `.cargo` are never copied.
@@ -1307,9 +1308,8 @@ pub fn parse_aces(sddl: &str) -> Option<(bool, Vec<Ace>)> {
 /// verified host-only by `ww` itself. TEMP is deliberately not used: other tools and accounts
 /// may hold write access there.
 pub fn default_fetch_root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(|base| PathBuf::from(base).join("werkWorker").join("fetch"))
+    werk_worker::user_dirs::local_app_data()
+        .join(Path::new("werkWorker").join("fetch"))
         .unwrap_or_else(|| std::env::temp_dir().join("werkWorker-fetch"))
 }
 

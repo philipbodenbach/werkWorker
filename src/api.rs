@@ -4042,6 +4042,8 @@ impl SessionHandle {
                 NetworkRefresh::Applied(policy) => refreshed_policy = Some(policy),
             }
         }
+        #[cfg(test)]
+        pre_dispatch_pause::hit(&data.id).await;
         let changed_while_starting = self.update(|d| {
             if crate::browser_policy::TOOLS.contains(&def.name.as_str())
                 && prepared["_browser_settings"]
@@ -4610,6 +4612,43 @@ impl RunHandle {
                 Ok(receipt)
             })
             .await
+    }
+}
+
+/// Test seam (compiled only in test builds): lets a test act in the window between
+/// `refresh_network_view` and the pre-dispatch `update` of one session. The test arms a pause
+/// for a session id; the call that reaches the window signals it and waits to be released.
+#[cfg(test)]
+mod pre_dispatch_pause {
+    use std::{collections::BTreeMap, sync::Mutex};
+    use tokio::sync::oneshot;
+
+    struct Pause {
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    static PAUSES: Mutex<BTreeMap<String, Pause>> = Mutex::new(BTreeMap::new());
+
+    /// Arms one pause for `session_id`: the receiver fires when a call is in the window; the
+    /// sender lets it go on.
+    pub(super) fn arm(session_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, reached_rx) = oneshot::channel();
+        let (release_tx, release) = oneshot::channel();
+        PAUSES
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Pause { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// Called in the window. Without an armed pause for the session it returns at once.
+    pub(super) async fn hit(session_id: &str) {
+        let pause = PAUSES.lock().unwrap().remove(session_id);
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.release.await;
+        }
     }
 }
 
@@ -5937,22 +5976,277 @@ mod net_merge_tests {
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let list = root.path().join("werkworker").join("network-hosts.json");
+        let Some(pending) =
+            pending_process_run_approval(workspace.path(), Sandbox::default(), required).await
+        else {
+            return;
+        };
+        let PendingApproval {
+            captured,
+            run_id,
+            store,
+        } = pending;
+        // A fresh engine whose list is now unusable.
+        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.macos_path_based_workspace = true;
+        sandbox.native.macos_system_task_access = true;
+        sandbox.native.net_user_hosts_file = Some(list.clone());
+        let second =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::text("recovered"),
+            ])))
+            .store(store)
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let resumed = second.resume_run(&captured.id, &run_id).await.unwrap();
+        let result = finished(&resumed).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = resumed.status().await.unwrap();
+        let outcome = state.invocations[0].result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed);
+        assert_eq!(outcome.error_code.as_deref(), Some("network_hosts_invalid"));
+        // Exactly one request was ever shown: the original one, kept in the stored events.
+        let data = second
+            .open_session(&captured.id)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert_eq!(approvals_requested(&data), 1);
+        assert!(
+            data.run(&run_id)
+                .unwrap()
+                .approval_wait_started_at_ms
+                .is_none()
+        );
+        second.close().await.unwrap();
+    }
+
+    /// R7-1 (design F-6): the engine call `refuse_unavailable_network` itself, for a recovered
+    /// approval. The first engine has no hosts and reaches a pending approval for `process.run`;
+    /// a fresh engine whose sandbox has an approved host it cannot serve (no network-capable
+    /// backend is configured, so the answer is `network_unavailable` on every platform) recovers
+    /// the run. `prepare` is skipped on recovery and `execute` is never reached, so only the
+    /// engine call can refuse here: no new request, no approval, `failed`, `executed: false`.
+    ///
+    /// Skipped like its sibling where `process.run` cannot reach approval or the workspace has
+    /// no persistent identity; strict on Linux CI (`REQUIRE_SANDBOX`).
+    #[tokio::test]
+    async fn a_recovered_pending_approval_is_refused_when_the_hosts_cannot_be_served() {
+        let required = cfg!(target_os = "linux") && std::env::var_os("REQUIRE_SANDBOX").is_some();
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let review = tempfile::tempdir().unwrap();
+        let review_store =
+            |name: &str| Some(std::fs::canonicalize(review.path()).unwrap().join(name));
+        let list = root.path().join("werkworker").join("network-hosts.json");
+        let mut first_sandbox = Sandbox::default();
+        first_sandbox.native.review_store = review_store("first");
+        let Some(pending) =
+            pending_process_run_approval(workspace.path(), first_sandbox, required).await
+        else {
+            return;
+        };
+        let PendingApproval {
+            captured,
+            run_id,
+            store,
+        } = pending;
+        let requests_before = approvals_requested(&captured);
+        assert_eq!(requests_before, 1);
+        // A fresh engine with one approved host and nothing that can serve it.
+        user_hosts::add(&list, &[grant_for("user.example.com")]).unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.macos_path_based_workspace = true;
+        sandbox.native.macos_system_task_access = true;
+        sandbox.native.net_user_hosts_file = Some(list.clone());
+        sandbox.native.review_store = review_store("second");
+        let second =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::text("recovered"),
+            ])))
+            .store(store)
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let resumed = second.resume_run(&captured.id, &run_id).await.unwrap();
+        // Without the engine refusal the recovered run waits for its approval again, so the
+        // wait below runs into its timeout.
+        let result = tokio::time::timeout(Duration::from_secs(30), resumed.wait())
+            .await
+            .expect("the recovered run did not end: it waits for an approval it must not get")
+            .unwrap();
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = resumed.status().await.unwrap();
+        let invocation = &state.invocations[0];
+        let outcome = invocation.result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed, "{outcome:?}");
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("network_unavailable"),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.data["executed"], false, "{outcome:?}");
+        let data = second
+            .open_session(&captured.id)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        // No new request, and the old one was never decided.
+        assert_eq!(approvals_requested(&data), requests_before);
+        assert!(
+            !data
+                .events
+                .iter()
+                .any(|e| matches!(e.event, EventKind::ApprovalResolved { .. })),
+            "the refused run was counted as an approval"
+        );
+        assert!(
+            invocation
+                .approval
+                .as_ref()
+                .is_none_or(|request| request.decision.is_none())
+        );
+        assert!(
+            data.run(&run_id)
+                .unwrap()
+                .approval_wait_started_at_ms
+                .is_none()
+        );
+        second.close().await.unwrap();
+    }
+
+    /// M2 (design F-6): a network policy change between `refresh_network_view` and the
+    /// pre-dispatch update ends that call with `sandbox_contract_changed` and `executed: false`
+    /// (returned through `Ok`, so the run itself does not fail), before `ToolStarted`. The
+    /// test pauses the call in that window (`pre_dispatch_pause`) and revokes `net.proxy` there.
+    /// The call never starts a process: it ends in the closure.
+    #[tokio::test]
+    async fn a_policy_change_while_the_call_is_starting_ends_it_without_failing_the_run() {
+        let required = cfg!(target_os = "linux") && std::env::var_os("REQUIRE_SANDBOX").is_some();
+        let workspace = tempfile::tempdir().unwrap();
+        let review = tempfile::tempdir().unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.macos_path_based_workspace = true;
+        sandbox.native.macos_system_task_access = true;
+        sandbox.native.review_store =
+            Some(std::fs::canonicalize(review.path()).unwrap().join("store"));
+        let engine =
+            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
+                crate::providers::ScriptedTurn::calls(
+                    "",
+                    vec![call_of("process.run", json!({"argv": ["echo", "hi"]}))],
+                ),
+                crate::providers::ScriptedTurn::text("done"),
+            ])))
+            .sandbox(sandbox)
+            .build()
+            .await
+            .unwrap();
+        let mut policy = HostPolicy::default();
+        policy
+            .tool_permissions
+            .insert("process.run".into(), crate::policy::ToolPermission::Allow);
+        let session = engine
+            .create_session(
+                profile_with(&["process.run"]),
+                workspace.path(),
+                policy,
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        let (reached, release) = pre_dispatch_pause::arm(&session.id().await);
+        let run = session
+            .submit("go", "c", Limits::default(), None)
+            .await
+            .unwrap();
+        // The call reaches the window, or the run ends first on a machine that cannot prepare
+        // `process.run`.
+        let in_window = tokio::select! {
+            reached = reached => reached.is_ok(),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("the call never started"),
+            _ = run.wait() => false,
+        };
+        if !in_window {
+            let state = run.status().await.unwrap();
+            assert!(
+                !required,
+                "process.run did not reach the dispatch with a required sandbox: {state:?}"
+            );
+            eprintln!("SKIP M2 test: process.run did not reach the dispatch here");
+            engine.close().await.unwrap();
+            return;
+        }
+        // The window: the refresh merged with the policy as it was; now it changes.
+        session.revoke_tool("net.proxy", "cmd-1").await.unwrap();
+        release.send(()).unwrap();
+        let result = finished(&run).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let state = run.status().await.unwrap();
+        assert_eq!(state.status, RunStatus::Completed, "the run did not fail");
+        let invocation = &state.invocations[0];
+        let outcome = invocation.result.as_ref().unwrap();
+        assert_eq!(outcome.status, Outcome::Failed, "{outcome:?}");
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("sandbox_contract_changed"),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.data["executed"], false, "{outcome:?}");
+        assert_eq!(
+            outcome.data["message"],
+            "The approved network hosts changed while the call was starting; the action did not \
+             run. Request it again."
+        );
+        let data = session.snapshot().await.unwrap();
+        assert!(
+            !data.events.iter().any(|e| matches!(
+                &e.event,
+                EventKind::ToolStarted { invocation_id } if *invocation_id == invocation.invocation_id
+            )),
+            "the call was announced as started"
+        );
+        engine.close().await.unwrap();
+    }
+
+    /// A stored run that waits for the approval of `process.run`, as the first engine left it.
+    struct PendingApproval {
+        captured: SessionData,
+        run_id: String,
+        store: Arc<InMemoryStore>,
+    }
+
+    /// Runs `process.run` on an engine with `sandbox` (no hosts) until its approval is pending,
+    /// stores the snapshot and closes that engine. `None` (after an `eprintln!("SKIP ...")`)
+    /// where that cannot happen here; with `required` that is a failure instead.
+    async fn pending_process_run_approval(
+        workspace: &Path,
+        mut sandbox: Sandbox,
+        required: bool,
+    ) -> Option<PendingApproval> {
         let call = call_of("process.run", json!({"argv": ["echo", "hi"]}));
         // On macOS `prepare` needs this host choice to describe a sandbox at all.
-        let mut first_sandbox = Sandbox::default();
-        first_sandbox.native.macos_path_based_workspace = true;
-        first_sandbox.native.macos_system_task_access = true;
+        sandbox.native.macos_path_based_workspace = true;
+        sandbox.native.macos_system_task_access = true;
         let first = WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
             crate::providers::ScriptedTurn::calls("", vec![call]),
         ])))
-        .sandbox(first_sandbox)
+        .sandbox(sandbox)
         .build()
         .await
         .unwrap();
         let session = first
             .create_session(
                 profile_with(&["process.run"]),
-                workspace.path(),
+                workspace,
                 asking_policy(),
                 Value::Null,
             )
@@ -5986,13 +6280,13 @@ mod net_merge_tests {
             );
             eprintln!("SKIP recovery test: process.run did not reach approval here ({code:?})");
             first.close().await.unwrap();
-            return;
+            return None;
         }
         let captured = session.snapshot().await.unwrap();
         let store = Arc::new(InMemoryStore::default());
         store.save(&captured, None).await.unwrap();
         first.close().await.unwrap();
-        if !Workspace::open(workspace.path())
+        if !Workspace::open(workspace)
             .await
             .unwrap()
             .supports_persistent_identity()
@@ -6003,46 +6297,13 @@ mod net_merge_tests {
                 "the workspace of a required-sandbox runner has no persistent identity"
             );
             eprintln!("SKIP recovery test: the workspace filesystem has no persistent identity");
-            return;
+            return None;
         }
-        // A fresh engine whose list is now unusable.
-        crate::trusted_file::write_trusted(&list, br#"{"version":9,"grants":[]}"#).unwrap();
-        let mut sandbox = Sandbox::default();
-        sandbox.native.macos_path_based_workspace = true;
-        sandbox.native.macos_system_task_access = true;
-        sandbox.native.net_user_hosts_file = Some(list.clone());
-        let second =
-            WorkerEngine::builder(Arc::new(crate::providers::ScriptedProvider::new(vec![
-                crate::providers::ScriptedTurn::text("recovered"),
-            ])))
-            .store(store)
-            .sandbox(sandbox)
-            .build()
-            .await
-            .unwrap();
-        let resumed = second.resume_run(&captured.id, &run.id).await.unwrap();
-        let result = finished(&resumed).await;
-        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
-        let state = resumed.status().await.unwrap();
-        let outcome = state.invocations[0].result.as_ref().unwrap();
-        assert_eq!(outcome.status, Outcome::Failed);
-        assert_eq!(outcome.error_code.as_deref(), Some("network_hosts_invalid"));
-        // Exactly one request was ever shown: the original one, kept in the stored events.
-        let data = second
-            .open_session(&captured.id)
-            .await
-            .unwrap()
-            .snapshot()
-            .await
-            .unwrap();
-        assert_eq!(approvals_requested(&data), 1);
-        assert!(
-            data.run(&run.id)
-                .unwrap()
-                .approval_wait_started_at_ms
-                .is_none()
-        );
-        second.close().await.unwrap();
+        Some(PendingApproval {
+            captured,
+            run_id: run.id.clone(),
+            store,
+        })
     }
 
     async fn context_of(session: &SessionHandle) -> ToolContext {
@@ -6652,7 +6913,7 @@ mod net_merge_tests {
         async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult> {
             Err(crate::runtime::net_failure::unavailable(
                 crate::runtime::net_failure::Reason::Listener,
-                "",
+                crate::runtime::net_failure::Detail::None,
             ))
         }
     }

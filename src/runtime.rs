@@ -23,7 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 #[doc(hidden)]
 pub mod attach_notes;
-pub(crate) mod net_failure;
+// Public only for `setup_ca_not_found` (the Windows setup command lives in the binary); every
+// other item of the module is `pub(crate)`.
+#[doc(hidden)]
+pub mod net_failure;
 pub mod network_notes;
 #[cfg(target_os = "macos")]
 mod workspace_macos;
@@ -982,6 +985,10 @@ pub struct LinuxProcessTreeConfig {
     pub runtime_dir: Option<PathBuf>,
 }
 
+// The trust check of the bubblewrap launcher (design D-H15). Pure over Unix so that its tests
+// run on macOS too; only Linux starts a launcher.
+#[cfg(unix)]
+mod launcher_trust;
 #[cfg(target_os = "linux")]
 mod linux_net_env;
 #[cfg(target_os = "linux")]
@@ -1109,10 +1116,8 @@ pub struct Sandbox {
 impl Default for Sandbox {
     fn default() -> Self {
         let system = PathBuf::from("/usr/bin/bwrap");
-        let local = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-            .map(|p| p.join("werk-worker/tools/bubblewrap/usr/bin/bwrap"));
+        let local =
+            crate::user_dirs::data_home().join("werk-worker/tools/bubblewrap/usr/bin/bwrap");
         Self {
             bubblewrap: if system.is_file() {
                 system
@@ -1281,7 +1286,10 @@ impl Sandbox {
             return windows_process_tree::network_readiness(lease);
         }
         let _ = lease;
-        Err(net_failure::unavailable(net_failure::Reason::NoSupport, ""))
+        Err(net_failure::unavailable(
+            net_failure::Reason::NoSupport,
+            net_failure::Detail::None,
+        ))
     }
 
     /// The answer of [`Self::network_readiness`] without a lease, for the places that have none
@@ -1499,24 +1507,13 @@ impl Sandbox {
         mounts: Option<&linux_review::Mounts>,
         single: Option<&linux_init::SinglePipes>,
     ) -> Result<tokio::process::Command> {
-        if !self.bubblewrap.is_absolute() {
-            return Err(WorkerError::new(
-                "sandbox_unavailable",
-                "Bubblewrap must be a trusted absolute executable path",
-            ));
-        }
+        // The launcher runs on the host before any isolation: it is checked before anything
+        // else starts (design D-H15) and the canonical path that passed is the one executed.
+        let launcher = launcher_trust::trusted_launcher(&self.bubblewrap)?;
         relative_path(cwd)?;
         if let Some(workspace) = workspace {
             workspace.revalidate().await?;
         }
-        let launcher = tokio::fs::canonicalize(&self.bubblewrap)
-            .await
-            .map_err(|_| {
-                WorkerError::new(
-                    "sandbox_unavailable",
-                    "Configured Bubblewrap launcher is unavailable; no host fallback",
-                )
-            })?;
         let mut command = if let Some(tree) = tree {
             let mut command = tokio::process::Command::new(tree.program());
             command.args(tree.systemd_args(&self.limits)).arg(&launcher);

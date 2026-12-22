@@ -450,7 +450,7 @@ likewise); without a trusted bundle a run with approved hosts does not start
 
 Approved hosts follow one model on macOS, Linux and Windows, on every filesystem. The design record,
 with the decisions and their costs, is [Network approvals: design](network-approvals-design.md); the
-commands are in the [CLI reference](cli.md#network-approvals).
+commands are in [Network approvals](sandbox-commands.md#network-approvals).
 
 - **Inputs.** The allowlist of a tool call is built in one place from: the session policy (chosen by
   the host; a `net.proxy` deny or hard-deny empties everything), the hosts of the process
@@ -461,18 +461,13 @@ commands are in the [CLI reference](cli.md#network-approvals).
   setting `NativeSandboxConfig::net_user_hosts_file`. `--net-off` makes one process use no approved host
   from any source and is never stored. Nothing in a repository grants a host; per-project approvals of
   older versions are not read.
-- **The list is trusted like `native-sandbox.json`.** It is opened without following links, must be owned
-  by you (on Unix also root; on Windows also Administrators and SYSTEM) and not writable by others, at
-  most 256 entries and 64 KiB. Only the immediate parent folder is
-  checked, and the rule differs by platform today. Unix: a link at the parent folder is followed, and the
-  target folder must be owned by you or root and not writable by group or others. Windows: a parent folder
-  that is a reparse point (junction) is refused, the folder's access list must grant write to nobody but
-  you, Administrators and SYSTEM, and the folder owner is not checked; the list is written with a protected
-  ACL. Both fail closed. The two folder rules are to be made one in the hardening round
-  ([design, section 7](network-approvals-design.md#7-pre-existing-finding-outside-this-design-security-relevant)). It lives in the
-  hard-protected configuration folder, so no backend lets a sandboxed workspace contain or lie inside it.
-  Writers take a separate lock after the confirmation and rename a temporary file over the list. A list
-  that fails the checks is never used and never rewritten.
+- **The list is trusted like `native-sandbox.json`.** It is one of the files of
+  [Trusted files in the configuration folder](#trusted-files-in-the-configuration-folder): at most 256
+  entries and 64 KiB, opened without following links, and the file and every folder from
+  `<config root>/werkworker` down to it must pass the one folder rule, the same on macOS, Linux and
+  Windows. It lives in the hard-protected configuration folder, so no backend lets a sandboxed workspace
+  contain or lie inside it. Writers take a separate lock after the confirmation and rename a temporary
+  file over the list. A list that fails the checks is never used and never rewritten.
 - **An untrusted list stops every sandboxed start (D12).** A list that exists but fails a trust check
   (`network_hosts_untrusted`) or does not parse (`network_hosts_invalid`) makes every process start of a
   process that reads the list fail before the program starts, even with an empty allowlist: a tampered
@@ -510,12 +505,188 @@ commands are in the [CLI reference](cli.md#network-approvals).
   at execution and at launch (`failed` with `executed: false`, also for a failure that only shows at
   execution or launch, such as a listener, a proxy or the fence check, and for
   `sandbox_contract_changed`, a host set that changed after the preparation). Messages carry no host names and no paths
-  below your home folder. Browser tools never use approved hosts.
+  below your home folder; see [Text that reaches the model](#text-that-reaches-the-model). Browser tools never use approved hosts.
 - **Known differences (documented, not closed).** The trust source of the CA bundle differs (a root-owned
   system file on macOS and Linux, a hash-pinned copy made at setup on Windows); cargo is always offline on
   Windows (`ww sandbox fetch` loads dependencies); Windows needs `ww sandbox setup --network`. Other network
   approvals of the saved tool policy (`http.fetch` origins, connectors, browser site rules) still depend on
   a durable workspace identity and diverge by platform; they belong to a later round.
+
+## Trusted files in the configuration folder
+
+Some small files of ww carry authority: a changed `config.json` sends prompts and the API key to
+another server, a changed grants file lets the model run processes, a changed host file selects the
+sandbox. ww keeps them in one folder, the **anchor** `<config root>/werkworker`, and reads and writes
+every file below it through one reader and one writer (`src/trusted_file.rs`). The model is the same on
+macOS, Linux and Windows. The config root is `%APPDATA%` on Windows, and elsewhere an absolute
+`$XDG_CONFIG_HOME`, else `$HOME/.config` ([Folders and environment
+variables](cleanup.md#folders-and-environment-variables)).
+
+### The files, and what happens when one fails
+
+| File | Missing | Untrusted, too large or unreadable | Does not parse |
+| --- | --- | --- | --- |
+| `config.json` (saved connection) | Defaults | Not used. The form starts from defaults and shows the reason, with the file named and the fix. Continue works only with a trusted connection file. | Defaults, plus "invalid" |
+| `connections/<fp>.json` | None | Not used; the form shows one line with the reason | Not used; one line |
+| `workspace-access/v2-<fp>.json` (saved grants) | None | Loud error, with the fix | Error |
+| `workspace-access/hint-v2-<fp>.json` | Hint shown | Hint shown (it grants nothing) | Hint shown |
+| `ui.json` (layout, 65,536 bytes at most) | Compact layout | Compact layout, and the reason once in the TUI | The same |
+| `profiles/<name>.toml` | `unknown_profile` | Loud error, with the fix | `invalid_profile` |
+| `observe-api-key` (4,096 bytes at most) | `observe_key_missing` | Loud error, with the fix | `observe_key` (not valid UTF-8) |
+| `native-sandbox.json` | No host configuration | The start fails with `invalid_sandbox_config`; `ww data` lists `untrusted: <reason>` (`unreadable: <reason>` when the read of the content itself failed, `invalid: <reason>` when the trusted file is not a valid configuration) | `invalid_sandbox_config` |
+| `network-hosts.json` and its lock | No approved hosts | `network_hosts_untrusted`: every sandboxed start fails ([D12](#network-approvals)) | `network_hosts_invalid` |
+
+The profiles of a workspace (`.werkworker/profiles`) are not part of this. No file grants anything by
+being missing: a missing file is read as missing, and so is a path below a regular file (a file
+where a folder of the path should be; nothing can exist there, on every platform). Writers still
+refuse in that case. Saving `config.json` or a connection replaces an
+untrusted file only when every folder on its path passes the rule. A folder that fails is reported
+and nothing is written into it.
+
+### The folder rule
+
+When a file exists, the file and every folder from its folder up to the anchor (the anchor
+included) must pass:
+
+- **No link.** Unix: no symbolic link. Windows: no reparse point of any kind, junctions and cloud
+  placeholders included. A link at `werkworker` itself is refused too. A file is also opened without
+  following a final link.
+- **The owner** is this user or root. On Windows it is this user, Administrators or SYSTEM; the owner
+  of a folder is checked there too.
+- **Nobody else can write.** Unix: group and others have no write bit. macOS, in addition: no
+  extended ACL entry lets another account write (write, append, delete, change attributes, security
+  or owner; inherited entries count). Every group counts as another account, `admin`, `staff` and
+  `everyone` included, because an `admin` entry gives write without `sudo`. An entry whose
+  qualifier cannot be resolved means trust cannot be established. An inherit-only entry on a folder
+  is skipped, because it does not apply to the folder. Windows: no access list entry grants write to
+  anyone else (inherit-only entries are skipped, as on macOS). Any allow entry that is not a plain
+  allow entry (a compound, object, callback or callback-object allow entry) is refused whatever its
+  mask, because ww cannot judge what it grants; deny, audit and alarm entries are not a reason.
+  Remove such an entry with `icacls`. Linux needs no ACL code on local
+  filesystems: the group bits of the mode are the ACL mask.
+- **Above the anchor nothing is checked.** Links there are followed and the folders are not
+  examined, on every platform.
+
+The order is the same everywhere: file type, the file's owner, mode and ACL, every folder up to the
+anchor, then the size, then the content. "Untrusted" therefore wins over "too large".
+
+**A missing file stays missing.** The rule applies only to a file that exists. If the file is not
+found, the result is "missing", whatever state the folders are in. A 0775 folder without the file
+is fine. With the file, it is untrusted.
+
+**Writers** walk from the anchor down to the file's folder. A folder that exists is checked. A
+missing folder is created alone, private (0700, or the protected access list on Windows), and then
+checked; nothing is created inside a folder that has not passed. The file is written to a temporary
+file next to the target (mode 0600, created exclusively without following links), flushed and renamed
+over the target. On macOS every new file and folder, the lock file included, is created without
+inherited ACL entries, and the new object is checked afterwards; on Windows it gets the protected
+access list. The observe key is created exclusively and never replaced without `--force`.
+
+### Threat model
+
+The rule defends against **other local accounts**. A principal that can write a folder above the
+anchor can swap the anchor between the check and its use, on every platform. The rule does not
+defend against that, because such a principal already controls the user's home. The configuration
+folder is hard-protected: no sandboxed workspace can contain it or lie inside it.
+
+### The codes
+
+- **Readers.** `trusted_file_untrusted` when something that exists fails the rule or cannot be
+  inspected (any error other than "not found" while opening, stat-ing or reading the owner, mode,
+  ACL or access list of the file or of a folder). `trusted_file_too_large` for a file over its limit.
+  `io_error` only when reading the content fails after the checks passed.
+- **Writers.** `io_error` when the system refuses a stat, a creation, a write, a flush, a rename or a
+  removal. `trusted_file_untrusted` when something at a path fails the rule: a non-folder where a
+  folder must be, a link, the owner, other writers or the ACL.
+- **Specific codes.** The host configuration reports `invalid_sandbox_config` (also for a failed
+  stat), the host list `network_hosts_untrusted`, the observe key `observe_key_exists` (an existing
+  key or a link at its path), `observe_key_missing` and `observe_key`.
+- The inspection text is `cannot inspect <path>: <error>`. Two read paths treat a failed inspection as a
+  hint and not as authority: the fallback of `ww sandbox doctor --audit` and the support check of
+  the net CLI. The start itself loads the host file loudly.
+
+### The upgrade fix
+
+Older versions created `werkworker`, `connections` and `workspace-access` with the umask (0775 under
+umask 002), and `ui.json` as 0664. Newer versions refuse them. Every refusal ends with the exact fix
+for its fault:
+
+- **A folder writable by group or others.** Run `find '<anchor>' -type d -exec chmod go-w {} +`. It
+  changes folders only and never follows a link.
+- **A file writable by group or others.** The message says that another account may have changed it.
+  Check its content, then run `chmod go-w '<file>'`, or delete it. A file that root owns needs root
+  for this: the message says "ask root to run".
+- **A foreign owner.** Replace the folder with one you own, or delete the file.
+- **A link.** Replace it with a real folder or file.
+- **macOS ACL.** Run `chmod -N '<path>'`. For a file, check the content first.
+- **Windows.** The message names the principal that can write. For a file it gives the same content
+  advice.
+- A `'` in a path is written as `'\''` in these commands.
+
+`ww sandbox setup` (macOS and Linux) tightens folders only and never changes a file. A file that
+fails the rule is listed under "Files to check", and a loose host file is refused. The reason is that
+a writable file may hold another account's content: removing the write bit would turn possibly foreign
+content into trusted content. The advice `chmod -R go-w` is not given anywhere, because it does exactly
+that. Windows has no automatic tightening.
+
+Residual risk: an account that opened a file for writing while the file was writable keeps that open
+descriptor after your `chmod`. If in doubt, delete the file and let ww write it again.
+
+### The uninstall and purge interlock
+
+An unusable host file means "cannot tell". If `native-sandbox.json` is present but untrusted,
+unreadable or invalid, ww cannot tell whether a sandbox provisioning (Windows) still exists. So
+`ww uninstall` refuses with `uninstall_provisioned`, and `ww data purge --kind host-config` protects
+the file, with the reason and the fix in the message. A missing file still means "no provisioning".
+`ww uninstall` keeps `profiles/*.toml`, which you write yourself. The folder `werkworker` therefore
+stays while profiles exist.
+
+### The bubblewrap launcher (Linux)
+
+The launcher runs on the host before any isolation, so another account that could replace it would
+get code execution as you. Before ww starts a launcher, whatever its source (`/usr/bin/bwrap`, the
+hand install in `<data home>/werk-worker/tools/bubblewrap`, `--bubblewrap PATH`, or a library
+caller), the canonical file must be a regular file, owned by you or root, and not writable by group or
+others. The same holds for every folder from the anchor down to it. The anchor is
+`<data home>/werk-worker` for a launcher inside it (the canonical path must then stay inside; a link
+out of it is refused), and the file's own folder otherwise (for example `/usr/bin`). Folders above the
+anchor are not checked. The check runs at the start and when the sandbox description is built for
+the doctor and for approvals; the canonical path that passed is the one that runs and the one that is
+hashed. A launcher that fails gives `sandbox_unavailable` with `Bubblewrap launcher <path> is not
+trusted: <reason>` before anything runs. Inside the data anchor the fix for a folder is the folder
+command above. A launcher file that others could write is not fixed with `chmod`: reinstall
+bubblewrap as [Setup](setup.md#bubblewrap-linux) describes. For a system folder, ask its owner.
+
+### Text that reaches the model
+
+Network setup failures (`network_unavailable`, `sandbox_network_ca_missing`) reach the model and the
+stored session. They are built in one place (`src/runtime/net_failure.rs`), and a source scan test
+enforces that. The detail in their text is a fixed sentence or the kind of the system error. It holds
+no path, no host name and no lower error message. You find the real cause locally: `ww sandbox doctor`
+shows persistent causes (on Windows in `capabilities.network_proxy.cause` and a `Cause:` line, which
+stay local; the error that a run gets stays fixed). Two causes are not shown on purpose: why the
+allowlist proxy could not start (for example a busy port), and which check of the macOS start gate
+failed in a network run.
+
+### Residual risks
+
+- Windows refuses every reparse point on the folder chain, cloud placeholders and volume mount points
+  included. Unix refuses only symbolic links. Windows is stricter here and fails closed.
+- NFSv4 or CIFS on Linux, and SMB on macOS, show mode bits that may not reflect grants made by
+  server-side ACLs.
+- On macOS, a file system where the ACL cannot be read (SMB, FAT) makes the files untrusted. This fails
+  closed.
+- Redirected AppData with extra principals (for example Domain Admins with write access) makes the
+  files fail the check. The message names the principal.
+- A principal that can write above the anchor is not defended against (see the threat model).
+- An account that kept a file open for writing keeps that descriptor after your `chmod` (see the
+  upgrade fix).
+- `sessions.sqlite` is not covered yet. It holds stored session policies, and its folder is created
+  with the umask. A `sessions.sqlite` that another account can write could change a stored policy
+  until session resume applies the folder rule to it.
+- The review store and the macOS job folders keep their own trust models; the ACL check is not
+  adopted there yet. The browser runtime under `<data home>/werk-worker/tools/browser` runs inside the
+  sandbox.
 
 ## Delegated workers
 

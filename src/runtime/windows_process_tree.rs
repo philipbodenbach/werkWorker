@@ -2158,16 +2158,30 @@ pub(super) fn network_support(sandbox: &Sandbox) -> Result<()> {
 /// What the doctor reports for `capabilities.network_proxy`: the provisioning's network state
 /// after the launch verification, and a failed fence verdict that this process cached for the
 /// manifest (which stays until `ww` restarts).
-pub(super) async fn network_state(sandbox: &Sandbox) -> Result<()> {
+///
+/// The error is the fixed text of the failure rule (it can reach the model). The second value is
+/// the stored cause of an `Unavailable` provisioning, **for the local doctor report only**
+/// (`capabilities.network_proxy.cause`); it is never part of an error.
+pub(super) async fn network_state(sandbox: &Sandbox) -> (Result<()>, Option<String>) {
+    let p = match provisioning_for_network(sandbox).await {
+        Ok(p) => p,
+        Err(error) => return (Err(error), None),
+    };
+    let cause = windows_net_run::access_cause(&p.network);
+    let state = windows_net_run::access_ready(&p.network).and_then(|()| {
+        windows_net_run::cached_verdict(&p.manifest_digest, windows_net_run::global_cache())
+    });
+    (state, cause)
+}
+
+async fn provisioning_for_network(sandbox: &Sandbox) -> Result<windows_provision::Provisioning> {
     let config = sandbox.native.windows_process_tree.as_ref().unwrap();
     let manifest: Value = serde_json::from_slice(&std::fs::read(&config.provisioning)?)?;
     let path = manifest["workspace"]
         .as_str()
         .ok_or_else(|| WorkerError::new("sandbox_unavailable", "Missing provisioned workspace"))?;
     let workspace = Workspace::open(path).await?;
-    let p = windows_provision::load(&config.provisioning, &workspace.path)?;
-    windows_net_run::access_ready(&p.network)?;
-    windows_net_run::cached_verdict(&p.manifest_digest, windows_net_run::global_cache())
+    windows_provision::load(&config.provisioning, &workspace.path)
 }
 
 pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {

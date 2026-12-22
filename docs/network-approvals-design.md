@@ -2,7 +2,7 @@
 
 **Status:** design record of the network approvals round (December 2026), as decided and as built. It
 keeps the decision ids (E1, D1 to D14) so that code comments, the changelog and later rounds can refer to
-them. Where this record and the code disagree, the code, the [CLI reference](cli.md#network-approvals) and
+them. Where this record and the code disagree, the code, the [sandbox commands](sandbox-commands.md#network-approvals) and
 [security](security.md#network-approvals) are authoritative.
 
 **Decided by the user, December 2026:** option E1 = (A), remove the per-folder saved network approvals
@@ -443,7 +443,7 @@ file; its receipt names `ww data purge --kind network-hosts --orphaned`.
     - revoke;
     - `ww data purge --kind network-hosts --orphaned` (the last revoke leaves the lock file);
     - proof on disk that the list, the lock and any temp file are gone.
-- **Docs:** one "Network approvals" section in the [CLI reference](cli.md#network-approvals), referenced from
+- **Docs:** one "Network approvals" section in the [sandbox commands](sandbox-commands.md#network-approvals) (it was in the CLI reference), referenced from
   the platform docs.
 
 ## 5. Differences outside this model

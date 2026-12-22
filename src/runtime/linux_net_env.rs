@@ -50,8 +50,8 @@ pub(super) fn setenv_args(env: &[(&'static str, String)]) -> Vec<u8> {
     bytes
 }
 
-fn missing(detail: impl std::fmt::Display) -> WorkerError {
-    super::net_failure::ca_missing(detail)
+fn missing(detail: &'static str) -> WorkerError {
+    super::net_failure::ca_missing(super::net_failure::Detail::Fixed(detail))
 }
 
 /// The CA bundle file the network option trusts: the system bundle. Unit tests may name
@@ -124,7 +124,7 @@ pub(super) fn ca_bundle_ok(path: &Path) -> Result<()> {
         .any(|dir| real.starts_with(dir));
     if !mounted {
         return Err(missing(
-            "the file does not resolve into /etc/ssl/certs or /usr",
+            "the file does not resolve into the certificate directories the sandbox mounts",
         ));
     }
     ca_file_ok(&real)
@@ -145,10 +145,9 @@ fn ca_file_ok(real: &Path) -> Result<()> {
         let metadata = std::fs::metadata(directory)
             .map_err(|_| missing("a parent directory cannot be read"))?;
         if !root_private(metadata.uid(), metadata.mode()) {
-            return Err(missing(format!(
-                "{} must be owned by root and not writable by others",
-                directory.display()
-            )));
+            return Err(missing(
+                "a parent directory must be owned by root and not writable by others",
+            ));
         }
     }
     Ok(())

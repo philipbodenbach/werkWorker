@@ -22,6 +22,7 @@ use werk_worker::{
     native_host_config::{HostConfig, provisioned_workspace},
     net_proxy::user_hosts::{self, LockFileOutcome, PurgeLock},
     sessions::{count_sessions_readonly, visit_sessions_readonly},
+    user_dirs,
 };
 
 /// A stray `*.tmp` younger than this may belong to a save that is still running.
@@ -245,9 +246,7 @@ impl DataKind {
 
 /// The `werkworker` configuration folder (the folder of `config.json`) of this machine.
 pub(crate) fn default_config_dir() -> Option<PathBuf> {
-    crate::cli_setup::settings_path()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
+    werk_worker::user_dirs::config_anchor().path
 }
 
 /// The folder of the saved per-folder files below the configuration folder: its anchored root
@@ -298,6 +297,44 @@ pub struct Locations {
     /// How long a purge of `network-hosts` waits for the list lock (default
     /// [`NETWORK_HOSTS_LOCK_WAIT`]); tests shorten it.
     pub network_hosts_wait: Option<std::time::Duration>,
+    /// The environment variables the folders above ignored because they are relative (one entry
+    /// per variable). `list` names them; `run_purge` refuses while there is one.
+    pub ignored: Vec<IgnoredVariable>,
+}
+
+/// A variable that is set to a relative path and therefore not used (design D-H3), with the
+/// folder used instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IgnoredVariable {
+    pub variable: String,
+    pub value: String,
+    /// The folder `ww` uses instead; `None` when there is none.
+    pub using: Option<PathBuf>,
+}
+
+impl IgnoredVariable {
+    /// `XDG_CONFIG_HOME is relative and ignored; using /home/u/.config`.
+    pub fn note(&self) -> String {
+        let reason = format!("{} is relative and ignored", self.variable);
+        match &self.using {
+            Some(folder) => format!("{reason}; using {}", folder.display()),
+            None => format!("{reason}; no folder is available instead"),
+        }
+    }
+}
+
+/// Adds the variables `dir` ignored (once per variable), with `dir`'s folder as the one used
+/// instead.
+fn note_ignored(list: &mut Vec<IgnoredVariable>, dir: &user_dirs::Dir) {
+    for entry in &dir.ignored {
+        if !list.iter().any(|known| known.variable == entry.variable) {
+            list.push(IgnoredVariable {
+                variable: entry.variable.to_owned(),
+                value: entry.value.to_string_lossy().into_owned(),
+                using: dir.path.clone(),
+            });
+        }
+    }
 }
 
 /// How long `ww data purge --kind network-hosts` waits for the list lock before it reports the
@@ -315,37 +352,41 @@ impl Locations {
                 }
             })
             .or_else(|| crate::default_store_path().ok());
-        let data_home = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|home| PathBuf::from(home).join(".local/share"))
-            });
+        // Every folder comes from `user_dirs`; a variable it ignored is kept for `ww data list`
+        // (a note) and for the commands that delete (they refuse it).
+        let config = user_dirs::config_root();
+        let state = user_dirs::state_home();
+        let data = user_dirs::data_home();
+        let local = user_dirs::local_app_data();
+        let profile = user_dirs::home();
+        let mut ignored = Vec::new();
+        for dir in [&config, &state, &data] {
+            note_ignored(&mut ignored, dir);
+        }
+        if cfg!(windows) {
+            note_ignored(&mut ignored, &local);
+            note_ignored(&mut ignored, &profile);
+        }
         Self {
             store,
-            config_dir: default_config_dir(),
-            tools: data_home.map(|home| home.join("werk-worker/tools")),
+            config_dir: user_dirs::config_anchor().path,
+            tools: data.join("werk-worker/tools"),
             packages: if cfg!(windows) {
-                std::env::var_os("LOCALAPPDATA")
-                    .filter(|v| !v.is_empty())
-                    .map(|base| PathBuf::from(base).join("Packages"))
+                local.join("Packages")
             } else {
                 None
             },
-            state_home: cli_cleanup::state_home().ok(),
+            state_home: state.path,
             temp_dir: Some(std::env::temp_dir()),
             fetch_dir: cfg!(windows).then(crate::cli_sandbox_fetch::default_fetch_root),
-            default_workspace: cfg!(windows)
-                .then(|| {
-                    std::env::var_os("USERPROFILE")
-                        .filter(|v| !v.is_empty())
-                        .map(|p| PathBuf::from(p).join("werkworker-workspace"))
-                })
-                .flatten(),
+            default_workspace: if cfg!(windows) {
+                profile.join("werkworker-workspace")
+            } else {
+                None
+            },
             network_hosts: user_hosts::default_path(),
             network_hosts_wait: None,
+            ignored,
         }
     }
     /// macOS and Linux: `<state home>/werk-worker/sandbox-review`.
@@ -817,8 +858,9 @@ impl Collector<'_> {
         match kind {
             DataKind::Store => self.store(),
             DataKind::Artifacts => self.artifacts(),
-            DataKind::Config => self.config_file(kind, "config.json"),
-            DataKind::ObserveKey => self.config_file(kind, "observe-api-key"),
+            // `ui.json` holds the saved layout and belongs to the same kind as `config.json`.
+            DataKind::Config => self.config_file(kind, &["config.json", "ui.json"]),
+            DataKind::ObserveKey => self.config_file(kind, &["observe-api-key"]),
             DataKind::HostConfig => self.host_config(),
             DataKind::Connections => self.connections(),
             DataKind::Access => self.access(DataKind::Access).await,
@@ -995,23 +1037,43 @@ impl Collector<'_> {
         report
     }
 
-    fn config_file(&self, kind: DataKind, name: &str) -> KindReport {
+    /// The files `names` directly below the configuration folder that are present. The report's
+    /// path is the first name. A file that cannot be inspected (a folder without search
+    /// permission) is listed with the reason and protected: the start and `ww uninstall` refuse
+    /// because of it, so the listing must not hide it.
+    fn config_file(&self, kind: DataKind, names: &[&str]) -> KindReport {
         let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(anchored) else {
             return self.report(kind, None, vec![]);
         };
-        let path = dir.join(name);
-        let entries = if fs::symlink_metadata(&path).is_ok() {
-            vec![self.item(kind, &root, path.clone(), "present", None)]
-        } else {
-            vec![]
-        };
-        self.report(kind, Some(path), entries)
+        let mut entries = Vec::new();
+        for path in names.iter().map(|name| dir.join(name)) {
+            match werk_worker::trusted_file::exists(&path) {
+                Ok(true) => entries.push(self.item(kind, &root, path, "present", None)),
+                Ok(false) => {}
+                Err(error) => {
+                    let mut item = self.item(
+                        kind,
+                        &root,
+                        path,
+                        "present",
+                        Some(format!("untrusted: {}", error.message)),
+                    );
+                    item.protected = Some(format!(
+                        "{} cannot be inspected, so a purge does not touch it",
+                        item.path.display()
+                    ));
+                    entries.push(item);
+                }
+            }
+        }
+        self.report(kind, names.first().map(|name| dir.join(name)), entries)
     }
 
     fn host_config(&self) -> KindReport {
-        let mut report = self.config_file(DataKind::HostConfig, "native-sandbox.json");
+        let mut report = self.config_file(DataKind::HostConfig, &["native-sandbox.json"]);
         if let Some(item) = report.entries.first_mut() {
             match read_host_config(&item.path) {
+                // An untrusted file is listed as such and nothing in it is used (design F-9).
                 Ok(config) => {
                     let mut parts = Vec::new();
                     if let Some(tree) = &config.windows_process_tree {
@@ -1066,7 +1128,14 @@ impl Collector<'_> {
                         parts.join("; ")
                     });
                 }
-                Err(message) => item.detail = Some(format!("unreadable: {message}")),
+                // ww cannot tell whether a provisioning hangs on this file, and `ww sandbox
+                // remove` needs it, so the purge keeps it (the same on every platform).
+                Err(failure) => {
+                    item.detail = Some(failure.describe());
+                    if failure != werk_worker::native_host_config::ListingFailure::Missing {
+                        item.protected = Some(host_file_unusable_text(&item.path, &failure));
+                    }
+                }
             }
         }
         report
@@ -1111,6 +1180,8 @@ impl Collector<'_> {
         let Some((root, dir)) = self.loc.config_dir.as_deref().and_then(access_folder) else {
             return self.report(kind, None, vec![]);
         };
+        // The anchor is the configuration folder, the parent of `workspace-access`.
+        let anchor = dir.parent().map(Path::to_path_buf).unwrap_or_default();
         let (paths, note) = children(&dir);
         let by_identity = self.facts().by_identity.clone();
         let mut entries = Vec::new();
@@ -1122,10 +1193,50 @@ impl Collector<'_> {
                     == (kind == DataKind::NetworkGrants)
             })
         {
-            let parsed = fs::read(&path)
-                .ok()
-                .filter(|bytes| bytes.len() <= 65_536)
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            // The same trusted reader as the program uses, with the anchor of the configuration
+            // folder (design F-9): an untrusted file is listed as untrusted and nothing in it is
+            // read.
+            // The blocking read runs on the blocking pool, like the helpers of
+            // `cli_config_files`; a task that did not finish is an `io_error`.
+            let read = {
+                let (anchor, path) = (anchor.clone(), path.clone());
+                tokio::task::spawn_blocking(move || {
+                    werk_worker::trusted_file::read_trusted_in(&anchor, &path, 65_536)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(WorkerError::new(
+                        "io_error",
+                        "The read did not finish; the file was not used",
+                    ))
+                })
+            };
+            let (parsed, untrusted) = match read {
+                Ok(bytes) => (
+                    bytes
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()),
+                    None,
+                ),
+                Err(error) => (None, Some(error)),
+            };
+            if let Some(error) = untrusted {
+                // Rule failures are "untrusted"; any other read failure is "unreadable".
+                let label = if error.code == werk_worker::trusted_file::UNTRUSTED
+                    || error.code == werk_worker::trusted_file::TOO_LARGE
+                {
+                    "untrusted"
+                } else {
+                    "unreadable"
+                };
+                entries.push(self.item(
+                    kind,
+                    &root,
+                    path,
+                    "present",
+                    Some(format!("{label}: {}", error.message)),
+                ));
+                continue;
+            }
             let identity = parsed
                 .as_ref()
                 .and_then(|v| v["workspace_identity"].as_str().map(str::to_owned));
@@ -1193,9 +1304,16 @@ impl Collector<'_> {
             return self.report(kind, Some(list_path), vec![]);
         };
         let lock = user_hosts::lock_path(&list);
-        let list_exists = fs::symlink_metadata(&list).is_ok();
+        // Only "not found" means no list. A path that cannot be inspected is listed, with the
+        // reason ("cannot inspect <path>: <error>"), and counts as present (design F-3).
+        let (list_exists, cannot_inspect) = match werk_worker::native_host_config::exists(&list) {
+            Ok(exists) => (exists, None),
+            Err(error) => (true, Some(error.message)),
+        };
         let mut entries = Vec::new();
-        if list_exists {
+        if let Some(reason) = cannot_inspect {
+            entries.push(self.item(kind, &root, list.clone(), "untrusted", Some(reason)));
+        } else if list_exists {
             // Read through the configured path, exactly as `ww sandbox net list` and `ww run`
             // do: `anchored` canonicalizes the folder, which would hide a link in it (on
             // Windows a junction makes the list untrusted for every other reader).
@@ -1488,11 +1606,13 @@ impl Collector<'_> {
             }
         }
         let _ = &manifest;
-        self.report(
+        let mut report = self.report(
             DataKind::Attachments,
             manifest.and_then(|m| m.parent().map(Path::to_path_buf)),
             entries,
-        )
+        );
+        report.note = self.settings_note();
+        report
     }
 
     /// Unreviewed findings of sandboxed runs in attached folders (read-only). They block further
@@ -1534,11 +1654,13 @@ impl Collector<'_> {
             }
         }
         let _ = &manifest;
-        self.report(
+        let mut report = self.report(
             DataKind::ReviewFindings,
             manifest.and_then(|m| m.parent().map(Path::to_path_buf)),
             entries,
-        )
+        );
+        report.note = self.settings_note();
+        report
     }
 
     #[cfg(unix)]
@@ -1932,13 +2054,28 @@ impl Collector<'_> {
 
     fn windows_tree(&self) -> KindReport {
         let (path, mut items, keep) = self.configured_tree();
-        items.extend(self.leftover_runtime_items(keep.as_deref()));
-        self.report(DataKind::WindowsTree, path, items)
+        let unusable = host_file_problem(self.loc).map(|(_, failure)| failure);
+        items.extend(self.leftover_runtime_items(keep.as_deref(), unusable.as_ref()));
+        let mut report = self.report(DataKind::WindowsTree, path, items);
+        report.note = unusable.as_ref().map(settings_entry_unusable);
+        report
+    }
+
+    /// The note of a kind that is derived from the settings entry, when the settings file is
+    /// present but cannot be used (so "no entry" would be a guess).
+    fn settings_note(&self) -> Option<String> {
+        host_file_problem(self.loc).map(|(_, failure)| settings_entry_unusable(&failure))
     }
 
     /// `runtime-*` folders below `%LOCALAPPDATA%\werkWorker\sandbox` that no settings entry
     /// points to: leftovers that still occupy disk space.
-    fn leftover_runtime_items(&self, keep: Option<&Path>) -> Vec<Item> {
+    /// When the settings file `unusable` cannot be read, nothing can be said about "no settings
+    /// entry", so the detail says why ww cannot tell.
+    fn leftover_runtime_items(
+        &self,
+        keep: Option<&Path>,
+        unusable: Option<&werk_worker::native_host_config::ListingFailure>,
+    ) -> Vec<Item> {
         let Some(local) = self.loc.packages.as_deref().and_then(Path::parent) else {
             return Vec::new();
         };
@@ -1949,7 +2086,20 @@ impl Collector<'_> {
                 let mut item = self.item(DataKind::WindowsTree, &root, path, "leftover", None);
                 let manifest = dir.join("provisioning.json").is_file()
                     || dir.join("provisioning.pending").is_file();
-                item.detail = Some(if manifest {
+                item.detail = Some(if let Some(failure) = unusable {
+                    format!(
+                        "{}; whether a settings entry points here is unknown{}",
+                        settings_entry_unusable(failure),
+                        if manifest {
+                            format!(
+                                "; once the file is fixed, `ww sandbox remove --runtime \"{}\"` removes it",
+                                dir.display()
+                            )
+                        } else {
+                            " (no manifest inside)".to_owned()
+                        }
+                    )
+                } else if manifest {
                     format!(
                         "no settings entry points here; remove with `ww sandbox remove --runtime \"{}\"`",
                         dir.display()
@@ -2020,7 +2170,6 @@ fn absent(path: &Path) -> bool {
     )
 }
 
-/// Informational read of `native-sandbox.json` (the host loads it with full trust checks).
 /// Whether the saved sandbox settings use `path` as the provisioned workspace. Fails closed:
 /// a settings file or a provisioning manifest that exists but cannot be read or parsed counts
 /// as "in use" (the folder is then neither listed nor purged), because the sandbox may still
@@ -2055,12 +2204,13 @@ fn workspace_in_use(host_config: &Path, path: &Path) -> bool {
     key(&workspace) == key(path)
 }
 
-fn read_host_config(path: &Path) -> std::result::Result<HostConfig, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    if bytes.len() > 16_384 {
-        return Err("file is too large".into());
-    }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+/// Reads `native-sandbox.json` through the trusted reader of the host (design F-9), with the
+/// anchor `user_dirs::anchor_for` names. Every caller uses only an `Ok` result: an untrusted file
+/// gives no purge target and no listing detail, and the listing says why.
+fn read_host_config(
+    path: &Path,
+) -> std::result::Result<HostConfig, werk_worker::native_host_config::ListingFailure> {
+    werk_worker::native_host_config::read_for_listing(path)
 }
 
 /// Where the sandbox's cargo cache lives, read from the saved settings and the provisioning
@@ -2129,12 +2279,53 @@ fn acquire_sandbox_lock(loc: &Locations) -> Result<Option<File>> {
     }
 }
 
-/// True when `native-sandbox.json` still points at an existing Windows tree provisioning.
-pub fn provisioning_exists(loc: &Locations) -> bool {
-    loc.host_config()
-        .and_then(|path| read_host_config(&path).ok())
-        .and_then(|config| config.windows_process_tree)
-        .is_some_and(|tree| tree.provisioning.is_file())
+/// The text of a refusal or a protection when `native-sandbox.json` is present but cannot be
+/// used: ww cannot tell what the file points to. The same on every platform. It never advises
+/// deleting the file.
+pub fn host_file_unusable_text(
+    path: &Path,
+    failure: &werk_worker::native_host_config::ListingFailure,
+) -> String {
+    format!(
+        "{} cannot be used ({}), so ww cannot tell whether a sandbox provisioning still exists. \
+         Fix the file as the reason says, run ww sandbox remove if a sandbox is set up, then run \
+         ww uninstall again.",
+        path.display(),
+        failure.describe()
+    )
+}
+
+/// The host file and why it cannot be used, or `None` for a missing or usable file.
+fn host_file_problem(
+    loc: &Locations,
+) -> Option<(PathBuf, werk_worker::native_host_config::ListingFailure)> {
+    let path = loc.host_config()?;
+    match read_host_config(&path) {
+        Err(werk_worker::native_host_config::ListingFailure::Missing) | Ok(_) => None,
+        Err(failure) => Some((path, failure)),
+    }
+}
+
+/// The detail of a listing that cannot tell what the settings entry points to.
+fn settings_entry_unusable(failure: &werk_worker::native_host_config::ListingFailure) -> String {
+    format!("the settings entry cannot be used: {}", failure.describe())
+}
+
+/// Whether `native-sandbox.json` still points at an existing Windows tree provisioning.
+/// `Ok(false)` when the file is missing or points at nothing. `Err(text)` when the file is
+/// present but untrusted, unreadable or invalid: ww cannot tell, and a caller that refuses
+/// something must refuse (the same on every platform).
+pub fn provisioning_exists(loc: &Locations) -> std::result::Result<bool, String> {
+    let Some(path) = loc.host_config() else {
+        return Ok(false);
+    };
+    match read_host_config(&path) {
+        Ok(config) => Ok(config
+            .windows_process_tree
+            .is_some_and(|tree| tree.provisioning.is_file())),
+        Err(werk_worker::native_host_config::ListingFailure::Missing) => Ok(false),
+        Err(failure) => Err(host_file_unusable_text(&path, &failure)),
+    }
 }
 
 pub async fn collect_all(loc: &Locations, only: Option<DataKind>) -> Vec<KindReport> {
@@ -2227,12 +2418,19 @@ pub async fn list(loc: &Locations, json: bool, kind: Option<DataKind>) -> Result
         let total: u64 = reports.iter().map(|r| r.bytes).sum();
         println!(
             "{}",
-            serde_json::to_string_pretty(
-                &serde_json::json!({"total_bytes": total, "kinds": reports})
-            )?
+            serde_json::to_string_pretty(&serde_json::json!({
+                "total_bytes": total,
+                "kinds": reports,
+                "ignored_variables": loc.ignored,
+            }))?
         );
     } else {
         print_kinds(&reports, kind.is_some_and(|kind| kind != DataKind::All));
+        // A relative value is ignored, so the listing shows another folder than the user may
+        // expect: say which variable and which folder.
+        for entry in &loc.ignored {
+            println!("Note: {}", entry.note());
+        }
     }
     Ok(())
 }
@@ -2360,6 +2558,13 @@ pub async fn run_purge(
     include_config: bool,
     dry_run: bool,
 ) -> Result<PurgeReport> {
+    // A relative variable is ignored, so the folders below would be another place than the one
+    // the user set: never delete there (design D-H3).
+    user_dirs::refuse_named(
+        loc.ignored
+            .iter()
+            .map(|entry| (entry.variable.as_str(), entry.value.clone())),
+    )?;
     let kinds: Vec<DataKind> = if kind == DataKind::All {
         if selector.id.is_some() || selector.expired || selector.orphaned {
             return Err(WorkerError::new(
@@ -2463,6 +2668,22 @@ pub async fn run_purge(
     } else {
         None
     };
+    // The cache folder comes only from a trusted host configuration (design F-9). An untrusted
+    // or invalid one gives no target, and the purge says why instead of staying silent.
+    if selected_kinds.contains(&DataKind::SandboxCargoCache)
+        && let Some(path) = loc.host_config()
+        && let Err(failure) = read_host_config(&path)
+        && failure != werk_worker::native_host_config::ListingFailure::Missing
+    {
+        report.skip(
+            DataKind::SandboxCargoCache,
+            format!(
+                "sandbox-cargo-cache: no cache folder is taken from {}: {}",
+                path.display(),
+                failure.describe()
+            ),
+        );
+    }
     let mut collector = Collector {
         loc,
         facts: None,
@@ -3201,6 +3422,360 @@ mod tests {
         );
     }
 
+    /// `ww data` reads the config-folder files with the reader of the program (design F-9): an
+    /// untrusted file is listed as untrusted, and nothing in it is used.
+    #[cfg(unix)]
+    mod untrusted_files {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        fn mode(path: &Path, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn selector() -> Selector {
+            Selector {
+                id: None,
+                all: true,
+                expired: false,
+                orphaned: false,
+            }
+        }
+
+        async fn report(loc: &Locations, kind: DataKind) -> KindReport {
+            collect_all(loc, Some(kind))
+                .await
+                .into_iter()
+                .find(|r| r.kind == kind)
+                .unwrap()
+        }
+
+        /// How the host file is made untrusted.
+        enum Way {
+            Mode0666,
+            Link,
+            Anchor0775,
+        }
+
+        const WAYS: [Way; 3] = [Way::Mode0666, Way::Link, Way::Anchor0775];
+
+        /// Applies `way` to the file; returns what undoes a folder change (the anchor).
+        fn break_trust(way: &Way, anchor: &Path, file: &Path) {
+            match way {
+                Way::Mode0666 => mode(file, 0o666),
+                Way::Link => {
+                    let real = anchor.join("real.json");
+                    fs::rename(file, &real).unwrap();
+                    symlink(&real, file).unwrap();
+                }
+                Way::Anchor0775 => mode(anchor, 0o775),
+            }
+        }
+
+        /// Gives the folder its old mode back when the test ends, also after a failed assertion.
+        struct Reopen(PathBuf);
+        impl Drop for Reopen {
+            fn drop(&mut self) {
+                mode(&self.0, 0o700);
+            }
+        }
+
+        /// m-2: a configuration file that cannot be inspected (its folder has no search
+        /// permission) is listed with the reason and protected, not dropped from the listing.
+        /// Catches: `symlink_metadata(..).is_ok()` as the test for presence.
+        #[tokio::test]
+        async fn a_config_file_that_cannot_be_inspected_is_listed_and_protected() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            let (loc, _, _) = cargo_cache_fixture(&base);
+            let anchor = loc.config_dir.clone().unwrap();
+            let _reopen = Reopen(anchor.clone());
+            // SAFETY: geteuid has no preconditions.
+            let root = unsafe { libc::geteuid() } == 0;
+            if root {
+                return; // root can search any folder
+            }
+            mode(&anchor, 0o000);
+            for kind in [DataKind::Config, DataKind::ObserveKey, DataKind::HostConfig] {
+                let listed = report(&loc, kind).await;
+                assert!(!listed.entries.is_empty(), "{kind:?} was dropped");
+                for entry in &listed.entries {
+                    let detail = entry.detail.clone().unwrap();
+                    assert!(detail.starts_with("untrusted: "), "{kind:?}: {detail}");
+                    assert!(entry.protected.is_some(), "{kind:?}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_untrusted_host_config_is_listed_as_untrusted() {
+            for way in &WAYS {
+                let dir = tempfile::tempdir().unwrap();
+                let base = fs::canonicalize(dir.path()).unwrap();
+                let (loc, _, _) = cargo_cache_fixture(&base);
+                let anchor = loc.config_dir.clone().unwrap();
+                let file = anchor.join("native-sandbox.json");
+                // Baseline: a trusted file is described, not marked.
+                mode(&anchor, 0o700);
+                mode(&file, 0o600);
+                let trusted = report(&loc, DataKind::HostConfig).await;
+                let detail = trusted.entries[0].detail.clone().unwrap();
+                assert!(!detail.starts_with("untrusted"), "{detail}");
+                break_trust(way, &anchor, &file);
+                let listed = report(&loc, DataKind::HostConfig).await;
+                let detail = listed.entries[0].detail.clone().unwrap();
+                assert!(detail.starts_with("untrusted: "), "{detail}");
+                assert!(!detail.contains("process-tree manifest"), "{detail}");
+                mode(&anchor, 0o700);
+            }
+        }
+
+        /// The cargo-cache purge target never comes from an untrusted host configuration, and
+        /// the purge says why.
+        #[tokio::test]
+        async fn the_cargo_cache_target_is_never_taken_from_an_untrusted_host_config() {
+            for way in &WAYS {
+                let dir = tempfile::tempdir().unwrap();
+                let base = fs::canonicalize(dir.path()).unwrap();
+                let (loc, cargo, _) = cargo_cache_fixture(&base);
+                let anchor = loc.config_dir.clone().unwrap();
+                let file = anchor.join("native-sandbox.json");
+                mode(&anchor, 0o700);
+                mode(&file, 0o600);
+                assert!(sandbox_cache_target(&file).is_some(), "baseline");
+                assert_eq!(report(&loc, DataKind::SandboxCargoCache).await.items, 1);
+                break_trust(way, &anchor, &file);
+                assert!(sandbox_cache_target(&file).is_none());
+                assert_eq!(report(&loc, DataKind::SandboxCargoCache).await.items, 0);
+                let purge = run_purge(&loc, DataKind::SandboxCargoCache, &selector(), false, false)
+                    .await
+                    .unwrap();
+                assert!(purge.entries.is_empty() && purge.removed.is_empty());
+                assert!(
+                    purge.skipped.iter().any(|line| line
+                        .starts_with("sandbox-cargo-cache: no cache folder")
+                        && line.contains("untrusted: ")),
+                    "{:?}",
+                    purge.skipped
+                );
+                assert!(
+                    cargo.join("registry/cache/index/a-1.0.0.crate").exists(),
+                    "the cache stays"
+                );
+                mode(&anchor, 0o700);
+            }
+        }
+
+        /// A missing host file gives no target and no message (nothing is untrusted).
+        #[tokio::test]
+        async fn a_missing_host_config_gives_no_cache_target_and_no_note() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            let (loc, _, _) = cargo_cache_fixture(&base);
+            let file = loc.config_dir.clone().unwrap().join("native-sandbox.json");
+            fs::remove_file(&file).unwrap();
+            assert!(sandbox_cache_target(&file).is_none());
+            let purge = run_purge(&loc, DataKind::SandboxCargoCache, &selector(), false, false)
+                .await
+                .unwrap();
+            assert!(purge.entries.is_empty() && purge.skipped.is_empty());
+        }
+
+        /// A host file that is present but unusable fails closed (design D-H5): `ww uninstall`
+        /// refuses, the purge keeps the file, and the listings say why they cannot tell.
+        #[tokio::test]
+        async fn an_unusable_host_file_makes_every_refusal_site_refuse() {
+            for way in &WAYS {
+                let dir = tempfile::tempdir().unwrap();
+                let base = fs::canonicalize(dir.path()).unwrap();
+                let (mut loc, _, _) = cargo_cache_fixture(&base);
+                let local = base.join("profile/AppData/Local");
+                let runtime = local.join("werkWorker/sandbox/runtime-old");
+                fs::create_dir_all(&runtime).unwrap();
+                fs::write(runtime.join("provisioning.json"), "{}").unwrap();
+                loc.packages = Some(local.join("Packages"));
+                let anchor = loc.config_dir.clone().unwrap();
+                let file = anchor.join("native-sandbox.json");
+                mode(&anchor, 0o700);
+                mode(&file, 0o600);
+                // Baseline: a trusted file with a provisioning is "exists", and the runtime is a
+                // leftover that no settings entry points to only when the entry is absent.
+                assert_eq!(provisioning_exists(&loc), Ok(true), "baseline");
+                break_trust(way, &anchor, &file);
+
+                let cannot_tell = provisioning_exists(&loc).unwrap_err();
+                assert!(
+                    cannot_tell.contains(&file.display().to_string())
+                        && cannot_tell.contains("cannot be used (untrusted: ")
+                        && cannot_tell.contains("whether a sandbox provisioning still exists")
+                        && cannot_tell.contains("run ww sandbox remove if a sandbox is set up"),
+                    "{cannot_tell}"
+                );
+                // The wrapper itself never advises deleting (the reason is the file's own text).
+                let wrapper = cannot_tell.split("so ww cannot tell").nth(1).unwrap();
+                assert!(!wrapper.contains("delete"), "{wrapper}");
+
+                let env = crate::cli_uninstall::Env {
+                    install_dir: None,
+                    home: None,
+                    windows: false,
+                    current_exe: None,
+                    ignored: Vec::new(),
+                };
+                let args = crate::cli_uninstall::UninstallArgs {
+                    dry_run: true,
+                    remove_path: false,
+                    keep_data: true,
+                    yes: true,
+                };
+                let refused = crate::cli_uninstall::plan(&env, &loc, &args, None)
+                    .err()
+                    .expect("uninstall must refuse");
+                assert_eq!(refused.code, "uninstall_provisioned");
+                assert_eq!(refused.message, cannot_tell);
+
+                let listed = report(&loc, DataKind::HostConfig).await;
+                assert_eq!(listed.entries[0].protected.as_deref(), Some(&*cannot_tell));
+                assert!(
+                    listed.entries[0]
+                        .detail
+                        .as_deref()
+                        .unwrap()
+                        .starts_with("untrusted: ")
+                );
+                let purge = run_purge(&loc, DataKind::HostConfig, &selector(), true, false)
+                    .await
+                    .unwrap();
+                assert!(purge.removed.is_empty(), "{:?}", purge.removed);
+                assert!(
+                    fs::symlink_metadata(&file).is_ok(),
+                    "the host file stays: `ww sandbox remove` needs it"
+                );
+
+                // The listings that derive from the settings entry do not claim "no entry".
+                for kind in [DataKind::WindowsTree, DataKind::Attachments] {
+                    let listed = report(&loc, kind).await;
+                    let note = listed.note.clone().unwrap_or_default();
+                    assert!(
+                        note.starts_with("the settings entry cannot be used: untrusted: "),
+                        "{kind:?}: {note}"
+                    );
+                }
+                let tree = report(&loc, DataKind::WindowsTree).await;
+                let detail = tree.entries[0].detail.clone().unwrap();
+                assert!(
+                    detail.starts_with("the settings entry cannot be used: untrusted: "),
+                    "{detail}"
+                );
+                assert!(
+                    !detail.contains("no settings entry points here"),
+                    "{detail}"
+                );
+                mode(&anchor, 0o700);
+            }
+        }
+
+        /// A missing host file is still "no provisioning": nothing to refuse, nothing to note.
+        #[tokio::test]
+        async fn a_missing_host_file_still_means_no_provisioning() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            let (mut loc, _, _) = cargo_cache_fixture(&base);
+            let local = base.join("profile/AppData/Local");
+            let runtime = local.join("werkWorker/sandbox/runtime-old");
+            fs::create_dir_all(&runtime).unwrap();
+            fs::write(runtime.join("provisioning.json"), "{}").unwrap();
+            loc.packages = Some(local.join("Packages"));
+            fs::remove_file(loc.config_dir.clone().unwrap().join("native-sandbox.json")).unwrap();
+            assert_eq!(provisioning_exists(&loc), Ok(false));
+            let tree = report(&loc, DataKind::WindowsTree).await;
+            assert!(tree.note.is_none(), "{:?}", tree.note);
+            let detail = tree.entries[0].detail.clone().unwrap();
+            assert!(detail.contains("no settings entry points here"), "{detail}");
+        }
+
+        /// An untrusted access file is listed with the detail `untrusted: <reason>`.
+        #[tokio::test]
+        async fn an_untrusted_access_file_is_listed_as_untrusted() {
+            for way in &WAYS {
+                let dir = tempfile::tempdir().unwrap();
+                let base = fs::canonicalize(dir.path()).unwrap();
+                let anchor = base.join("cfg/werkworker");
+                let access = anchor.join("workspace-access");
+                fs::create_dir_all(&access).unwrap();
+                mode(&anchor, 0o700);
+                mode(&access, 0o700);
+                let file = access.join("v2-abc.json");
+                fs::write(&file, r#"{"workspace_identity":"w"}"#).unwrap();
+                mode(&file, 0o600);
+                let loc = Locations {
+                    config_dir: Some(anchor.clone()),
+                    ..Default::default()
+                };
+                let trusted = report(&loc, DataKind::Access).await;
+                let detail = trusted.entries[0].detail.clone().unwrap();
+                assert!(!detail.starts_with("untrusted"), "{detail}");
+                break_trust(way, &anchor, &file);
+                let listed = report(&loc, DataKind::Access).await;
+                assert_eq!(listed.items, 1);
+                let detail = listed.entries[0].detail.clone().unwrap();
+                assert!(detail.starts_with("untrusted: "), "{detail}");
+                assert!(!detail.contains("workspace not determinable"), "{detail}");
+                mode(&anchor, 0o700);
+            }
+        }
+
+        /// `ui.json` joins kind `config`: listed next to `config.json`, purged with
+        /// `--kind config --include-config`, and removed by a purge of every kind (what
+        /// `ww uninstall` runs).
+        #[tokio::test]
+        async fn ui_json_is_listed_and_purged_with_kind_config() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(dir.path()).unwrap();
+            let anchor = base.join("cfg/werkworker");
+            fs::create_dir_all(&anchor).unwrap();
+            fs::write(anchor.join("config.json"), "{}").unwrap();
+            fs::write(anchor.join("ui.json"), r#"{"layout":"cockpit"}"#).unwrap();
+            let loc = Locations {
+                config_dir: Some(anchor.clone()),
+                ..Default::default()
+            };
+            let listed = report(&loc, DataKind::Config).await;
+            let mut names: Vec<_> = listed
+                .entries
+                .iter()
+                .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["config.json", "ui.json"]);
+            // Settings are removed only on request.
+            let Err(refused) = run_purge(&loc, DataKind::Config, &selector(), false, false).await
+            else {
+                panic!("the purge of settings needs --include-config");
+            };
+            assert_eq!(refused.code, "data_include_config");
+            let dry = run_purge(&loc, DataKind::Config, &selector(), true, true)
+                .await
+                .unwrap();
+            assert_eq!(dry.entries.len(), 2);
+            assert!(anchor.join("ui.json").exists());
+            let real = run_purge(&loc, DataKind::Config, &selector(), true, false)
+                .await
+                .unwrap();
+            assert!(real.errors.is_empty(), "{:?}", real.errors);
+            assert!(!anchor.join("config.json").exists());
+            assert!(!anchor.join("ui.json").exists());
+            // The purge of every kind (`ww uninstall`) takes it too.
+            fs::create_dir_all(&anchor).unwrap();
+            fs::write(anchor.join("ui.json"), "{}").unwrap();
+            let all = run_purge(&loc, DataKind::All, &selector(), true, false)
+                .await
+                .unwrap();
+            assert!(all.errors.is_empty(), "{:?}", all.errors);
+            assert!(!anchor.join("ui.json").exists());
+        }
+    }
+
     #[tokio::test]
     async fn sandbox_cargo_cache_is_listed_and_purged_without_deprovisioning() {
         let dir = tempfile::tempdir().unwrap();
@@ -3891,6 +4466,39 @@ mod tests {
             );
         }
 
+        /// F-3: a list that cannot be inspected is listed with the reason (`cannot inspect <path>:
+        /// <error>`),
+        /// never skipped as "no list". Catches: a stat failure other than "not found" that is
+        /// read as "absent".
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_list_that_cannot_be_inspected_is_listed_with_the_reason() {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+            let fx = fx();
+            fx.add(&["github.com"]);
+            // No search permission on the folder: the list is there but cannot be inspected.
+            /// Puts the folder back to 0700 when the test ends, also when an assertion failed,
+            /// so the fixture can be removed.
+            struct Restore(std::path::PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+                }
+            }
+            let _restore = Restore(fx.folder.clone());
+            fs::set_permissions(&fx.folder, fs::Permissions::from_mode(0o000)).unwrap();
+            let report = fx.kind().await;
+            fs::set_permissions(&fx.folder, fs::Permissions::from_mode(0o700)).unwrap();
+            let list = by_name(&report, user_hosts::FILE_NAME);
+            assert_eq!(list.state, "untrusted");
+            let detail = list.detail.as_deref().unwrap();
+            assert!(detail.starts_with("cannot inspect "), "{detail}");
+        }
+
         #[tokio::test]
         async fn the_legacy_kind_and_the_stray_kind_never_list_them() {
             let fx = fx();
@@ -4529,12 +5137,9 @@ mod tests {
                 list.detail,
                 expected.1
             );
-            if cfg!(unix) {
-                assert_eq!(list.state, "present");
-            }
-            if cfg!(windows) {
-                assert_eq!(list.state, "untrusted");
-            }
+            // One rule on every platform (design D-H6): a link at the anchor makes the list
+            // untrusted. On Unix the folder of the list used to be followed ("present").
+            assert_eq!(list.state, "untrusted");
         }
 
         #[tokio::test]

@@ -50,6 +50,18 @@ both parents. Rebase merges and automatic merging are disabled. GitHub deletes
 merged source branches automatically; it offers an Update branch button when
 a PR needs the latest main.
 
+## Running the tests
+
+- Run `cargo test` with `XDG_STATE_HOME` set to an empty folder that only you can access
+  (mode 0700), and remove that folder when you are done. Afterwards it must hold no file.
+- Lib unit tests refuse the real sandbox review store: opening it ends the test process
+  with a message. Integration tests and the `ww` binary that `cargo test` builds rely on the
+  variable instead. CI sets it in every test step and fails when a test leaves a file in the
+  review store.
+- On macOS, test builds point `ww tmp` and `ww sandbox` at a private tree area through
+  `WW_TEST_TREE_TEMP_DIR`. Only builds with feature `test-support` read it, and the release
+  build scripts check that it is absent from the binaries.
+
 ## Releases
 
 Passing CI on main does not publish a release. Run the manual Release action

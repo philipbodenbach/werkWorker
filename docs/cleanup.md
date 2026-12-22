@@ -4,6 +4,45 @@ These host CLI commands work offline, without a model, session database, or an
 interactive terminal. They never run as agent tools. `ww` and `werk-worker` expose
 the same commands.
 
+## Folders and environment variables
+
+ww decides in one place where it keeps its files, with the XDG rule on every platform. A variable
+counts only when it is **set, non-empty and absolute**. An empty value counts as unset. A relative
+value is ignored (the XDG specification says so), and the next fallback applies. There is no `~`
+expansion. `HOME`, `USERPROFILE` and `WERK_WORKER_INSTALL_DIR` follow the same rule. A usable
+variable ends the search: a usable `XDG_CONFIG_HOME` never looks at `HOME`.
+
+| Folder | Windows | Linux and macOS |
+| --- | --- | --- |
+| config | `%APPDATA%` | `$XDG_CONFIG_HOME`, else `$HOME/.config` |
+| state | `%LOCALAPPDATA%` | `$XDG_STATE_HOME`, else `$HOME/.local/state` |
+| data | `$XDG_DATA_HOME`, else `$HOME/.local/share` | `$XDG_DATA_HOME`, else `$HOME/.local/share` |
+| cache | `$XDG_CACHE_HOME`, else `%USERPROFILE%\.cache` | `$XDG_CACHE_HOME`, else `$HOME/.cache` |
+| home | `%USERPROFILE%` | `$HOME` |
+| install | `WERK_WORKER_INSTALL_DIR`, else `%LOCALAPPDATA%\Programs\werkWorker\bin` | `WERK_WORKER_INSTALL_DIR`, else `$HOME/.local/bin` |
+
+Before, some places used a relative or empty value as given, against the current folder: the host
+configuration, the session store, the exporter key, the folders of bubblewrap and the browser, and
+the uninstall folder. All of them now use this rule, so a user never has two configuration folders.
+For an absolute value nothing changes.
+
+- `ww data list` prints one note per variable that is set but ignored, for example
+  `Note: XDG_CONFIG_HOME is relative and ignored; using /home/u/.config` (or `...; no folder is
+  available instead`). `ww data list --json` has `ignored_variables`, a list of `variable`, `value`
+  and `using` (`using` is `null` when no folder is available).
+- Commands that delete refuse to run while a variable they depend on is ignored. They fail with
+  `cleanup_path` and name the variable, because a silent fallback must never redirect a deletion,
+  for example to `~/.cache`. Set the variable to an absolute path, or unset it.
+  - `ww data purge`, also with `--dry-run`: any ignored variable of the stored-data folders.
+  - `ww uninstall`, also with `--dry-run`: an ignored `WERK_WORKER_INSTALL_DIR`, `HOME` or
+    `USERPROFILE`, and, without `--keep-data`, the stored-data variables too.
+  - `ww cache list` and `ww cache purge`: for backups `XDG_STATE_HOME` and `HOME` (Windows
+    `LOCALAPPDATA`); for shared caches `HOME` or `USERPROFILE` and `XDG_CACHE_HOME`. Build folders
+    depend on no variable.
+
+Protections are the other way round: what ww refuses to touch covers every spelling of these
+folders, so a relative value never lowers a protection.
+
 ## Temporary files
 
 ```sh
@@ -31,6 +70,21 @@ By default an entry and every descendant must have been unchanged for at least
 entries. Symlink roots, entries owned by other users on Unix, special files and
 unreadable trees are protected. Child symlinks are never followed. The temporary
 directory itself is retained.
+
+### The macOS job area
+
+On macOS every real run of the process-tree profile creates its job folders in
+`<per-user temp folder>/werk_tree` (the folder that macOS reports for your account, a `T`
+folder below `/var/folders`; it is not taken from `TMPDIR`). Each job gets `<id>` and `<id>.private`
+there (mode 0700). The folders of a job are removed when the job ends; a job that was killed leaves
+them behind as an orphan. The area `werk_tree` itself stays and is empty after the jobs, because
+concurrent runs create their folders inside it.
+
+`ww tmp list` and `ww tmp purge` list and remove the orphaned job folders inside the area (the usual
+age rule applies; a folder whose lock a live job holds is never listed). They do not remove the area
+itself. The empty folder `werk_tree` stays until macOS clears the per-user temp folder. While no ww
+run is active, you can remove it yourself with `rmdir` (it fails, and removes nothing, when the
+folder is not empty). Real runs of the profile, and tests that start real jobs, create it again.
 
 ## Build files, backups and shared caches
 
@@ -89,14 +143,14 @@ ww data purge --kind all --all --include-config
 | --- | --- | --- |
 | `store` | Session database `sessions.sqlite` with `-wal`, `-shm` and `sessions.owner.lock` (default under `%LOCALAPPDATA%\werk-worker` or `~/.local/state/werk-worker`, or `--store`). State `locked` means a host holds the owner lock. | `ww data purge --kind store` |
 | `artifacts` | Stored tool outputs in `artifacts` beside the store. They expire after 7 days but were only hidden, never deleted. State `expired` uses the expiry stored in the session; a file no session references expires 7 days after its last change. | `ww data purge --kind artifacts` (`--expired` for just the expired ones) |
-| `config` | `config.json`, the saved connection. | `ww data purge --kind config --include-config` |
+| `config` | `config.json`, the saved connection, and `ui.json`, the saved layout. | `ww data purge --kind config --include-config` |
 | `connections` | `connections/*.json`, the connection remembered per workspace. The workspace is shown when a saved session identifies it; state `orphaned` means that workspace no longer exists. | `ww data purge --kind connections` (`--orphaned`) |
 | `access` | `workspace-access/v2-*.json`, saved workspace permissions. State `orphaned` means the workspace is gone or the directory was replaced. | `ww data purge --kind access --include-config` (`--orphaned`) |
 | `network-grants` | Legacy: `workspace-access/net-v2-*.json`, the per-project host approvals of older versions (the detail says "names N hosts, not used": nothing reads them any more). State `orphaned` as for `access`. | `ww data purge --kind network-grants --all` (`--orphaned`; no `--include-config` needed) |
 | `network-hosts` | The user host list `network-hosts.json` (the hosts approved for every project with `ww sandbox net allow --global`), its lock file `network-hosts.lock` and the temporary files of its writes (`network-hosts.json.<32 hex>.tmp`) in `<config>/werkworker`. The list shows its state as `ww sandbox net list` reads it (loaded with N hosts, untrusted with the reason, invalid with a pointer to `ww sandbox net list`), the lock file as `orphaned` when no list exists, and each temporary file as `stray`; never host names. | The list: `ww data purge --kind network-hosts --all --include-config` (withdraws every global approval), or one host with `ww sandbox net revoke --global <host>`. Lock file without a list and temporary files: `ww data purge --kind network-hosts --orphaned` |
 | `stray` | `*.tmp` files left by a settings save that did not finish (the temporary files of the host list belong to `network-hosts`). Younger than 10 minutes they stay protected. `--kind stray` also searches the workspaces of stored sessions for `.werk-<uuid>.tmp` files, lists them, and removes them there when they are older than 10 minutes. | `ww data purge --kind stray` |
 | `tools` | Per-user browser runtime and bubblewrap under `$XDG_DATA_HOME` (or `~/.local/share`)`/werk-worker/tools`. They are reinstalled by the installation scripts. | `ww data purge --kind tools` |
-| `host-config` | `native-sandbox.json`, the saved sandbox host configuration. Protected while it still points at a Windows provisioning. | `ww sandbox remove`, or `ww data purge --kind host-config --include-config` |
+| `host-config` | `native-sandbox.json`, the saved sandbox host configuration. Protected while it still points at a Windows provisioning, and while it is present but untrusted, unreadable or invalid (ww cannot tell then whether a provisioning exists; the entry names the reason). | `ww sandbox remove`, or `ww data purge --kind host-config --include-config` |
 | `observe-key` | The metrics exporter key. | `ww observe key remove`, or `ww data purge --kind observe-key --include-config` |
 | `lpac-profiles` | Windows: AppContainer profile folders `werkWorker.v*` in `%LOCALAPPDATA%\Packages`, with the workspace when a saved session identifies it. Listed only. | `ww sandbox remove-workspace-profiles <workspace>` |
 | `windows-tree` | Windows process-tree provisioning read from `native-sandbox.json`: manifest, runtime root, workspace and size. Listed only. | `ww sandbox remove` |
@@ -119,16 +173,43 @@ ID exits with an error. `--kind all` covers every purgeable kind.
   holds the store owner lock: `Another host owns this store`. Close it first.
 - The database is always removed together with its `-wal` and `-shm` files and the
   owner lock, never alone.
+- `native-sandbox.json`, the `workspace-access` files and `network-hosts.json` are read through the
+  trusted reader. A file that fails the
+  [rule](security.md#trusted-files-in-the-configuration-folder), or that cannot be opened or
+  inspected (for example `EACCES` on the file or on a folder above it), is listed as
+  `untrusted: <reason>`. `unreadable: <reason>` is only for an I/O error while the content is read,
+  after the checks passed, and `invalid: <reason>` for a trusted file that is not a valid host
+  configuration. No purge target is taken from such a file. The cargo-cache purge says
+  `sandbox-cargo-cache: no cache folder is taken from <path>: <reason>` instead.
+- `config.json`, `ui.json`, `observe-api-key` and `connections/*.json` are listed as present; their
+  trust is checked when ww uses them. One that cannot be inspected at all (a folder without search
+  permission) is listed as `untrusted: <reason>` and protected, because the start and `ww uninstall`
+  refuse because of it: fix the permissions of the folder, then purge.
+- A regular file where a folder of the configuration path should be counts as "no file" on every
+  platform, so the start runs as if the file were missing. Remove or move that file if you want ww
+  to use the folder.
 - Settings (`config`, `access`, `host-config`, `observe-key`) and the user host list (`network-hosts`) are
   only removed with `--include-config`. `--kind all` without it removes the rest (including the legacy
   network grants, which need no `--include-config`) and reports what it kept; `--kind all --all
   --include-config` also withdraws every global network approval.
 - A removed kind also removes its folder when that folder is empty afterwards.
 
+`ww data list --kind stray` and `ww data purge --kind stray` also look for
+`.werk-<uuid>.tmp` staging files that an interrupted workspace write or `werk.fetch_output`
+download left in the workspaces of stored sessions (younger than 10 minutes: protected);
+`--dry-run` shows what a purge would remove. This search is opt-in: it runs only when the kind
+`stray` is requested explicitly. Plain `ww data list`, `ww data purge --kind all --all` and `ww uninstall`
+never enter a workspace and show only the settings-save `.tmp` files of the configuration
+folder. Finding them walks the workspace folders of the
+stored sessions (depth 12, no links, no `.git`, `node_modules`, `target`; at most 50,000 entries
+per workspace and 200,000 in total; reaching either limit makes the listing say it stopped). That can be slow on large
+trees, and on macOS reading a protected folder (Documents, Desktop, Downloads, removable
+volumes) can show a system permission prompt.
+
 ### Network approvals
 
 `ww sandbox net allow --global` writes the user host list `network-hosts.json` into
-`<config>/werkworker` (see [Network approvals](cli.md#network-approvals)). Everything it stores can be
+`<config>/werkworker` (see [Network approvals](sandbox-commands.md#network-approvals)). Everything it stores can be
 listed, checked with a dry run and deleted:
 
 - `ww data list --kind network-hosts` shows the list, its lock file and the temporary files of its writes.
@@ -289,8 +370,10 @@ only adds it when asked to). Without a terminal it needs `--yes`; `--dry-run` pr
 complete plan and changes nothing.
 
 - The install directory is `%LOCALAPPDATA%\Programs\werkWorker\bin` or
-  `WERK_WORKER_INSTALL_DIR` on Windows, `~/.local/bin` or `WERK_WORKER_INSTALL_DIR`
-  elsewhere. Only files named like the installed binaries are considered, and only when
+  `WERK_WORKER_INSTALL_DIR` on Windows, `$HOME/.local/bin` or `WERK_WORKER_INSTALL_DIR`
+  elsewhere. A relative or empty `WERK_WORKER_INSTALL_DIR` or `HOME` is not used, and a relative one
+  makes the command refuse with `cleanup_path` (see [Folders and environment
+  variables](#folders-and-environment-variables)). Only files named like the installed binaries are considered, and only when
   they are werkWorker binaries (symbolic links and unrelated programs are skipped and
   reported).
 - A running program cannot delete itself on Windows. The running `ww.exe` is deleted by
@@ -299,7 +382,13 @@ complete plan and changes nothing.
   folders; the command prints exactly what was scheduled.
 - A Windows process-tree provisioning that still exists blocks the uninstall: run
   `ww sandbox remove` first, because that needs the helper programs this command would
-  delete.
+  delete. So does a host file `native-sandbox.json` that is present but untrusted, unreadable or
+  invalid: ww cannot tell then whether a provisioning exists, and refuses with
+  `uninstall_provisioned`. The message names the reason; fix the file as it says, run
+  `ww sandbox remove` if a sandbox is set up, then run `ww uninstall` again.
+- `profiles/*.toml` in the configuration folder are not removed, because you write them yourself.
+  The folder `werkworker` stays while they exist. Writer temporary files (`*.tmp`) in it are
+  removed with the kind `stray`, except files younger than 10 minutes.
 - An active host (store owner lock) blocks the uninstall before anything is removed.
 - The data step removes the user host list too (it purges with `--include-config`), so every global
   network approval is withdrawn. The output names the real action for each entry (`Removed`, `Would
@@ -316,8 +405,8 @@ complete plan and changes nothing.
 ## Exporter key
 
 `ww observe key generate` stores the metrics exporter key as
-`%APPDATA%\werkworker\observe-api-key` (`ww observe key show-path` prints the
-location). `ww observe key remove` deletes it. The exporter keeps no other data:
+`<config root>/werkworker/observe-api-key` (`%APPDATA%\werkworker\observe-api-key` on
+Windows; `ww observe key show-path` prints the location). `ww observe key remove` deletes it. The exporter keeps no other data:
 telemetry stays in memory and is derived from the session stores on demand.
 
 ## Activity and reporting

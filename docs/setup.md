@@ -99,16 +99,27 @@ selection without reconnecting.
 
 | Platform | Global connection file |
 |---|---|
-| Linux/macOS | `$XDG_CONFIG_HOME/werkworker/config.json`, or `~/.config/werkworker/config.json` |
+| Linux/macOS | `$XDG_CONFIG_HOME/werkworker/config.json` (an absolute value only), or `$HOME/.config/werkworker/config.json` |
 | Windows | `%APPDATA%\werkworker\config.json` |
+
+A variable counts only when it is set, non-empty and absolute; see
+[Folders and environment variables](cleanup.md#folders-and-environment-variables).
 
 The global file is versioned JSON containing `version`, `werk` (the existing
 WerkConfig object), `secret_env`, `no_auth`, `profile` and `limits`. The wizard
 reloads it on the next launch. **Global connection** saves URL, model,
 capabilities, streaming, reasoning effort, profile, token budgets and authentication method.
 A named environment reference is saved; the variable's value is not.
-The file is written using a temporary file and replacement; Unix mode is 0600.
-Windows replacement removes the old file first and is not atomic.
+The file is written using a temporary file and an atomic replacement, on every
+platform; Unix mode is 0600 and Windows gets a protected access list. It is a
+trusted file: ww reads it only when the file and its folders pass the rule of
+[Trusted files](security.md#trusted-files-in-the-configuration-folder). A file that fails
+is not used, and the form shows the reason and the fix. If a folder is writable by group or
+others (for example after umask 002 with an older version), run
+`find '<config root>/werkworker' -type d -exec chmod go-w {} +` and check the files that the
+message lists; `ww sandbox setup` does the folder part on macOS and Linux but never changes a file.
+`ww uninstall` keeps `profiles/*.toml` in that folder, because you write them yourself, and
+therefore also keeps the folder `werkworker` while they exist.
 
 `limits.reserve_output_tokens` is the initial output allowance, including
 reasoning. Optional `limits.max_output_tokens` is the hard recovery ceiling:
@@ -209,11 +220,31 @@ choose **Allow once**, press Ctrl-Y or type **ja/yes**; **Deny**, Ctrl-N and
 **nein/no** reject the action. Ordinary agent questions do not change permissions.
 Hard-denied tools, path boundaries and the process sandbox remain enforced.
 
+### Bubblewrap (Linux)
+
 Process execution requires Bubblewrap. The CLI finds `/usr/bin/bwrap`, then a
 per-user installation at
 `$XDG_DATA_HOME/werk-worker/tools/bubblewrap/usr/bin/bwrap`
-(`~/.local/share` when unset). `--bubblewrap PATH` overrides detection.
+(`~/.local/share` when `XDG_DATA_HOME` is unset, empty or relative). `--bubblewrap PATH` overrides detection.
 The worker never substitutes an unrestricted host shell when the backend is absent.
+
+ww installs nothing here; you unpack Bubblewrap yourself. Before ww runs a launcher, whatever its
+source, it checks the launcher and its folders (see [Trusted files](security.md#the-bubblewrap-launcher-linux)):
+
+- The launcher and every folder from `<data home>/werk-worker` down to it (for a launcher
+  elsewhere, its own folder, for example `/usr/bin`) must be owned by you or root and must not be
+  writable by group or others. Folders above that point are not checked.
+- A launcher made under umask 002 has folders of mode 0775, and ww refuses it at the start with
+  `sandbox_unavailable` ("Bubblewrap launcher ... is not trusted"). Run the folder command once:
+  `find '<data home>/werk-worker' -type d -exec chmod go-w {} +` (for example
+  `find "$HOME/.local/share/werk-worker" -type d -exec chmod go-w {} +`).
+- If the launcher file itself is writable by group or others, or owned by another account, do not
+  just run `chmod`: another account may have replaced it. Install Bubblewrap again, then make sure the
+  file is not writable by group or others.
+- For a system launcher in a folder that others can write, ask the owner of the folder to remove
+  that write access. For a folder owned by another account, use a launcher in a folder that you or
+  root owns.
+- A launcher that is missing gives `Configured Bubblewrap launcher is unavailable; no host fallback`.
 
 ## Existing CLI paths
 

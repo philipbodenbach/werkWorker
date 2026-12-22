@@ -6,12 +6,7 @@ use std::path::PathBuf;
 pub(crate) fn runtime_path() -> Option<PathBuf> {
     let root = std::env::var_os("WERK_WORKER_BROWSER_RUNTIME")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-                .map(|p| p.join("werk-worker/tools/browser"))
-        })?;
+        .or_else(|| crate::user_dirs::data_home().join("werk-worker/tools/browser"))?;
     (root.join("python/playwright").is_dir() && root.join("browsers").is_dir()).then_some(root)
 }
 pub(crate) fn definition() -> ToolDefinition {

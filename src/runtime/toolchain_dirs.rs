@@ -128,7 +128,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 
 /// The home directory of the effective user from the account database (not the environment).
 #[cfg(unix)]
-fn account_home() -> Option<PathBuf> {
+pub(super) fn account_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut buffer = vec![0u8; 16 * 1024];
     // SAFETY: an all-zero passwd is a valid out-parameter; getpwuid_r fills it and the buffer.
@@ -157,6 +157,32 @@ fn account_home() -> Option<PathBuf> {
 #[cfg(not(unix))]
 fn account_home() -> Option<PathBuf> {
     None
+}
+
+/// The canonical home directories no toolchain folder may equal: `$HOME` and the account
+/// database home (they differ when `$HOME` is unset or points elsewhere). A home that cannot be
+/// resolved is left out, because no existing toolchain can equal it. The Linux process-tree
+/// profile uses it (macOS validates through [`validate`]).
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(super) fn home_dirs(
+    env_home: Option<std::ffi::OsString>,
+    account: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    for candidate in [env_home.map(PathBuf::from), account].into_iter().flatten() {
+        if let Ok(real) = std::fs::canonicalize(candidate)
+            && !homes.contains(&real)
+        {
+            homes.push(real);
+        }
+    }
+    homes
+}
+
+/// [`home_dirs`] for this process: the environment and the account database.
+#[cfg(target_os = "linux")]
+pub(super) fn current_home_dirs() -> Vec<PathBuf> {
+    home_dirs(std::env::var_os("HOME"), account_home())
 }
 
 /// Validate `dirs` against the production policy; the home directories come from `$HOME` and
@@ -326,6 +352,39 @@ mod tests {
             root,
             home,
         }
+    }
+
+    /// The homes a Linux toolchain may not equal are `$HOME` and the account database home, each
+    /// canonical: one of them alone is enough, and `$HOME` that is unset, empty or missing does
+    /// not hide the other.
+    #[cfg(unix)]
+    #[test]
+    fn home_dirs_hold_the_account_home_even_without_home() {
+        let t = tree();
+        let account = t.home.clone();
+        let elsewhere = t.root.join("opt/brew");
+        let os = |p: &Path| Some(p.as_os_str().to_owned());
+        assert_eq!(
+            home_dirs(None, Some(account.clone())),
+            vec![account.clone()]
+        );
+        assert_eq!(
+            home_dirs(os(Path::new("")), Some(account.clone())),
+            vec![account.clone()]
+        );
+        assert_eq!(
+            home_dirs(os(&t.root.join("missing")), Some(account.clone())),
+            vec![account.clone()]
+        );
+        assert_eq!(
+            home_dirs(os(&elsewhere), Some(account.clone())),
+            vec![elsewhere.clone(), account.clone()]
+        );
+        // The same folder twice (a link to it, for example) is listed once.
+        let link = t.root.join("home-link");
+        std::os::unix::fs::symlink(&account, &link).unwrap();
+        assert_eq!(home_dirs(os(&link), Some(account.clone())), vec![account]);
+        assert!(home_dirs(None, None).is_empty());
     }
 
     /// The roots of the fake machine: its `opt` stands in for `/opt`.

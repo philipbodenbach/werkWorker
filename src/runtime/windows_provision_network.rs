@@ -121,9 +121,12 @@ const CA_MISSING: &str = "sandbox_network_ca_missing";
 const NET_UNAVAILABLE: &str = "network_unavailable";
 
 /// Tags a launch problem with the CA copy, so that the failure rule reports it with its own
-/// code on every platform.
-fn ca_problem(error: WorkerError) -> WorkerError {
-    WorkerError::new(CA_MISSING, error.message)
+/// code on every platform. The error is built by the failure rule (the code of the CA problem
+/// is built in `net_failure` only); the text of the lower error is not kept.
+fn ca_problem(_error: WorkerError) -> WorkerError {
+    crate::runtime::net_failure::ca_missing(crate::runtime::net_failure::Detail::Fixed(
+        "the copy of the CA bundle made at setup failed its launch check",
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

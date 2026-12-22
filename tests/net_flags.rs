@@ -22,7 +22,7 @@ impl Fx {
         let fx = Self {
             root: tempfile::tempdir().unwrap(),
         };
-        for name in ["home", "config", "state", "work"] {
+        for name in ["home", "config", "state", "work", "tree"] {
             std::fs::create_dir_all(fx.p(name)).unwrap();
         }
         fx
@@ -49,6 +49,9 @@ impl Fx {
             ("XDG_CONFIG_HOME", "config"),
             ("XDG_STATE_HOME", "state"),
             ("LOCALAPPDATA", "state"),
+            // macOS: the tree-orphan area of `ww tmp` and `ww sandbox` is private too (the seam
+            // exists in test builds only).
+            ("WW_TEST_TREE_TEMP_DIR", "tree"),
         ] {
             command.env(variable, self.p(name));
         }

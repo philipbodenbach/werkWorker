@@ -56,7 +56,7 @@ it reaches the network only through a per-run host proxy. It is selected with
 Approved hosts are one model on macOS, Linux and Windows, on every filesystem: the user host list
 (`ww sandbox net allow --global`), the hosts of one process (`--net-allow`, `--net-preset`, `--grants`)
 and the switch `--net-off`, merged for each tool call. Commands, data and codes are in the
-[CLI reference](cli.md#network-approvals), the guarantees in [Network approvals](security.md#network-approvals)
+[sandbox commands](sandbox-commands.md#network-approvals), the guarantees in [Network approvals](security.md#network-approvals)
 and the decisions in [Network approvals: design](network-approvals-design.md). One failure rule applies
 everywhere: when approved hosts exist and the sandbox cannot serve them, the process start fails before the
 program starts with `network_unavailable` or `sandbox_network_ca_missing`; there is no offline fallback.

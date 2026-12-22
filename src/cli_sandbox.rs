@@ -685,6 +685,7 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
     // read the list) and for a session that reads it. A process that uses no hosts (`--net-off`,
     // a `--grants` deny) has nothing to fix.
     let capability = &report["capabilities"]["network_proxy"];
+    let mut network_cause: Option<String> = None;
     let listed_hosts = match (&ctx.net_hosts, ctx.list_use) {
         (
             Some(crate::cli_sandbox_net::HostListView {
@@ -699,6 +700,12 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
         && (ctx.session_hosts > 0 || listed_hosts > 0)
         && let Some((code, detail)) = error_of(capability)
     {
+        // The error text is fixed (it can reach the model); the stored cause is shown only
+        // here, to the user at the terminal.
+        network_cause = capability["cause"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
         problems.push(Problem {
             area: "Network support",
             code,
@@ -897,6 +904,13 @@ pub fn render_doctor(report: &Value, ctx: &DoctorContext, verbose: bool) -> Stri
                 out.push_str(&format!("    {note}\n"));
             }
             out.push_str(&format!("    Next step: {}\n", guide.next_step));
+            // The stored cause of an unavailable network option (local only; the error text of
+            // the failure rule is fixed because it can reach the model).
+            if problem.area == "Network support"
+                && let Some(cause) = &network_cause
+            {
+                out.push_str(&format!("    Cause: {cause}\n"));
+            }
             if is_user_mismatch(&problem.detail) {
                 out.push_str(&format!("    {USER_MISMATCH_HELP}\n"));
             }
@@ -2535,6 +2549,28 @@ Use --verbose for identifiers or --json for the full report.
             "error": {"code": "network_unavailable", "message": "The approved network could not be set up for this run; the program did not start: this sandbox cannot serve approved hosts. Use --net-off."}
         });
         report
+    }
+
+    /// The stored cause is shown by the text form, after the fixed error text, and only when the
+    /// report carries it (pure: runs on every platform).
+    #[test]
+    fn the_doctor_text_appends_the_stored_cause() {
+        let ctx = DoctorContext {
+            session_hosts: 2,
+            ..Default::default()
+        };
+        let mut report = without_support();
+        let plain = render_doctor(&report, &ctx, false);
+        assert!(!plain.contains("Cause:"), "{plain}");
+        report["capabilities"]["network_proxy"]["cause"] =
+            json!("The permit filters changed since setup");
+        let text = render_doctor(&report, &ctx, false);
+        assert!(
+            text.contains("\n    Cause: The permit filters changed since setup\n"),
+            "{text}"
+        );
+        // The fixed text of the error is still the only text of the problem itself.
+        assert!(text.contains("Network support: "), "{text}");
     }
 
     #[test]

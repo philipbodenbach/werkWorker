@@ -2734,19 +2734,33 @@ struct CliEnv {
     home: tempfile::TempDir,
     xdg: tempfile::TempDir,
     toolchain: PathBuf,
+    /// A private base folder of the tree area (`WW_TEST_TREE_TEMP_DIR`). `None`: the command
+    /// sees the real area, which only the tests that plant orphans there on purpose want.
+    tree: Option<tempfile::TempDir>,
 }
 
 impl CliEnv {
+    /// Sees the user's real tree area: for the tests that exercise it deliberately.
     fn new(pre: &Prerequisites) -> Self {
         Self {
             home: tempfile::tempdir().unwrap(),
             xdg: tempfile::tempdir().unwrap(),
             toolchain: pre.toolchain.clone(),
+            tree: None,
+        }
+    }
+
+    /// Sees an empty private tree area, so `ww sandbox remove` cannot touch real orphans.
+    fn new_private_tree(pre: &Prerequisites) -> Self {
+        Self {
+            tree: Some(tempfile::tempdir().unwrap()),
+            ..Self::new(pre)
         }
     }
 
     fn ww(&self, args: &[&str]) -> (i32, String) {
-        let out = Command::new(WW)
+        let mut command = Command::new(WW);
+        command
             .args(args)
             .arg("--plain")
             .env_clear()
@@ -2755,9 +2769,11 @@ impl CliEnv {
             .env("XDG_CONFIG_HOME", self.xdg.path())
             .env("NO_COLOR", "1")
             .current_dir(self.home.path())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+            .stdin(Stdio::null());
+        if let Some(tree) = &self.tree {
+            command.env("WW_TEST_TREE_TEMP_DIR", tree.path());
+        }
+        let out = command.output().unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -3387,18 +3403,8 @@ async fn sandbox_setup_and_remove_leave_no_file_or_folder_behind() {
         return;
     };
     let _guard = SERIAL.lock().await;
-    let foreign = werk_worker::runtime::list_macos_tree_orphans().unwrap();
-    if !foreign.is_empty() {
-        assert!(
-            !required(),
-            "orphaned job directories of this user exist (run `ww sandbox remove`): {foreign:?}"
-        );
-        eprintln!(
-            "NOTE: foreign orphans exist; `ww sandbox remove` would delete them, so the test is skipped"
-        );
-        return;
-    }
-    let cli = CliEnv::new(&pre);
+    // The command sees a private tree area, so real orphans of this user are never touched.
+    let cli = CliEnv::new_private_tree(&pre);
     let toolchain = cli.toolchain.to_str().unwrap().to_owned();
     let developer = pre.developer_dir.to_str().unwrap().to_owned();
     // The spawned `ww` uses the production allowlist (no test hook crosses a process), so the

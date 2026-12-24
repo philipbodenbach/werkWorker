@@ -112,6 +112,7 @@ impl Message {
     pub fn tool(call_id: &str, result: &ToolResult) -> Self {
         let mut text_result = result.clone();
         text_result.images.clear();
+        text_result.ww_receipt = None;
         Self {
             role: Role::Tool,
             content: serde_json::to_string(&text_result).expect("tool result"),
@@ -278,6 +279,47 @@ pub struct ToolResult {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::attachments::ImageAttachment>,
+    /// Host-written, content-free link to the native job and outputs this result made known.
+    /// It lives beside `data` (never inside it), so a server cannot forge it and truncating
+    /// `data` cannot drop it. It is not part of the model-visible tool message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ww_receipt: Option<WwReceipt>,
+}
+/// What a native (Werk Protocol) result made known: the job and the output ids, bound to the
+/// origin and the credential name that obtained them. Holds no content and no secret.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WwReceipt {
+    pub origin: String,
+    /// The non-secret name of the credential (secret environment name or settings entry id);
+    /// `None` for an unauthenticated connection. Never a hash of the key.
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub output_ids: Vec<String>,
+}
+/// A job or output reference as the tools see it: derived from a [`WwReceipt`], or, for a
+/// result stored before receipts existed (`legacy`), from the origin the call was prepared for.
+/// A legacy reference names jobs only, never outputs, and carries no credential binding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeRef {
+    pub origin: String,
+    pub credential_ref: Option<String>,
+    pub legacy: bool,
+    pub job_id: Option<String>,
+    pub output_ids: Vec<String>,
+}
+impl From<&WwReceipt> for NativeRef {
+    fn from(receipt: &WwReceipt) -> Self {
+        Self {
+            origin: receipt.origin.clone(),
+            credential_ref: receipt.credential_ref.clone(),
+            legacy: false,
+            job_id: receipt.job_id.clone(),
+            output_ids: receipt.output_ids.clone(),
+        }
+    }
 }
 impl ToolResult {
     pub fn ok(data: Value) -> Self {
@@ -288,6 +330,7 @@ impl ToolResult {
             artifacts: vec![],
             truncated: false,
             images: vec![],
+            ww_receipt: None,
         }
     }
     pub fn error(status: Outcome, code: &str) -> Self {
@@ -298,6 +341,7 @@ impl ToolResult {
             artifacts: vec![],
             truncated: false,
             images: vec![],
+            ww_receipt: None,
         }
     }
 }

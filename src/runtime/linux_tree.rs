@@ -11,24 +11,30 @@
 //! instruction. The payload is started as `/bin/sh /opt/ww-gate <argv...>`, where the gate
 //! script is read by bubblewrap from a pipe (`--ro-bind-data`): the script stays empty (and
 //! the payload never runs) until the host has found the scope, checked its limits and written
-//! `exec "$@"` to the pipe. A scope that systemd did not create, or created with other
+//! `unset PWD; exec "$@"` to the pipe. A scope that systemd did not create, or created with other
 //! limits, never runs the payload; neither does a host that dies first.
 //! All cgroup management happens here in the host, outside the sandbox.
-use super::linux_net_env::{self, CA_BUNDLE, CA_DIR};
+use super::linux_net_env::{self, CA_DIR};
 use super::linux_netns::{self, PROXY_PORT};
 use super::*;
 use crate::net_proxy::{self, Allowlist, ProxyConfig, ProxyHandle, SystemResolver};
+use crate::trusted_file::trusted_entry;
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 
 pub(super) const BACKEND: &str = "bubblewrap-tree";
 /// Bump when the launch contract of this profile changes.
-const PROFILE_VERSION: u32 = 2;
+const PROFILE_VERSION: u32 = 4;
 /// The start gate: bubblewrap reads this script from the gate pipe (`--ro-bind-data`) and the
 /// payload is started as `/bin/sh /opt/ww-gate <argv...>`. Until the host writes it the script
 /// is empty, the shell exits and the payload never runs, whatever happens to the host.
-pub(super) const GATE_SCRIPT: &[u8] = b"exec \"$@\"\n";
+///
+/// `unset PWD` keeps the environment exactly as documented: dash (Ubuntu's `/bin/sh`) exports
+/// `PWD` even when it starts with an empty environment, and the descriptor does not list it.
+pub(super) const GATE_SCRIPT: &[u8] = b"unset PWD; exec \"$@\"\n";
+// One atomic pipe write (POSIX PIPE_BUF is at least 512 bytes).
+const _: () = assert!(GATE_SCRIPT.len() <= 512);
 pub(super) const GATE_PATH: &str = "/opt/ww-gate";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
@@ -37,7 +43,7 @@ pub(super) const TREE_PATH: &str = "/opt/toolchain/bin:/usr/bin:/bin";
 /// Fixed description of every job scope: no argv, no environment, no host names.
 const SCOPE_DESCRIPTION: &str = "werkWorker job";
 const RESOURCE_SCOPE: &str = "per-job cgroup v2 (pids.max, memory.max, no swap) in a systemd user scope; per-process rlimits";
-const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 /// Largest toolchain executable that is hashed into the descriptor.
@@ -65,12 +71,6 @@ fn toolchain_error(detail: impl std::fmt::Display) -> WorkerError {
 fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
-}
-
-/// An entry the profile may rely on: owned by this user or root and not writable by group
-/// or others.
-fn trusted_entry(owner: u32, mode: u32, euid: u32) -> bool {
-    (owner == euid || owner == 0) && mode & 0o022 == 0
 }
 
 /// Facts about the systemd user session that the launch and the doctor share.
@@ -193,12 +193,13 @@ fn user_manager_cgroup(uid: u32) -> PathBuf {
 
 /// Validate the configured toolchain directory and return its canonical path.
 ///
-/// `home` is the invoking user's home directory (never an acceptable toolchain);
+/// `homes` are the canonical home directories of the invoking user (`$HOME` and the account
+/// database entry, see `toolchain_dirs::current_home_dirs`); none is an acceptable toolchain.
 /// `workspace` is the workspace of the run, if any. Everything fails closed.
 pub(super) fn validate_toolchain(
     configured: &Path,
     workspace: Option<&Path>,
-    home: Option<&Path>,
+    homes: &[PathBuf],
     euid: u32,
 ) -> Result<PathBuf> {
     if !configured.is_absolute() {
@@ -209,7 +210,7 @@ pub(super) fn validate_toolchain(
     if FORBIDDEN_TOOLCHAINS
         .iter()
         .any(|path| root == Path::new(path))
-        || home.is_some_and(|home| root == home)
+        || homes.contains(&root)
     {
         return Err(toolchain_error(format!(
             "{} is too broad to be a toolchain",
@@ -261,16 +262,19 @@ pub(super) fn validate_toolchain(
 /// Validate a toolchain directory for `ww sandbox setup` and `status` (no workspace known
 /// yet; every launch validates again against its workspace). Returns the canonical path.
 pub fn check_toolchain(dir: &Path) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
-    validate_toolchain(dir, None, home.as_deref(), euid())
+    validate_toolchain(
+        dir,
+        None,
+        &super::toolchain_dirs::current_home_dirs(),
+        euid(),
+    )
 }
 
 fn current_toolchain(config: &LinuxProcessTreeConfig, workspace: &Workspace) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
     validate_toolchain(
         &config.toolchain,
         Some(&workspace.path),
-        home.as_deref(),
+        &super::toolchain_dirs::current_home_dirs(),
         euid(),
     )
 }
@@ -382,12 +386,15 @@ pub(super) async fn description(
     let workspace_path = workspace.path.clone();
     let launcher = launcher.to_owned();
     let hosts = sandbox.native.net_allowlist.len();
-    let cargo = linux_net_env::cargo_online(&sandbox.native.net_allowlist);
+    let cargo = crate::net_proxy::cargo_online(&sandbox.native.net_allowlist);
     tokio::task::spawn_blocking(move || {
         let session = Session::check(&config)?;
-        let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
-        let toolchain =
-            validate_toolchain(&config.toolchain, Some(&workspace_path), home.as_deref(), euid())?;
+        let toolchain = validate_toolchain(
+            &config.toolchain,
+            Some(&workspace_path),
+            &super::toolchain_dirs::current_home_dirs(),
+            euid(),
+        )?;
         let mut description = json!({
             "backend":BACKEND, "version":PROFILE_VERSION,
             "launcher":launcher, "launcher_sha256":launcher_sha256,
@@ -406,15 +413,36 @@ pub(super) async fn description(
             "host_exit_cleanup":true, "inode_bound_workspace":true,
             "seccomp":super::linux_seccomp::descriptor(),
             "start_gate":{"kind":"sh-script", "sha256":hash(GATE_SCRIPT)},
-            "resource_scope":RESOURCE_SCOPE
+            "resource_scope":RESOURCE_SCOPE,
+            "protected_paths":crate::protected_paths::POLICY_VERSION
         });
+        // A CA problem keeps the descriptor of the offline run (D7-5): such a run never starts,
+        // the failure rule refuses it before approval and again in `prepare`.
+        let network = offers_network(hosts, &linux_net_env::ca_readiness());
+        // Every variable the payload gets (design 13.5 M7): these entries, the payload
+        // environment, and for a network run the proxy set named under `network_proxy`.
+        let mut environment: Vec<String> = vec![
+            format!("PATH={TREE_PATH}"),
+            "HOME=/tmp".to_owned(),
+            "LANG=C.UTF-8".to_owned(),
+            "CARGO_HOME=/tmp/cargo-home".to_owned(),
+        ];
+        if !(network && cargo) {
+            environment.push("CARGO_NET_OFFLINE=true".to_owned());
+        }
+        environment.extend(super::payload_env::descriptor_entries());
+        description["environment"] = json!(environment);
         // Only a run that really gets the proxy says so; a host without a trusted CA bundle
-        // offers no network and describes itself as before.
-        if offers_network(hosts, &linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE))) {
+        // describes itself as before (its run with hosts fails, see `prepare`).
+        if network {
             description["network_proxy"] = json!({
                 "hosts":hosts,
                 "listener":"host-owned loopback in the job network namespace",
-                "cargo":cargo
+                "cargo":cargo,
+                "environment":linux_net_env::build("<token>", PROXY_PORT, cargo)
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
             });
             description["runtime_resources"]
                 .as_array_mut()
@@ -490,6 +518,14 @@ fn extra_bwrap_args(toolchain: &Path, gate: RawFd, info: RawFd, network: bool) -
     args
 }
 
+/// Writes [`GATE_SCRIPT`] to the write end of a start gate, completely, and closes it (EOF ends
+/// bubblewrap's read of the script). Shared by both Linux profiles. Closing the gate without
+/// calling this leaves the script empty: the payload never runs.
+pub(super) fn write_gate(gate: OwnedFd) -> std::io::Result<()> {
+    use std::io::Write;
+    File::from(gate).write_all(GATE_SCRIPT)
+}
+
 /// Move a descriptor out of the stdio range so no redirection can collide with it.
 pub(super) fn raised(fd: OwnedFd) -> std::io::Result<OwnedFd> {
     // SAFETY: duplicates a descriptor this function owns; the result is wrapped at once.
@@ -502,7 +538,7 @@ pub(super) fn raised(fd: OwnedFd) -> std::io::Result<OwnedFd> {
 }
 
 /// Gate pipe: (read end for bubblewrap, write end for the host).
-fn gate_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+pub(super) fn gate_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: `fds` has room for the two descriptors pipe2 writes.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -514,7 +550,7 @@ fn gate_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 }
 
 /// Info pipe: (read end for the host, write end for bubblewrap). The read end never blocks.
-fn info_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+pub(super) fn info_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: `fds` has room for the two descriptors pipe2 writes.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -568,13 +604,11 @@ fn offers_network(hosts: usize, ca: &Result<()>) -> bool {
 }
 
 /// A network failure that keeps the payload from running at all.
-fn network_unavailable(detail: impl std::fmt::Display) -> WorkerError {
-    WorkerError::new(
-        "network_unavailable",
-        format!(
-            "The approved network could not be set up for this run; the program did not start: {detail}"
-        ),
-    )
+fn network_unavailable(
+    reason: super::net_failure::Reason,
+    detail: super::net_failure::Detail,
+) -> WorkerError {
+    super::net_failure::unavailable(reason, detail)
 }
 
 /// Everything a launch needs before the process exists.
@@ -589,13 +623,22 @@ pub(super) struct TreePlan {
     gate_write: Option<OwnedFd>,
     info_read: Option<OwnedFd>,
     info_write: Option<OwnedFd>,
-    /// The proxy variables as bubblewrap `--args` (a sealed memfd): they never appear in a
-    /// command line. Closed in the host right after the spawn.
-    args: Option<OwnedFd>,
+    /// The proxy variables as bubblewrap `--args` bytes: they never appear in a command line;
+    /// the launch puts them, after the protection mounts, into one sealed memfd. Cleared in
+    /// the host right after the spawn.
+    net_args: Vec<u8>,
     network: Option<TreeNetwork>,
     allowlist: Allowlist,
-    /// Plain-text reason when approved hosts exist but this run is offline anyway.
-    net_unavailable: Option<String>,
+    /// The job scope once the launcher was seen in it: what an unconfirmed cleanup has to wait
+    /// for (design 15.3).
+    scope_dir: Option<PathBuf>,
+}
+
+impl TreePlan {
+    /// The proxy token of a network run, for output redaction.
+    pub(super) fn token(&self) -> Option<&str> {
+        self.network.as_ref().map(|network| network.token.as_str())
+    }
 }
 
 /// Check the session and the toolchain and prepare the launch of one job.
@@ -605,37 +648,32 @@ pub(super) fn prepare(sandbox: &Sandbox, workspace: &Workspace) -> Result<TreePl
         .linux_process_tree
         .as_ref()
         .ok_or_else(|| unavailable("The Linux process-tree profile is not selected"))?;
+    let allowlist = sandbox.native.net_allowlist.clone();
+    let hosts = allowlist.len();
+    // Approved hosts whose CA bundle cannot be trusted fail here: `sandbox_network_ca_missing`,
+    // before the review guard began and before anything exists, not even a pipe (design 3.8).
+    // It is the first check, so the outcome does not depend on the systemd session of the host.
+    if hosts > 0 {
+        linux_net_env::ca_readiness()?;
+    }
     require_seccomp()?;
     let session = Session::check(config)?;
     let toolchain = current_toolchain(config, workspace)?;
     let (read, write) = gate_pipe().map_err(|_| unavailable("Cannot create the start gate"))?;
     let (info_read, info_write) =
         info_pipe().map_err(|_| unavailable("Cannot create the sandbox report pipe"))?;
-    let allowlist = sandbox.native.net_allowlist.clone();
-    let hosts = allowlist.len();
-    let ca = linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE));
-    let mut args = None;
-    let (network, net_unavailable) = if offers_network(hosts, &ca) {
+    let mut net_args = Vec::new();
+    let network = if hosts > 0 {
         let network = TreeNetwork {
             token: net_proxy::server::generate_token(),
             hosts,
-            cargo: linux_net_env::cargo_online(&allowlist),
+            cargo: crate::net_proxy::cargo_online(&allowlist),
         };
         let env = linux_net_env::build(&network.token, PROXY_PORT, network.cargo);
-        args = Some(
-            super::linux_seccomp::sealed_bytes_memfd(
-                c"ww-net-env",
-                &linux_net_env::setenv_args(&env),
-            )
-            .map_err(|_| unavailable("Cannot create the network environment"))?,
-        );
-        (Some(network), None)
+        net_args = linux_net_env::setenv_args(&env);
+        Some(network)
     } else {
-        let note = match (hosts, ca) {
-            (0, _) | (_, Ok(())) => None,
-            (_, Err(error)) => Some(format!("{}; the job runs without network", error.message)),
-        };
-        (None, note)
+        None
     };
     Ok(TreePlan {
         unit: format!("ww-job-{}", uuid::Uuid::new_v4().simple()),
@@ -648,10 +686,10 @@ pub(super) fn prepare(sandbox: &Sandbox, workspace: &Workspace) -> Result<TreePl
         gate_write: Some(write),
         info_read: Some(info_read),
         info_write: Some(info_write),
-        args,
+        net_args,
         network,
         allowlist,
-        net_unavailable,
+        scope_dir: None,
     })
 }
 
@@ -686,23 +724,13 @@ impl TreePlan {
     pub(super) fn info_fd(&self) -> Option<RawFd> {
         self.info_write.as_ref().map(AsRawFd::as_raw_fd)
     }
-    /// Descriptor number of the memfd with the proxy variables (network runs only).
-    pub(super) fn args_fd(&self) -> Option<RawFd> {
-        self.args.as_ref().map(AsRawFd::as_raw_fd)
+    /// The proxy variables of a network run as bubblewrap `--args` bytes (empty offline).
+    pub(super) fn net_args(&self) -> &[u8] {
+        &self.net_args
     }
     /// Cargo stays offline unless the run was explicitly offered Cargo access.
     pub(super) fn cargo_offline(&self) -> bool {
         self.network.as_ref().is_none_or(|n| !n.cargo)
-    }
-    /// What the receipt says about a run that has approved hosts but no network (no CA bundle).
-    pub(super) fn offline_observation(&self) -> Option<NetworkObservation> {
-        self.net_unavailable
-            .as_ref()
-            .map(|reason| NetworkObservation {
-                hosts_approved: self.allowlist.len() as u64,
-                unavailable: Some(reason.clone()),
-                ..Default::default()
-            })
     }
     /// Descriptor number of the gate's read end, inherited by bubblewrap.
     pub(super) fn gate_fd(&self) -> Option<RawFd> {
@@ -713,11 +741,14 @@ impl TreePlan {
     pub(super) fn close_child_ends(&mut self) {
         self.gate_read = None;
         self.info_write = None;
-        self.args = None;
+        self.net_args.clear();
     }
 
     /// Wait for systemd to put the child into its job scope, verify the scope and open the
-    /// gate. On any failure the payload never ran: the child is killed and reaped.
+    /// gate. On any failure the payload never ran: the child is killed and reaped. The
+    /// launch itself admits in two steps (the init is recorded between them); the tests of
+    /// the admission use this whole one.
+    #[cfg(test)]
     pub(super) async fn admit(
         &mut self,
         child: &mut tokio::process::Child,
@@ -725,6 +756,22 @@ impl TreePlan {
         cancel: &CancellationToken,
         stderr: &mut tokio::process::ChildStderr,
     ) -> Result<TreeScope> {
+        let (mut scope, _init) = self.admit_gated(child, limits, cancel, stderr).await?;
+        open_gate(&mut scope, child).await?;
+        Ok(scope)
+    }
+
+    /// Everything of [`TreePlan::admit`] except the opening of the gate: the scope is
+    /// verified, the sandbox's pid is checked to live in it (this is the namespace init, which
+    /// the caller records before it opens the gate) and the network is ready. The payload has
+    /// not run.
+    pub(super) async fn admit_gated(
+        &mut self,
+        child: &mut tokio::process::Child,
+        limits: &ProcessLimits,
+        cancel: &CancellationToken,
+        stderr: &mut tokio::process::ChildStderr,
+    ) -> Result<(TreeScope, u32)> {
         let Some(pid) = child.id() else {
             return Err(unavailable("systemd did not create the job scope"));
         };
@@ -765,6 +812,7 @@ impl TreePlan {
                 let known = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
                     .ok()
                     .and_then(|text| parse_scope_path(&text, self.uid, &self.unit).ok().flatten());
+                self.scope_dir.clone_from(&known);
                 reap(child, known.as_deref()).await;
                 if let Some(dir) = known {
                     let scope = TreeScope {
@@ -778,6 +826,7 @@ impl TreePlan {
                 return Err(error);
             }
         };
+        self.scope_dir = Some(dir.clone());
         let mut scope = TreeScope {
             dir,
             samples: std::sync::Mutex::new(Samples::default()),
@@ -794,19 +843,21 @@ impl TreePlan {
         scope.gate = self.gate_write.take();
         // From here on the scope exists and the gate is shut. Every failure kills the scope,
         // confirms it empty and drops it with the gate still unwritten: the payload never ran.
-        if let Err(error) = self.open_network(&mut scope, child, cancel, deadline).await {
-            reap(child, Some(&scope.dir)).await;
-            // A scope that cannot be confirmed empty is the more serious failure.
-            scope.teardown().await?;
-            return Err(error);
-        }
-        if scope.release().is_err() {
-            reap(child, Some(&scope.dir)).await;
-            scope.teardown().await?;
-            return Err(unavailable("Cannot open the start gate"));
-        }
-        scope.sample();
-        Ok(scope)
+        let init = match self.open_network(&mut scope, child, cancel, deadline).await {
+            Ok(pid) => pid,
+            Err(error) => {
+                reap(child, Some(&scope.dir)).await;
+                // A scope that cannot be confirmed empty is the more serious failure.
+                scope.teardown().await?;
+                return Err(error);
+            }
+        };
+        Ok((scope, init))
+    }
+
+    /// The job scope of the last admission, once the launcher was seen in it.
+    pub(super) fn scope_dir(&self) -> Option<&Path> {
+        self.scope_dir.as_deref()
     }
 
     /// Everything between the verified scope and the open gate: the sandbox's pid (checked to
@@ -818,11 +869,15 @@ impl TreePlan {
         child: &mut tokio::process::Child,
         cancel: &CancellationToken,
         deadline: tokio::time::Instant,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         let network = self.network.is_some();
         let fail = |error: WorkerError| {
             if network && error.code == "sandbox_unavailable" {
-                network_unavailable(error.message)
+                // The text of the lower error is not passed on: it can name host paths.
+                network_unavailable(
+                    super::net_failure::Reason::Listener,
+                    super::net_failure::Detail::Fixed("the sandbox process could not be admitted"),
+                )
             } else {
                 error
             }
@@ -850,13 +905,18 @@ impl TreePlan {
             )));
         }
         let Some(net) = &self.network else {
-            return Ok(());
+            return Ok(pid);
         };
         let listener = tokio::task::spawn_blocking(move || {
             linux_netns::listen_in(pid, PROXY_PORT, Duration::from_secs(3))
         })
         .await
-        .map_err(|_| network_unavailable("the listener worker failed"))??;
+        .map_err(|_| {
+            network_unavailable(
+                super::net_failure::Reason::Listener,
+                super::net_failure::Detail::Fixed("the listener worker failed"),
+            )
+        })??;
         let config = ProxyConfig {
             token: Some(net.token.clone()),
             ..Default::default()
@@ -868,7 +928,12 @@ impl TreePlan {
             Arc::new(SystemResolver),
         )
         .await
-        .map_err(|error| network_unavailable(error.message))?;
+        .map_err(|_| {
+            network_unavailable(
+                super::net_failure::Reason::ProxyStart,
+                super::net_failure::Detail::None,
+            )
+        })?;
         scope.net = Some(ProxyRun {
             handle,
             hosts: net.hosts,
@@ -879,7 +944,7 @@ impl TreePlan {
                 "Process was cancelled before start",
             ));
         }
-        Ok(())
+        Ok(pid)
     }
 
     /// Read bubblewrap's report for the sandbox's host pid (bounded, until `deadline`).
@@ -889,49 +954,134 @@ impl TreePlan {
         cancel: &CancellationToken,
         deadline: tokio::time::Instant,
     ) -> Result<u32> {
-        use std::io::Read;
         let Some(read) = self.info_read.take() else {
             return Err(unavailable("The sandbox report pipe is missing"));
         };
-        let mut file = File::from(read);
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 512];
-        loop {
-            match file.read(&mut chunk) {
-                Ok(0) => {
-                    // The writer closed: whatever arrived must be the whole report.
-                    return parse_info_pid(&bytes)?.ok_or_else(|| {
-                        unavailable("bubblewrap did not report the sandbox process")
-                    });
-                }
-                Ok(n) => {
-                    bytes.extend_from_slice(&chunk[..n]);
-                    if let Some(pid) = parse_info_pid(&bytes)? {
-                        return Ok(pid);
-                    }
-                    continue;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => return Err(unavailable("Cannot read the sandbox report")),
-            }
-            if !matches!(child.try_wait(), Ok(None)) {
-                return Err(unavailable(
-                    "The launcher exited before it reported the sandbox",
-                ));
-            }
-            if cancel.is_cancelled() {
-                return Err(WorkerError::new(
-                    "cancelled",
-                    "Process was cancelled before start",
-                ));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(unavailable("bubblewrap did not report the sandbox in time"));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        match read_report(read, child, cancel, deadline).await? {
+            Report::Pid(pid) => Ok(pid),
+            Report::Incomplete => Err(unavailable("bubblewrap did not report the sandbox process")),
+            Report::Exited => Err(unavailable(
+                "The launcher exited before it reported the sandbox",
+            )),
+            Report::Cancelled => Err(WorkerError::new(
+                "cancelled",
+                "Process was cancelled before start",
+            )),
         }
     }
+}
+
+/// What bubblewrap's `--info-fd` report gave.
+pub(super) enum Report {
+    /// The sandbox's host pid (the namespace init).
+    Pid(u32),
+    /// The writer closed without a complete report.
+    Incomplete,
+    /// The launcher exited before it reported.
+    Exited,
+    /// The run was cancelled while the report was awaited.
+    Cancelled,
+}
+
+/// Reads bubblewrap's report (bounded, until `deadline`). `Err` only for a report that is
+/// malformed, unreadable or late.
+pub(super) async fn read_report(
+    read: OwnedFd,
+    child: &mut tokio::process::Child,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<Report> {
+    let mut bytes = Vec::new();
+    read_report_from(&mut File::from(read), &mut bytes, child, cancel, deadline).await
+}
+
+/// The sandbox pid in `already` (the bytes [`read_report_from`] consumed before it returned
+/// `Exited` or `Cancelled`) and whatever `file` (the non-blocking read end of the report)
+/// holds right now, without waiting. The single profile asks this after bubblewrap was
+/// cancelled or has exited: a report that arrived, wholly or in part, after the last poll
+/// still names an init to end.
+pub(super) fn late_report(file: &mut File, already: Vec<u8>) -> Option<u32> {
+    use std::io::Read;
+    let mut bytes = already;
+    let mut chunk = [0u8; 512];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() > INFO_LIMIT {
+                    return None;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    parse_info_pid(&bytes).ok().flatten()
+}
+
+/// [`read_report`] on a file the caller keeps, so that it can still look at it afterwards.
+/// Every byte that was read is appended to `bytes`, which the caller owns: a report that is
+/// cut off by `Exited` or `Cancelled` is completed by [`late_report`] from them.
+pub(super) async fn read_report_from(
+    file: &mut File,
+    bytes: &mut Vec<u8>,
+    child: &mut tokio::process::Child,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<Report> {
+    use std::io::Read;
+    let mut chunk = [0u8; 512];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => {
+                // The writer closed: whatever arrived must be the whole report.
+                return Ok(parse_info_pid(bytes)?.map_or(Report::Incomplete, Report::Pid));
+            }
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(pid) = parse_info_pid(bytes)? {
+                    return Ok(Report::Pid(pid));
+                }
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return Err(unavailable("Cannot read the sandbox report")),
+        }
+        if !matches!(child.try_wait(), Ok(None)) {
+            return Ok(Report::Exited);
+        }
+        if cancel.is_cancelled() {
+            return Ok(Report::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(unavailable("bubblewrap did not report the sandbox in time"));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Opens the start gate of an admitted scope. On a failure the payload has not run: the
+/// launcher is killed and the scope confirmed empty.
+pub(super) async fn open_gate(
+    scope: &mut TreeScope,
+    child: &mut tokio::process::Child,
+) -> Result<()> {
+    if scope.release().is_err() {
+        reap(child, Some(&scope.dir)).await;
+        scope.teardown().await?;
+        return Err(unavailable("Cannot open the start gate"));
+    }
+    scope.sample();
+    Ok(())
+}
+
+/// Ends an admitted scope whose gate was never opened (the payload did not run), after a
+/// failure of the caller, and confirms it empty.
+pub(super) async fn abandon(scope: TreeScope, child: &mut tokio::process::Child) -> Result<()> {
+    reap(child, Some(&scope.dir)).await;
+    scope.teardown().await
 }
 
 async fn reap(child: &mut tokio::process::Child, scope: Option<&Path>) {
@@ -1115,12 +1265,10 @@ impl TreeScope {
     /// Write the gate script completely, then close the write end (EOF ends bubblewrap's
     /// read of the script).
     fn release(&mut self) -> std::io::Result<()> {
-        use std::io::Write;
-        let Some(gate) = self.gate.take() else {
-            return Ok(());
-        };
-        let mut file = File::from(gate);
-        file.write_all(GATE_SCRIPT)
+        match self.gate.take() {
+            Some(gate) => write_gate(gate),
+            None => Ok(()),
+        }
     }
 
     /// Kill every process of the scope. Returns whether the request was delivered.
@@ -1171,6 +1319,12 @@ impl TreeScope {
         }
     }
 
+    /// A wait without an end for the scope to hold no process (design 15.3). It owns only the
+    /// path, so it outlives the scope object.
+    pub(super) fn empty_waiter(&self) -> super::linux_init::Waiter {
+        scope_empty(self.dir.clone())
+    }
+
     /// Kill the whole scope, wait until it holds no process and stop the proxy. The scope
     /// directory vanishing counts as empty.
     pub(super) async fn teardown(&self) -> Result<()> {
@@ -1200,6 +1354,20 @@ impl TreeScope {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// A wait, without an end, for the job scope at `dir` to hold no process (or to be gone).
+pub(super) fn scope_empty(dir: PathBuf) -> super::linux_init::Waiter {
+    Box::pin(async move {
+        loop {
+            match std::fs::read_to_string(dir.join("cgroup.events")) {
+                Ok(text) if keyed(&text, "populated") == Some(0) => return,
+                Err(_) if !dir.exists() => return,
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
 }
 
 impl Drop for TreeScope {
@@ -1278,7 +1446,7 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         let link = base.path().join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
-        let checked = validate_toolchain(&link, Some(&workspace), None, euid()).unwrap();
+        let checked = validate_toolchain(&link, Some(&workspace), &[], euid()).unwrap();
         assert_eq!(checked, std::fs::canonicalize(&root).unwrap());
     }
 
@@ -1288,29 +1456,24 @@ mod tests {
         let root = toolchain_in(base.path());
         let me = euid();
         assert!(
-            reason(validate_toolchain(
-                Path::new("relative/dir"),
-                None,
-                None,
-                me
-            ))
-            .contains("absolute")
+            reason(validate_toolchain(Path::new("relative/dir"), None, &[], me))
+                .contains("absolute")
         );
         assert!(
             reason(validate_toolchain(
                 &base.path().join("absent"),
                 None,
-                None,
+                &[],
                 me
             ))
             .contains("does not exist")
         );
         // Not a toolchain: no cargo.
         std::fs::remove_file(root.join("bin/cargo")).unwrap();
-        assert!(reason(validate_toolchain(&root, None, None, me)).contains("bin/cargo"));
+        assert!(reason(validate_toolchain(&root, None, &[], me)).contains("bin/cargo"));
         // A symlink is not a regular file.
         std::os::unix::fs::symlink("/bin/true", root.join("bin/cargo")).unwrap();
-        assert!(reason(validate_toolchain(&root, None, None, me)).contains("regular file"));
+        assert!(reason(validate_toolchain(&root, None, &[], me)).contains("regular file"));
         std::fs::remove_file(root.join("bin/cargo")).unwrap();
         std::fs::write(root.join("bin/cargo"), b"x").unwrap();
         std::fs::set_permissions(
@@ -1318,13 +1481,13 @@ mod tests {
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
-        validate_toolchain(&root, None, None, me).unwrap();
+        validate_toolchain(&root, None, &[], me).unwrap();
         // Group or other write bits on the directory, bin/ or an executable.
         for target in [root.clone(), root.join("bin"), root.join("bin/cargo")] {
             let original = std::fs::metadata(&target).unwrap().permissions();
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
             assert!(
-                reason(validate_toolchain(&root, None, None, me)).contains("not writable"),
+                reason(validate_toolchain(&root, None, &[], me)).contains("not writable"),
                 "{}",
                 target.display()
             );
@@ -1332,7 +1495,7 @@ mod tests {
         }
         // Owned by somebody else (neither this user nor root).
         assert!(
-            reason(validate_toolchain(&root, None, None, me.wrapping_add(7777)))
+            reason(validate_toolchain(&root, None, &[], me.wrapping_add(7777)))
                 .contains("owned by")
         );
     }
@@ -1345,25 +1508,44 @@ mod tests {
         // The toolchain is the workspace, inside it, or the workspace is inside it.
         for workspace in [root.clone(), root.join("bin"), base.path().to_owned()] {
             assert!(
-                reason(validate_toolchain(&root, Some(&workspace), None, me)).contains("workspace"),
+                reason(validate_toolchain(&root, Some(&workspace), &[], me)).contains("workspace"),
                 "{}",
                 workspace.display()
             );
         }
         for broad in ["/", "/usr", "/etc", "/home"] {
             assert!(
-                reason(validate_toolchain(Path::new(broad), None, None, me)).contains("too broad")
+                reason(validate_toolchain(Path::new(broad), None, &[], me)).contains("too broad")
             );
         }
         assert!(
             reason(validate_toolchain(
                 &root,
                 None,
-                Some(&std::fs::canonicalize(&root).unwrap()),
+                &[std::fs::canonicalize(&root).unwrap()],
                 me
             ))
             .contains("too broad")
         );
+    }
+
+    /// The account home from the passwd entry is refused as well as `$HOME`, also when `$HOME`
+    /// is unset or points elsewhere (design D-H2).
+    #[test]
+    fn the_account_home_is_refused_as_a_toolchain_even_without_home() {
+        let base = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(toolchain_in(base.path())).unwrap();
+        let me = euid();
+        for env_home in [
+            None,
+            Some(std::ffi::OsString::from("/nonexistent/elsewhere")),
+        ] {
+            let homes = crate::runtime::toolchain_dirs::home_dirs(env_home, Some(root.clone()));
+            assert!(
+                reason(validate_toolchain(&root, None, &homes, me)).contains("too broad"),
+                "{homes:?}"
+            );
+        }
     }
 
     #[test]
@@ -1644,6 +1826,8 @@ mod tests {
                 false,
                 false,
                 Some(&plan),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -1758,8 +1942,43 @@ mod tests {
 
     #[test]
     fn the_gate_script_and_payload_prefix_are_fixed() {
-        assert_eq!(GATE_SCRIPT, b"exec \"$@\"\n");
+        assert_eq!(GATE_SCRIPT, b"unset PWD; exec \"$@\"\n");
         assert_eq!(GATE_PATH, "/opt/ww-gate");
+    }
+
+    /// Bubblewrap's report arrives in two parts and the run is cancelled between them: the
+    /// bytes of the first part are kept, so the pid is still found (design 17.2). Needs no
+    /// bubblewrap: a plain child process stands in for the launcher.
+    #[tokio::test]
+    async fn a_report_split_by_a_cancel_still_names_the_init() {
+        use std::io::Write;
+        let (read, write) = info_pipe().unwrap();
+        let mut read = File::from(read);
+        let mut write = File::from(write);
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        write.write_all(b"{\"child-pid\": 12").unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut bytes = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let first = read_report_from(&mut read, &mut bytes, &mut child, &cancel, deadline)
+            .await
+            .unwrap();
+        assert!(matches!(first, Report::Cancelled));
+        assert_eq!(bytes, b"{\"child-pid\": 12");
+        // The rest arrives after the cancel.
+        write.write_all(b"34}\n").unwrap();
+        assert_eq!(late_report(&mut read, bytes), Some(1234));
+        // Without the kept bytes the rest alone names nothing.
+        let (read, write) = info_pipe().unwrap();
+        let mut read = File::from(read);
+        File::from(write).write_all(b"34}\n").unwrap();
+        assert_eq!(late_report(&mut read, Vec::new()), None);
+        child.kill().await.unwrap();
     }
 
     #[test]
@@ -1879,14 +2098,67 @@ mod tests {
         assert!(parse_info_pid(&long).is_err());
     }
 
+    /// The descriptor offers the network only with hosts and a trusted CA (it stays as it is,
+    /// D7-5); a run with hosts and an untrusted CA never gets that far (next test).
     #[test]
-    fn the_network_is_offered_only_with_hosts_and_a_trusted_ca() {
+    fn the_descriptor_offers_the_network_only_with_hosts_and_a_trusted_ca() {
         let ok: Result<()> = Ok(());
-        let missing: Result<()> = Err(WorkerError::new("sandbox_network_ca_missing", "x"));
+        let missing: Result<()> = Err(crate::runtime::net_failure::ca_missing(
+            crate::runtime::net_failure::Detail::None,
+        ));
         assert!(offers_network(1, &ok));
         assert!(!offers_network(0, &ok));
         assert!(!offers_network(3, &missing));
         assert!(!offers_network(0, &missing));
+    }
+
+    /// Design 3.8: approved hosts whose CA bundle cannot be trusted fail the start in `prepare`
+    /// (before the review guard, before anything exists) and through `Sandbox::run`, with the
+    /// CA code and not as an offline run. Without hosts the CA is not looked at. The CA path is
+    /// overridden under the lock every test with hosts takes (D7-11).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn approved_hosts_without_a_trusted_ca_fail_the_start() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("ws")).unwrap();
+        let workspace = Workspace::open(&base.path().join("ws")).await.unwrap();
+        let mut sandbox = Sandbox::default();
+        sandbox.native.linux_process_tree = Some(LinuxProcessTreeConfig::default());
+        sandbox.native.net_allowlist = Allowlist::from_entries(["example.com"]);
+        let _ca = linux_net_env::override_ca(base.path().join("absent-ca.crt"));
+        let error = prepare(&sandbox, &workspace)
+            .err()
+            .expect("hosts without a trusted CA must fail");
+        assert_eq!(
+            error.code, "sandbox_network_ca_missing",
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("ca-certificates"),
+            "{}",
+            error.message
+        );
+        let error = sandbox
+            .run(
+                &workspace,
+                false,
+                &["/bin/true".into()],
+                ".",
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("the run must fail");
+        assert_eq!(
+            error.code, "sandbox_network_ca_missing",
+            "{}",
+            error.message
+        );
+        // Without hosts the CA is not looked at: whatever else fails, it is not the CA.
+        sandbox.native.net_allowlist = Allowlist::default();
+        if let Err(error) = prepare(&sandbox, &workspace) {
+            assert_ne!(error.code, "sandbox_network_ca_missing");
+        }
     }
 
     #[test]
@@ -2109,7 +2381,10 @@ mod tests {
             eprintln!("SKIP parked job: no session or bubblewrap");
             return None;
         }
-        if network && linux_net_env::ca_bundle_ok(Path::new(CA_BUNDLE)).is_err() {
+        if network && {
+            let _ca = linux_net_env::ca_test_lock();
+            linux_net_env::ca_readiness().is_err()
+        } {
             assert!(!tree_required(), "no trusted CA bundle on this host");
             eprintln!("SKIP parked network job: no trusted CA bundle");
             return None;
@@ -2122,7 +2397,11 @@ mod tests {
             sandbox.native.net_allowlist = Allowlist::from_entries(hosts.iter().copied());
         }
         let workspace = Workspace::open(&base.path().join("ws")).await.unwrap();
-        let mut plan = prepare(&sandbox, &workspace).unwrap();
+        let mut plan = {
+            // `prepare` reads the CA path: no other test may have it overridden meanwhile.
+            let _ca = network.then(linux_net_env::ca_test_lock);
+            prepare(&sandbox, &workspace).unwrap()
+        };
         let argv = [
             "/bin/sh".to_owned(),
             "-c".to_owned(),
@@ -2137,6 +2416,8 @@ mod tests {
                 false,
                 false,
                 Some(&plan),
+                None,
+                None,
             )
             .await
             .unwrap();

@@ -45,11 +45,27 @@ struct PreviousConnection {
     access: Access,
 }
 
-async fn previous_path(workspace: &Path) -> Result<PathBuf> {
+/// Saves the connection that worked. `None` when it was saved; else the line to show the user
+/// (the save stays best effort, the connection is used for this start only).
+async fn save_previous_line(
+    anchor: &Path,
+    path: &Path,
+    connection: &PreviousConnection,
+) -> Option<String> {
+    crate::cli_config_files::write_json(anchor, path, connection)
+        .await
+        .err()
+        .map(|e| {
+            format!(
+                "The connection could not be saved ({}): {}. It is used for this start only.",
+                e.code, e.message
+            )
+        })
+}
+
+async fn previous_path(anchor: &Path, workspace: &Path) -> Result<PathBuf> {
     let workspace = tokio::fs::canonicalize(workspace).await?;
-    Ok(settings_path()?
-        .parent()
-        .expect("config parent")
+    Ok(anchor
         .join("connections")
         .join(format!("{}.json", fingerprint(&workspace))))
 }
@@ -100,50 +116,135 @@ impl Drop for PasteGuard {
         let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     }
 }
-pub(crate) fn settings_path() -> Result<PathBuf> {
-    // One root for config.json and native-sandbox.json (see `native_host_config`).
-    werk_worker::native_host_config::user_config_root()
-        .map(|p| p.join("werkworker/config.json"))
-        .ok_or_else(|| WorkerError::new("config_path", "No user configuration directory available"))
+/// What the saved files give the connection form (design D-H5). A file that is missing gives the
+/// defaults, or no previous connection, and no message. A file that fails the trust check, is too
+/// large or cannot be read is **not used**, and the message names the file, the reason and the fix.
+#[derive(Default)]
+struct SavedConnection {
+    settings: Settings,
+    /// The line for the form: why `config.json` was not used. Empty when it was.
+    load_error: String,
+    previous: Option<PreviousConnection>,
+    /// The line for the form: why the connection of this folder was not used.
+    previous_error: String,
 }
-pub(crate) async fn read_settings(path: &Path) -> std::io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path).await?;
-    let mut bytes = Vec::new();
-    file.take(65_537).read_to_end(&mut bytes).await?;
-    if bytes.len() > 65_536 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Settings too large",
-        ));
+
+/// Reads `config.json` (`path`) and, when `read_previous`, the connection file `previous_path`,
+/// both below `anchor`, with the trusted reader.
+async fn load_saved_connection(
+    anchor: &Path,
+    path: &Path,
+    previous_path: &Path,
+    read_previous: bool,
+) -> SavedConnection {
+    use crate::cli_config_files::{MAX_BYTES, read};
+    let mut saved = SavedConnection::default();
+    match read(anchor, path, MAX_BYTES).await {
+        Ok(Some(bytes)) => match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(s) if s.version == 1 => saved.settings = s,
+            _ => {
+                saved.load_error =
+                    "Saved connection is invalid. Review settings before saving a replacement."
+                        .into();
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            // A folder fault names the folder, not the file, so the prefix names the file.
+            saved.load_error = format!(
+                "Saved connection {} is not used. Review settings. {}",
+                path.display(),
+                e.message
+            );
+        }
     }
-    Ok(bytes)
+    if read_previous {
+        match read(anchor, previous_path, MAX_BYTES).await {
+            Ok(Some(bytes)) => match serde_json::from_slice::<PreviousConnection>(&bytes) {
+                Ok(p) if p.settings.version == 1 => saved.previous = Some(p),
+                _ => {
+                    saved.previous_error =
+                        "The saved connection for this folder is invalid and not used.".into();
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                saved.previous_error = format!(
+                    "The saved connection {} for this folder is not used. {}",
+                    previous_path.display(),
+                    e.message
+                );
+            }
+        }
+    }
+    saved
 }
-pub(crate) async fn save(path: &Path, settings: &impl Serialize) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| WorkerError::new("config_path", "Invalid configuration path"))?;
-    tokio::fs::create_dir_all(parent).await?;
-    let temporary = parent.join(format!("{}.tmp", id("connection")));
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary).await?;
-    use tokio::io::AsyncWriteExt;
-    file.write_all(&serde_json::to_vec_pretty(settings)?)
-        .await?;
-    file.sync_all().await?;
-    drop(file);
-    // Windows cannot atomically replace an existing file with std rename.
-    #[cfg(windows)]
-    if tokio::fs::try_exists(path).await? {
-        tokio::fs::remove_file(path).await?;
-    }
-    tokio::fs::rename(temporary, path).await?;
-    Ok(())
+
+/// Whether "Continue previous" is offered: only a **trusted** connection file of this folder, or a
+/// `config.json` that was read without a problem and names a model. An untrusted, too large or
+/// unparsable `config.json` never enables it alone (`load_error` is then not empty).
+fn can_continue(
+    plain_start: bool,
+    has_previous: bool,
+    config_has_model: bool,
+    load_error: &str,
+) -> bool {
+    plain_start && (has_previous || (config_has_model && load_error.is_empty()))
+}
+
+/// The one line for the form and the chooser: why the saved files were not used (design D-H5).
+fn combined_load_error(load_error: String, previous_error: String) -> String {
+    [load_error, previous_error]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The chooser line when the saved profile of a reconnect cannot be loaded: the code and the
+/// message, which names the file and the fix.
+fn saved_profile_error(e: &WorkerError) -> String {
+    format!(
+        "Saved profile cannot be loaded ({}). {} Choose Connect new.",
+        e.code, e.message
+    )
+}
+
+/// The form line when the chosen profile or the project settings cannot be loaded.
+fn profile_settings_error(e: &WorkerError) -> String {
+    format!(
+        "Profile/project settings invalid ({}). {} Check the configured tools, skills and profile.",
+        e.code, e.message
+    )
+}
+
+/// The text of the Continue chooser. `notice` is the load line (why a saved file was not used),
+/// which stays visible; `error` is the problem of the last attempt.
+fn continue_detail(
+    settings: &Settings,
+    custom_policy: bool,
+    access_label: &str,
+    notice: &str,
+    error: &str,
+) -> String {
+    let lines = [notice, error]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{}\nModel: {} · Profile: {} · Access: {}\nReasoning effort: {}\n{}",
+        settings.werk.base_url,
+        settings.werk.model,
+        settings.profile,
+        if custom_policy {
+            "explicit grants file"
+        } else {
+            access_label
+        },
+        reasoning_label(&settings.werk),
+        lines
+    )
 }
 struct ReasoningPending(Option<tokio::task::JoinHandle<Result<Option<ReasoningProfile>>>>);
 impl Drop for ReasoningPending {
@@ -769,36 +870,25 @@ async fn show_connection(
     force_setup: bool,
 ) -> Result<Option<Connected>> {
     let allocated_workspace = werk_worker::runtime::Workspace::open(workspace).await?;
-    let path = settings_path()?;
-    let (settings, load_error) = match read_settings(&path).await {
-        Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-            Ok(s) if s.version == 1 => (s, String::new()),
-            _ => (
-                Settings::default(),
-                "Saved connection is invalid. Review settings before saving a replacement.".into(),
-            ),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), String::new()),
-        Err(_) => (
-            Settings::default(),
-            "Saved connection could not be read. Review settings.".into(),
-        ),
-    };
-    let previous_path = previous_path(workspace).await?;
-    let previous = if !force_setup && seed.is_none() && secret_env.is_none() {
-        match read_settings(&previous_path).await {
-            Ok(bytes) => serde_json::from_slice::<PreviousConnection>(&bytes)
-                .ok()
-                .filter(|p| p.settings.version == 1),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let can_continue = !force_setup
-        && seed.is_none()
-        && secret_env.is_none()
-        && (previous.is_some() || (!settings.werk.model.is_empty() && load_error.is_empty()));
+    // Every file of the configuration folder goes through the trusted reader and writer with this
+    // anchor (design D-H4).
+    let anchor = crate::cli_config_files::config_anchor()?;
+    let path = anchor.join("config.json");
+    let previous_path = previous_path(&anchor, workspace).await?;
+    let plain_start = !force_setup && seed.is_none() && secret_env.is_none();
+    let SavedConnection {
+        settings,
+        load_error,
+        previous,
+        previous_error,
+    } = load_saved_connection(&anchor, &path, &previous_path, plain_start).await;
+    let can_continue = can_continue(
+        plain_start,
+        previous.is_some(),
+        !settings.werk.model.is_empty(),
+        &load_error,
+    );
+    let load_error = combined_load_error(load_error, previous_error);
     let previous_access = previous.as_ref().map_or(Access::Read, |p| p.access);
     let (settings, api_key) = resolve_settings(
         settings,
@@ -811,12 +901,12 @@ async fn show_connection(
     .await?;
     let mut form = Form::new(settings, custom_policy);
     form.key = api_key.unwrap_or_default();
-    form.error = load_error;
+    form.error = load_error.clone();
     form.workspace = workspace.display().to_string();
     if project.config_hash.is_some() {
         form.save = 1;
     }
-    let global = path.parent().expect("config parent");
+    let global = anchor.as_path();
     form.profiles = Project::profile_names(workspace, global).await?;
     form.project_notice = format!(
         "Project: {} rule files; access requests never grant rights{}",
@@ -848,18 +938,14 @@ async fn show_connection(
             .unwrap_or_else(|| previous_access.label().into());
         let mut error = String::new();
         loop {
-            let detail = format!(
-                "{}\nModel: {} · Profile: {} · Access: {}\nReasoning effort: {}\n{}",
-                form.settings.werk.base_url,
-                form.settings.werk.model,
-                form.settings.profile,
-                if custom_policy {
-                    "explicit grants file"
-                } else {
-                    &access_label
-                },
-                reasoning_label(&form.settings.werk),
-                error
+            // The load line stays: a saved file that was not used is named before the user
+            // chooses to connect (design D-H5).
+            let detail = continue_detail(
+                &form.settings,
+                custom_policy,
+                &access_label,
+                &load_error,
+                &error,
             );
             match crate::cli_start::choose(
                 "Connection",
@@ -919,21 +1005,25 @@ async fn show_connection(
                     {
                         Ok(profile) => profile,
                         Err(e) => {
-                            error = format!(
-                                "Saved profile cannot be loaded ({}). Choose Connect new.",
-                                e.code
-                            );
+                            error = saved_profile_error(&e);
                             continue;
                         }
                     };
-                    save(
+                    // Best effort: aborting the start here would waste the connection that just
+                    // worked. A failed save is shown as one line, and the connection is used
+                    // for this start only.
+                    if let Some(line) = save_previous_line(
+                        &anchor,
                         &previous_path,
                         &PreviousConnection {
                             settings: form.settings.clone(),
                             access: previous_access,
                         },
                     )
-                    .await?;
+                    .await
+                    {
+                        eprintln!("{line}");
+                    }
                     return Ok(Some(Connected {
                         provider: Arc::new(provider),
                         limits: form.settings.limits,
@@ -1021,7 +1111,7 @@ async fn show_connection(
                                 form.error=format!("Output tokens must be 1..{} for this server context ({context}).",context/4);form.field=2;continue;
                             }
                             let saved=match form.save {
-                                0=>save(&path,&form.settings).await,
+                                0=>crate::cli_config_files::write_json(&anchor,&path,&form.settings).await,
                                 1=>{
                                     let mut config=project.config.clone();
                                     config.model=Some(form.settings.werk.model.clone());config.profile=Some(form.settings.profile.clone());
@@ -1032,10 +1122,10 @@ async fn show_connection(
                                 },
                                 _=>Ok(())
                             };
-                            if let Err(error)=saved {form.error=format!("Connection works, but saving failed ({}). Choose Do not save to continue.",error.code);form.field=SAVE_FIELD;continue;}
+                            if let Err(error)=saved {form.error=format!("Connection works, but saving failed ({}). Choose Do not save to continue. {}",error.code,error.message);form.field=SAVE_FIELD;continue;}
                             if form.save < 2
-                                && let Err(error)=save(&previous_path,&PreviousConnection{settings:form.settings.clone(),access:form.access}).await {
-                                    form.error=format!("Cannot remember connection ({}). Choose Do not save to continue.",error.code);form.field=SAVE_FIELD;continue;
+                                && let Err(error)=crate::cli_config_files::write_json(&anchor,&previous_path,&PreviousConnection{settings:form.settings.clone(),access:form.access}).await {
+                                    form.error=format!("Cannot remember connection ({}). Choose Do not save to continue. {}",error.code,error.message);form.field=SAVE_FIELD;continue;
                             }
                             if form.save < 2 && !custom_policy
                                 && let Err(error) = crate::cli_config::save_policy(&allocated_workspace, form.access.policy()).await {
@@ -1083,7 +1173,7 @@ async fn show_connection(
                                 let secret=match form.secret(){Ok(secret)=>secret,Err(error)=>{form.error=error_message(&error);form.field=2;continue;}};
                                 let mut config=form.settings.werk.clone();
                                 if form.stage==2 {
-                                    let profile=match project.scoped_profile(&form.settings.profile,workspace,global).await {Ok(profile)=>profile,Err(error)=>{form.error=format!("Profile/project settings invalid ({}). Check the configured tools, skills and profile.",error.code);form.field=3;continue;}};
+                                    let profile=match project.scoped_profile(&form.settings.profile,workspace,global).await {Ok(profile)=>profile,Err(error)=>{form.error=profile_settings_error(&error);form.field=3;continue;}};
                                     config.model=form.models[form.selected].clone();
                                     config.capabilities.context_tokens=if form.context.trim().is_empty(){None}else{match form.context.parse::<usize>(){Ok(n) if (1024..=2_000_000).contains(&n)=>Some(n),_=>{form.error="Context tokens must be 1024..2000000, or empty for discovery.".into();form.field=1;continue;}}};
                                     let output=match form.output.parse::<usize>(){Ok(n) if (1..=500_000).contains(&n)=>n,_=>{form.error="Enter a positive output token budget.".into();form.field=2;continue;}};
@@ -1153,8 +1243,12 @@ mod tests {
         form.cycle(true);
         assert_eq!(form.settings.werk.options["reasoning_tier"], "ultra");
         let dir = tempfile::tempdir().unwrap();
-        let saved = dir.path().join("connection.json");
-        save(
+        // The anchor is a folder of its own, not the shared temp folder, whose ACL a machine may
+        // have changed (a plain temp folder as anchor fails the trust rule on such a machine).
+        let anchor = dir.path().join("werkworker");
+        let saved = anchor.join("connection.json");
+        crate::cli_config_files::write_json(
+            &anchor,
             &saved,
             &PreviousConnection {
                 settings: form.settings.clone(),
@@ -1163,15 +1257,20 @@ mod tests {
         )
         .await
         .unwrap();
-        let restored: PreviousConnection =
-            serde_json::from_slice(&read_settings(&saved).await.unwrap()).unwrap();
+        let restored: PreviousConnection = serde_json::from_slice(
+            &crate::cli_config_files::read(&anchor, &saved, 65_536)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(restored.settings.werk.options["reasoning_tier"], "ultra");
         let project = Project {
             config: crate::project::ProjectConfig::parse(br#"{"reasoning_tier":null}"#).unwrap(),
             ..Default::default()
         };
         let (settings, _) =
-            resolve_settings(restored.settings, None, None, dir.path(), &project, None)
+            resolve_settings(restored.settings, None, None, &anchor, &project, None)
                 .await
                 .unwrap();
         assert_eq!(reasoning_label(&settings.werk), "Server default");
@@ -1358,6 +1457,482 @@ mod tests {
                 .map(|c| c.symbol())
                 .collect::<String>();
             assert!(!screen.contains(&form.key));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The anchor is a folder of its own (see the other tests): the shared temp folder may
+        // carry an ACL that fails the trust rule.
+        let anchor = dir.path().join("werkworker");
+        // The destination is a directory, so the final rename fails after the file was written.
+        let target = anchor.join("config.json");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(
+            crate::cli_config_files::write_json(&anchor, &target, &Settings::default())
+                .await
+                .is_err()
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&anchor)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("config.json")]);
+    }
+
+    /// An existing file is replaced by the new one on every platform, with no remove-then-rename.
+    /// (Windows CI does not run the `ww` binary tests of this module; the platform-neutral rule
+    /// itself is covered by the `trusted_file::` library tests that it does run.)
+    #[tokio::test]
+    async fn a_save_replaces_an_existing_file_on_every_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path().join("werkworker");
+        let path = anchor.join("config.json");
+        let mut first = Settings::default();
+        first.werk.model = "first".into();
+        let mut second = Settings::default();
+        second.werk.model = "second".into();
+        crate::cli_config_files::write_json(&anchor, &path, &first)
+            .await
+            .unwrap();
+        crate::cli_config_files::write_json(&anchor, &path, &second)
+            .await
+            .unwrap();
+        let saved = load_saved_connection(&anchor, &path, &anchor.join("none.json"), false).await;
+        assert_eq!(saved.settings.werk.model, "second");
+        assert!(saved.load_error.is_empty(), "{}", saved.load_error);
+        let names: Vec<_> = std::fs::read_dir(&anchor)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("config.json")]);
+    }
+
+    /// Missing files grant nothing and say nothing (design D-H5, the invariant).
+    #[tokio::test]
+    async fn missing_files_give_defaults_no_previous_connection_and_no_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path().join("werkworker");
+        let saved = load_saved_connection(
+            &anchor,
+            &anchor.join("config.json"),
+            &anchor.join("connections").join("x.json"),
+            true,
+        )
+        .await;
+        assert!(saved.settings.werk.model.is_empty());
+        assert!(saved.load_error.is_empty() && saved.previous_error.is_empty());
+        assert!(saved.previous.is_none());
+        assert!(!can_continue(
+            true,
+            false,
+            !saved.settings.werk.model.is_empty(),
+            &saved.load_error
+        ));
+        assert!(
+            !anchor.exists(),
+            "reading creates nothing: {}",
+            anchor.display()
+        );
+    }
+
+    #[test]
+    fn continue_needs_a_trusted_connection_or_a_clean_config_with_a_model() {
+        // A clean config with a model, or a trusted connection, offers it.
+        assert!(can_continue(true, false, true, ""));
+        assert!(can_continue(true, true, false, ""));
+        // An untrusted or unparsable config never enables it alone, even with a model.
+        assert!(!can_continue(
+            true,
+            false,
+            true,
+            "Saved connection is not used."
+        ));
+        assert!(!can_continue(true, false, false, ""));
+        // A trusted connection still offers it next to an untrusted config.
+        assert!(can_continue(
+            true,
+            true,
+            true,
+            "Saved connection is not used."
+        ));
+        // Seeds, secrets and a forced setup switch it off.
+        assert!(!can_continue(false, true, true, ""));
+    }
+
+    #[cfg(unix)]
+    mod untrusted {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        struct Fixture {
+            _dir: tempfile::TempDir,
+            anchor: PathBuf,
+            config: PathBuf,
+            connection: PathBuf,
+        }
+
+        fn mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn with_model(model: &str) -> Settings {
+            let mut settings = Settings::default();
+            settings.werk.model = model.into();
+            settings
+        }
+
+        /// A 0700 anchor with a valid `config.json` and a valid connection file, both 0600.
+        async fn fixture() -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let anchor = dir.path().join("werkworker");
+            let config = anchor.join("config.json");
+            let connection = anchor.join("connections").join("f.json");
+            crate::cli_config_files::write_json(&anchor, &config, &with_model("saved"))
+                .await
+                .unwrap();
+            crate::cli_config_files::write_json(
+                &anchor,
+                &connection,
+                &PreviousConnection {
+                    settings: with_model("remembered"),
+                    access: Access::Read,
+                },
+            )
+            .await
+            .unwrap();
+            Fixture {
+                _dir: dir,
+                anchor,
+                config,
+                connection,
+            }
+        }
+
+        async fn load(f: &Fixture) -> SavedConnection {
+            load_saved_connection(&f.anchor, &f.config, &f.connection, true).await
+        }
+
+        #[tokio::test]
+        async fn the_baseline_reads_both_files() {
+            let f = fixture().await;
+            let saved = load(&f).await;
+            assert_eq!(saved.settings.werk.model, "saved");
+            assert_eq!(saved.previous.unwrap().settings.werk.model, "remembered");
+            assert!(saved.load_error.is_empty() && saved.previous_error.is_empty());
+        }
+
+        /// D-H5 row `config.json`: a file of mode 0666 is not used. The form starts from the
+        /// defaults and its error line names the file, the reason and the fix.
+        #[tokio::test]
+        async fn a_config_of_mode_0666_is_not_used_and_names_the_fix() {
+            let f = fixture().await;
+            mode(&f.config, 0o666);
+            let saved = load(&f).await;
+            assert!(
+                saved.settings.werk.model.is_empty(),
+                "defaults, not the file"
+            );
+            assert!(saved.load_error.contains(&f.config.display().to_string()));
+            assert!(saved.load_error.contains("writable by group or others"));
+            assert!(
+                saved
+                    .load_error
+                    .contains(&format!("chmod go-w '{}'", f.config.display())),
+                "{}",
+                saved.load_error
+            );
+            // The connection file is still trusted.
+            assert!(saved.previous.is_some() && saved.previous_error.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_link_as_config_is_not_used() {
+            let f = fixture().await;
+            let real = f.anchor.join("real.json");
+            std::fs::rename(&f.config, &real).unwrap();
+            symlink(&real, &f.config).unwrap();
+            let saved = load(&f).await;
+            assert!(saved.settings.werk.model.is_empty());
+            assert!(
+                saved.load_error.contains("is a link"),
+                "{}",
+                saved.load_error
+            );
+        }
+
+        #[tokio::test]
+        async fn an_anchor_of_mode_0775_makes_both_files_untrusted() {
+            let f = fixture().await;
+            mode(&f.anchor, 0o775);
+            let saved = load(&f).await;
+            assert!(saved.settings.werk.model.is_empty());
+            assert!(saved.previous.is_none());
+            let command = format!(
+                "find '{}' -type d -exec chmod go-w {{}} +",
+                f.anchor.display()
+            );
+            assert!(saved.load_error.contains(&command), "{}", saved.load_error);
+            assert!(
+                saved.previous_error.contains(&command),
+                "{}",
+                saved.previous_error
+            );
+            mode(&f.anchor, 0o700);
+        }
+
+        #[tokio::test]
+        async fn a_config_that_is_too_large_is_not_used_and_one_that_does_not_parse_is_invalid() {
+            let f = fixture().await;
+            std::fs::write(&f.config, vec![b' '; 65_537]).unwrap();
+            mode(&f.config, 0o600);
+            let saved = load(&f).await;
+            assert!(saved.load_error.contains("is larger than 65536 bytes"));
+            std::fs::write(&f.config, b"{ not json").unwrap();
+            let saved = load(&f).await;
+            assert!(saved.settings.werk.model.is_empty());
+            assert!(saved.load_error.starts_with("Saved connection is invalid"));
+        }
+
+        /// D-H5 row `connections/<fp>.json`: not used, one line with the reason (new).
+        #[tokio::test]
+        async fn an_untrusted_connection_is_not_used_and_shows_one_line() {
+            let f = fixture().await;
+            mode(&f.connection, 0o666);
+            let saved = load(&f).await;
+            assert!(saved.previous.is_none());
+            assert!(saved.load_error.is_empty(), "config.json is trusted");
+            assert!(
+                saved
+                    .previous_error
+                    .contains(&format!("chmod go-w '{}'", f.connection.display())),
+                "{}",
+                saved.previous_error
+            );
+            assert!(!saved.previous_error.contains('\n'));
+            // A link at the file.
+            let real = f.anchor.join("real.json");
+            std::fs::rename(&f.connection, &real).unwrap();
+            symlink(&real, &f.connection).unwrap();
+            let saved = load(&f).await;
+            assert!(saved.previous.is_none());
+            assert!(saved.previous_error.contains("is a link"));
+        }
+
+        #[tokio::test]
+        async fn an_unparsable_connection_is_not_used_and_shows_one_line() {
+            let f = fixture().await;
+            std::fs::write(&f.connection, b"{ not json").unwrap();
+            let saved = load(&f).await;
+            assert!(saved.previous.is_none());
+            assert_eq!(
+                saved.previous_error,
+                "The saved connection for this folder is invalid and not used."
+            );
+        }
+
+        #[tokio::test]
+        async fn a_missing_connection_with_a_trusted_config_gives_no_line() {
+            let f = fixture().await;
+            std::fs::remove_file(&f.connection).unwrap();
+            let saved = load(&f).await;
+            assert!(saved.previous.is_none() && saved.previous_error.is_empty());
+        }
+
+        /// Continue: an untrusted `config.json` together with a trusted connection allows it; an
+        /// untrusted `config.json` without a connection does not.
+        #[tokio::test]
+        async fn continue_follows_the_trust_of_the_files() {
+            let f = fixture().await;
+            mode(&f.config, 0o666);
+            let saved = load(&f).await;
+            assert!(can_continue(
+                true,
+                saved.previous.is_some(),
+                !saved.settings.werk.model.is_empty(),
+                &saved.load_error
+            ));
+            std::fs::remove_file(&f.connection).unwrap();
+            let saved = load(&f).await;
+            assert!(!can_continue(
+                true,
+                saved.previous.is_some(),
+                !saved.settings.werk.model.is_empty(),
+                &saved.load_error
+            ));
+            // The connection of a 0775 anchor is untrusted as well: nothing offers Continue.
+            let f = fixture().await;
+            mode(&f.anchor, 0o775);
+            let saved = load(&f).await;
+            assert!(!can_continue(
+                true,
+                saved.previous.is_some(),
+                !saved.settings.werk.model.is_empty(),
+                &saved.load_error
+            ));
+            mode(&f.anchor, 0o700);
+        }
+
+        /// Saving replaces an existing untrusted file when every folder passes; the new file is
+        /// 0600 and holds the new settings.
+        #[tokio::test]
+        async fn a_save_over_an_untrusted_file_in_a_correct_chain_replaces_it() {
+            let f = fixture().await;
+            mode(&f.config, 0o666);
+            crate::cli_config_files::write_json(&f.anchor, &f.config, &with_model("new"))
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::metadata(&f.config).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let saved = load(&f).await;
+            assert_eq!(saved.settings.werk.model, "new");
+            assert!(saved.load_error.is_empty());
+        }
+
+        /// MI-3: a folder fault names the folder, so the line also names each file.
+        #[tokio::test]
+        async fn a_folder_fault_names_each_file_in_its_line() {
+            let f = fixture().await;
+            mode(&f.anchor, 0o775);
+            let saved = load(&f).await;
+            let config = f.config.display().to_string();
+            let connection = f.connection.display().to_string();
+            assert!(
+                saved
+                    .load_error
+                    .starts_with(&format!("Saved connection {config} is not used.")),
+                "{}",
+                saved.load_error
+            );
+            assert!(
+                saved.previous_error.starts_with(&format!(
+                    "The saved connection {connection} for this folder is not used."
+                )),
+                "{}",
+                saved.previous_error
+            );
+            mode(&f.anchor, 0o700);
+        }
+
+        /// MI-1: an untrusted `profiles/x.toml` shows the file and the fix in both setup lines.
+        #[tokio::test]
+        async fn an_untrusted_profile_shows_the_file_and_the_fix_in_the_setup_lines() {
+            let f = fixture().await;
+            let profiles = f.anchor.join("profiles");
+            std::fs::create_dir(&profiles).unwrap();
+            mode(&profiles, 0o700);
+            let file = profiles.join("x.toml");
+            std::fs::write(&file, "name = \"x\"").unwrap();
+            mode(&file, 0o666);
+            let workspace = tempfile::tempdir().unwrap();
+            let error = Project::default()
+                .scoped_profile("x", workspace.path(), &f.anchor)
+                .await
+                .expect_err("an untrusted profile is refused");
+            for line in [saved_profile_error(&error), profile_settings_error(&error)] {
+                assert!(line.contains(&file.display().to_string()), "{line}");
+                assert!(
+                    line.contains(&format!("chmod go-w '{}'", file.display())),
+                    "{line}"
+                );
+                assert!(line.contains("trusted_file_untrusted"), "{line}");
+            }
+        }
+
+        /// MI-2: a trusted `config.json` with a model offers Continue, and the chooser text shows
+        /// the line of the connection file that is not used.
+        #[tokio::test]
+        async fn the_chooser_shows_why_an_ignored_connection_file_was_not_used() {
+            let f = fixture().await;
+            mode(&f.connection, 0o666);
+            let saved = load(&f).await;
+            assert!(saved.previous.is_none());
+            let can = can_continue(
+                true,
+                saved.previous.is_some(),
+                !saved.settings.werk.model.is_empty(),
+                &saved.load_error,
+            );
+            assert!(can, "the clean config.json with a model offers Continue");
+            let line = combined_load_error(saved.load_error, saved.previous_error);
+            assert!(line.contains(&f.connection.display().to_string()), "{line}");
+            let detail = continue_detail(&saved.settings, false, "Read", &line, "");
+            assert!(detail.contains(&line), "{detail}");
+            assert!(detail.contains("chmod go-w"), "{detail}");
+            // A later failure is added; the load line stays.
+            let detail = continue_detail(&saved.settings, false, "Read", &line, "Offline.");
+            assert!(
+                detail.contains(&line) && detail.ends_with("\nOffline."),
+                "{detail}"
+            );
+        }
+
+        /// n-4: the save after Continue stays best effort, but a failure gives one line with the
+        /// code. Catches: a save whose error is dropped without a word.
+        #[tokio::test]
+        async fn a_failed_save_after_continue_gives_one_line_and_a_good_save_none() {
+            let f = fixture().await;
+            let connection = || PreviousConnection {
+                settings: with_model("n"),
+                access: Access::Read,
+            };
+            assert_eq!(
+                save_previous_line(&f.anchor, &f.config, &connection()).await,
+                None
+            );
+            mode(&f.anchor, 0o775);
+            let line = save_previous_line(&f.anchor, &f.config, &connection())
+                .await
+                .unwrap();
+            mode(&f.anchor, 0o700);
+            assert!(
+                line.starts_with("The connection could not be saved (trusted_file_untrusted): "),
+                "{line}"
+            );
+            assert!(
+                line.ends_with(". It is used for this start only."),
+                "{line}"
+            );
+            assert!(!line.contains('\n'), "{line}");
+        }
+
+        /// A failing folder is reported and never written into.
+        #[tokio::test]
+        async fn a_save_into_a_0775_anchor_is_refused_and_writes_nothing() {
+            let f = fixture().await;
+            mode(&f.anchor, 0o775);
+            let before: Vec<_> = std::fs::read_dir(&f.anchor)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            let error = crate::cli_config_files::write_json(&f.anchor, &f.config, &with_model("n"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            assert!(error.message.contains("chmod go-w"), "{}", error.message);
+            let after: Vec<_> = std::fs::read_dir(&f.anchor)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(before, after, "nothing was written");
+            // A 0775 subfolder is refused the same way.
+            mode(&f.anchor, 0o700);
+            mode(f.connection.parent().unwrap(), 0o775);
+            let error =
+                crate::cli_config_files::write_json(&f.anchor, &f.connection, &with_model("n"))
+                    .await
+                    .unwrap_err();
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            assert!(
+                std::fs::read_dir(f.connection.parent().unwrap())
+                    .unwrap()
+                    .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")),
+                "no temporary file"
+            );
+            mode(f.connection.parent().unwrap(), 0o700);
         }
     }
 }

@@ -16,7 +16,7 @@ use std::{
     io::{IsTerminal, Read},
     path::{Path, PathBuf},
 };
-use werk_worker::{Result, WorkerError};
+use werk_worker::{Result, WorkerError, user_dirs};
 
 #[derive(Clone, Args)]
 pub struct UninstallArgs {
@@ -40,44 +40,31 @@ const MARKER: &[u8] = b"werkWorker general-purpose local agent engine";
 const MAX_SCAN: u64 = 256 * 1024 * 1024;
 
 pub struct Env {
-    /// `WERK_WORKER_INSTALL_DIR`.
-    pub install_dir_override: Option<PathBuf>,
-    /// `%LOCALAPPDATA%` (Windows default location).
-    pub local_app_data: Option<PathBuf>,
+    /// Where the installer put the binaries: `WERK_WORKER_INSTALL_DIR`, else the default
+    /// location (see [`user_dirs::install_dir_from`]).
+    pub install_dir: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub windows: bool,
     /// The running executable.
     pub current_exe: Option<PathBuf>,
+    /// The variables the folders above ignored because they are relative; the uninstall
+    /// refuses while there is one (design D-H3).
+    pub ignored: Vec<user_dirs::Ignored>,
 }
 
 impl Env {
     pub fn from_env() -> Self {
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
+        let install_dir = user_dirs::install_dir();
+        let home = user_dirs::home();
+        let mut ignored = install_dir.ignored;
+        user_dirs::merge_ignored(&mut ignored, &home.ignored);
         Self {
-            install_dir_override: var("WERK_WORKER_INSTALL_DIR"),
-            local_app_data: var("LOCALAPPDATA"),
-            home: var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }),
+            install_dir: install_dir.path,
+            home: home.path,
             windows: cfg!(windows),
             current_exe: std::env::current_exe().ok(),
+            ignored,
         }
-    }
-}
-
-/// Where the installer put the binaries.
-pub fn install_dir(env: &Env) -> Option<PathBuf> {
-    if let Some(dir) = &env.install_dir_override {
-        return Some(dir.clone());
-    }
-    if env.windows {
-        env.local_app_data
-            .as_ref()
-            .map(|base| base.join("Programs").join("werkWorker").join("bin"))
-    } else {
-        env.home.as_ref().map(|home| home.join(".local/bin"))
     }
 }
 
@@ -90,8 +77,17 @@ fn binary_names(windows: bool) -> &'static [&'static str] {
             "ww-windows-runner.exe",
         ]
     } else {
-        &["ww", "werk-worker"]
+        // The macOS process-tree helper is only in the macOS archive; a missing file is skipped.
+        &["ww", "werk-worker", MACOS_TREE_HELPER]
     }
+}
+
+/// The macOS process-tree helper installed next to `ww`.
+const MACOS_TREE_HELPER: &str = "ww-macos-tree-supervisor";
+
+/// Helpers carry no marker text and are only touched together with a verified main binary.
+fn is_helper(name: &str) -> bool {
+    name.contains("windows-") || name == MACOS_TREE_HELPER
 }
 
 /// True when the regular file at `path` contains the werkWorker marker text.
@@ -161,7 +157,7 @@ pub fn plan_binaries(env: &Env, dir: &Path) -> Result<Vec<Binary>> {
             continue;
         }
         guard_repository(&path, env.home.as_deref())?;
-        let helper = name.contains("windows-");
+        let helper = is_helper(name);
         let verified = !helper && is_werkworker_binary(&path);
         main_verified |= verified;
         found.push((path, helper, verified));
@@ -237,11 +233,26 @@ pub fn plan(
     args: &UninstallArgs,
     user_path: Option<&str>,
 ) -> Result<Plan> {
-    if cli_data::provisioning_exists(loc) {
-        return Err(WorkerError::new(
-            "uninstall_provisioned",
-            "A Windows process-tree provisioning still exists; run `ww sandbox remove` first",
-        ));
+    // A relative variable is ignored, so the folders below would be another place than the one
+    // the user set: refuse before anything is looked at or changed (design D-H3).
+    user_dirs::refuse_ignored(&env.ignored)?;
+    if !args.keep_data {
+        user_dirs::refuse_named(
+            loc.ignored
+                .iter()
+                .map(|entry| (entry.variable.as_str(), entry.value.clone())),
+        )?;
+    }
+    match cli_data::provisioning_exists(loc) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(WorkerError::new(
+                "uninstall_provisioned",
+                "A Windows process-tree provisioning still exists; run `ww sandbox remove` first",
+            ));
+        }
+        // The host file is present but unusable: ww cannot tell, so it refuses (design D-H5).
+        Err(cannot_tell) => return Err(WorkerError::new("uninstall_provisioned", cannot_tell)),
     }
     for dir in [
         loc.store.as_deref().and_then(Path::parent),
@@ -255,7 +266,7 @@ pub fn plan(
             guard_repository(dir, env.home.as_deref())?;
         }
     }
-    let dir = install_dir(env);
+    let dir = env.install_dir.clone();
     let mut notes = Vec::new();
     let binaries = match &dir {
         Some(dir) => {
@@ -489,6 +500,98 @@ fn schedule_delete(_files: &[PathBuf], _dirs: &[PathBuf]) -> Result<String> {
     ))
 }
 
+/// macOS and Linux: after the data purge the review store goes too (a purge never clears
+/// it). The dry run lists the open findings; while a sandboxed command is running (a locked
+/// run file) nothing is removed and the failure joins the others.
+#[cfg(unix)]
+fn review_store_step(loc: &Locations, dry: bool, failures: &mut Vec<String>) {
+    use werk_worker::runtime::{review_guard::Settings, review_ops, review_render};
+    let Some(dir) = loc.review_store_dir() else {
+        return;
+    };
+    let verb = if dry { "Would remove" } else { "Removed" };
+    match review_ops::remove_store(&Settings::at(&dir), dry) {
+        Ok(removal) => {
+            for leftover in &removal.leftovers {
+                println!(
+                    "{verb} {} (review store folder an interrupted uninstall left)",
+                    leftover.display()
+                );
+            }
+            if !removal.existed {
+                return;
+            }
+            for file in &removal.damaged {
+                println!(
+                    "Damaged review store (no lock file): {}",
+                    review_render::escape_display(file)
+                );
+            }
+            for finding in &removal.findings {
+                match finding.earlier {
+                    // Not at its path with its identity: relative paths, never full ones.
+                    Some(root) => println!(
+                        "Open finding in the earlier folder {} ({}:{}): {}",
+                        review_render::escape_display(&finding.workspace),
+                        root.dev,
+                        root.ino,
+                        review_render::escape_display(&finding.path)
+                    ),
+                    None => println!(
+                        "Open finding {}",
+                        review_render::display_full(&finding.workspace, &finding.path)
+                    ),
+                }
+            }
+            for run in &removal.runs {
+                println!(
+                    "Run file {} ({}{})",
+                    run.name,
+                    run.state,
+                    run.workspace
+                        .as_deref()
+                        .map(|w| format!(" in {}", review_render::escape_display(w)))
+                        .unwrap_or_default()
+                );
+            }
+            for claim in &removal.claims {
+                println!("Claim file {claim}");
+            }
+            for temp in &removal.temps {
+                println!(
+                    "Interrupted write {} (removed by the next launch)",
+                    review_render::escape_display(temp)
+                );
+            }
+            for unknown in &removal.unknown {
+                println!(
+                    "Unknown file {} (not a file of the review store)",
+                    review_render::escape_display(unknown)
+                );
+            }
+            for (workspace, count) in &removal.acknowledged {
+                println!(
+                    "Record with only acknowledged keys in {} ({count})",
+                    review_render::escape_display(workspace)
+                );
+            }
+            for (workspace, count) in &removal.kept {
+                println!(
+                    "Record with only owned entries in {} ({count})",
+                    review_render::escape_display(workspace)
+                );
+            }
+            println!("{verb} {} (review store)", dir.display());
+        }
+        Err(error) if dry => println!(
+            "Would not remove {} (review store): {}",
+            dir.display(),
+            error.message
+        ),
+        Err(error) => failures.push(error.message),
+    }
+}
+
 fn confirm(args: &UninstallArgs, plan: &Plan) -> Result<bool> {
     if args.yes || args.dry_run {
         return Ok(true);
@@ -531,6 +634,57 @@ pub async fn run(args: &UninstallArgs, store: Option<PathBuf>) -> Result<()> {
     execute(&env, &loc, args, &plan, user_path.map(|(_, kind)| kind)).await
 }
 
+/// What `ww uninstall` prints for the data part, and the failures it adds. Every entry is shown
+/// with what really happened to it (`Removed`, `Would remove`, `Kept`, `Protected`, `Failed`,
+/// with the reason), and every skipped line is shown. The failures are the errors of the purge
+/// plus, in a real run, one failure when a `network-hosts` entry was not removed or the kind was
+/// skipped: that list holds approvals for every project, and they may still be in effect. Only
+/// that kind carries authority; leftovers of other kinds are shown but do not fail the run. The
+/// decision uses the entry's kind and disposition, never message text.
+fn render_data_report(report: &cli_data::PurgeReport, dry: bool) -> (Vec<String>, Vec<String>) {
+    use cli_data::Disposition;
+    let mut lines = Vec::new();
+    for entry in &report.entries {
+        let what = format!("{} ({})", entry.item.path.display(), entry.item.kind.name());
+        let reason = entry.reason();
+        let with_reason = |label: &str| {
+            if reason.is_empty() {
+                format!("{label} {what}")
+            } else {
+                format!("{label} {what}: {reason}")
+            }
+        };
+        lines.push(match entry.disposition() {
+            Disposition::Removed => format!("Removed {what}"),
+            Disposition::WouldRemove => format!("Would remove {what}"),
+            Disposition::Kept => with_reason("Kept"),
+            Disposition::Protected => with_reason("Protected"),
+            Disposition::Failed => with_reason("Failed"),
+        });
+    }
+    for line in &report.skipped {
+        lines.push(format!("Skipped {line}"));
+    }
+    let mut failures = report.errors.clone();
+    if !dry {
+        let hosts_left = report.entries.iter().any(|entry| {
+            entry.item.kind == DataKind::NetworkHosts
+                && !matches!(
+                    entry.disposition(),
+                    Disposition::Removed | Disposition::WouldRemove
+                )
+        }) || report.skipped_kinds.contains(&DataKind::NetworkHosts);
+        if hosts_left {
+            failures.push(
+                "the global network approvals (network-hosts) may still be in effect; \
+                 `ww data list --kind network-hosts` shows what is left"
+                    .to_owned(),
+            );
+        }
+    }
+    (lines, failures)
+}
+
 async fn execute(
     env: &Env,
     loc: &Locations,
@@ -539,7 +693,6 @@ async fn execute(
     path_kind: Option<u32>,
 ) -> Result<()> {
     let dry = args.dry_run;
-    let verb = |done: &'static str, would: &'static str| if dry { would } else { done };
     if !confirm(args, plan)? {
         println!("Cancelled; nothing was changed.");
         return Ok(());
@@ -554,18 +707,16 @@ async fn execute(
             orphaned: false,
         };
         let report = cli_data::run_purge(loc, DataKind::All, &selector, true, dry).await?;
-        for entry in &report.entries {
-            println!(
-                "{} {} ({})",
-                verb("Removed", "Would remove"),
-                entry.item.path.display(),
-                entry.item.kind.name()
-            );
+        let (lines, data_failures) = render_data_report(&report, dry);
+        for line in &lines {
+            println!("{line}");
         }
-        failures.extend(report.errors);
+        failures.extend(data_failures);
         if report.entries.is_empty() {
             println!("No stored data found.");
         }
+        #[cfg(unix)]
+        review_store_step(loc, dry, &mut failures);
     } else {
         println!("Stored data kept (--keep-data); `ww data list` shows where it is.");
     }
@@ -679,31 +830,82 @@ mod tests {
     }
     fn env(windows: bool, dir: Option<PathBuf>, exe: Option<PathBuf>) -> Env {
         Env {
-            install_dir_override: dir,
-            local_app_data: None,
+            install_dir: dir,
             home: None,
             windows,
             current_exe: exe,
+            ignored: Vec::new(),
         }
     }
 
+    fn args(keep_data: bool) -> UninstallArgs {
+        UninstallArgs {
+            dry_run: true,
+            remove_path: false,
+            keep_data,
+            yes: true,
+        }
+    }
+
+    /// The install folder itself follows `user_dirs::install_dir_from` (its tests hold the
+    /// matrix); the plan shows exactly that folder.
     #[test]
-    fn install_dir_follows_the_installers() {
-        let base = PathBuf::from("base");
-        let mut e = env(true, None, None);
-        e.local_app_data = Some(base.clone());
-        assert_eq!(
-            install_dir(&e),
-            Some(base.join("Programs").join("werkWorker").join("bin"))
+    fn the_plan_uses_the_resolved_install_folder() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bin = fixture.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let e = env(false, Some(bin.clone()), None);
+        let planned = plan(&e, &Locations::default(), &args(true), None).unwrap();
+        assert_eq!(planned.install_dir, Some(bin));
+        let planned = plan(
+            &env(false, None, None),
+            &Locations::default(),
+            &args(true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(planned.install_dir, None);
+    }
+
+    #[test]
+    fn the_plan_refuses_an_ignored_variable_and_names_it() {
+        let ignored = |variable: &'static str| {
+            let mut e = env(false, None, None);
+            e.ignored = vec![user_dirs::Ignored {
+                variable,
+                value: "rel".into(),
+                reason: user_dirs::Reason::Relative,
+            }];
+            e
+        };
+        let error = plan(
+            &ignored("WERK_WORKER_INSTALL_DIR"),
+            &Locations::default(),
+            &args(true),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "cleanup_path");
+        assert!(
+            error.message.contains("WERK_WORKER_INSTALL_DIR"),
+            "{}",
+            error.message
         );
-        e.install_dir_override = Some(PathBuf::from("custom"));
-        assert_eq!(install_dir(&e), Some(PathBuf::from("custom")));
-        let mut unix = env(false, None, None);
-        unix.home = Some(PathBuf::from("h"));
-        assert_eq!(
-            install_dir(&unix),
-            Some(PathBuf::from("h").join(".local/bin"))
-        );
+        // A variable of a stored-data folder matters unless the data is kept.
+        let loc = Locations {
+            ignored: vec![cli_data::IgnoredVariable {
+                variable: "XDG_DATA_HOME".into(),
+                value: "rel".into(),
+                using: None,
+            }],
+            ..Default::default()
+        };
+        let none = env(false, None, None);
+        let error = plan(&none, &loc, &args(false), None).err().unwrap();
+        assert_eq!(error.code, "cleanup_path");
+        assert!(error.message.contains("XDG_DATA_HOME"), "{}", error.message);
+        assert!(plan(&none, &loc, &args(true), None).is_ok());
     }
 
     #[test]
@@ -762,6 +964,35 @@ mod tests {
     }
 
     #[test]
+    fn the_macos_helper_goes_with_the_main_binaries_and_never_alone() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bin = fixture.path().join("bin");
+        fake_binary(&bin.join("ww"));
+        fake_binary(&bin.join("werk-worker"));
+        fs::write(bin.join(MACOS_TREE_HELPER), b"helper").unwrap();
+        let plan = plan_binaries(&env(false, Some(bin.clone()), None), &bin).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert!(
+            plan.iter()
+                .all(|binary| binary.action == BinaryAction::Remove)
+        );
+        assert!(
+            plan.iter()
+                .any(|binary| binary.path.ends_with(MACOS_TREE_HELPER))
+        );
+        // Without a verified main binary the helper is not touched; a missing one is not listed.
+        let lone = fixture.path().join("lone");
+        fs::create_dir_all(&lone).unwrap();
+        fs::write(lone.join(MACOS_TREE_HELPER), b"helper").unwrap();
+        let plan = plan_binaries(&env(false, Some(lone.clone()), None), &lone).unwrap();
+        assert!(matches!(plan[0].action, BinaryAction::Skip(_)));
+        let linux_like = fixture.path().join("linux");
+        fake_binary(&linux_like.join("ww"));
+        let plan = plan_binaries(&env(false, Some(linux_like.clone()), None), &linux_like).unwrap();
+        assert_eq!(plan.len(), 1);
+    }
+
+    #[test]
     fn plan_refuses_repositories_and_target() {
         let fixture = tempfile::tempdir().unwrap();
         let repo_bin = fixture.path().join("repo/bin");
@@ -806,5 +1037,177 @@ mod tests {
         assert!(script.contains("\r\n"));
         let percent = delayed_delete_script(&[PathBuf::from("C:\\50%\\ww.exe")], &[]);
         assert!(percent.contains("50%%"));
+    }
+
+    /// Review net-5 M-4: what `ww uninstall` prints for the data part is what the purge did,
+    /// and a global approval that was not removed ends the run with an error.
+    mod data_report {
+        use super::*;
+        use crate::cli_data::{Item, Outcome, PurgeReport};
+
+        fn outcome(kind: DataKind, name: &str, action: &str) -> Outcome {
+            Outcome {
+                item: Item::for_test(kind, PathBuf::from(name)),
+                action: action.to_owned(),
+            }
+        }
+
+        fn report(entries: Vec<Outcome>) -> PurgeReport {
+            PurgeReport {
+                entries,
+                ..Default::default()
+            }
+        }
+
+        const HINT: &str = "ww data list --kind network-hosts";
+
+        #[test]
+        fn removed_and_would_remove_lines_say_what_the_purge_did() {
+            let entries = || {
+                vec![
+                    outcome(DataKind::NetworkHosts, "network-hosts.json", "removed"),
+                    outcome(DataKind::Stray, "a.tmp", "would remove"),
+                ]
+            };
+            let (lines, failures) = render_data_report(&report(entries()), false);
+            assert_eq!(
+                lines,
+                [
+                    "Removed network-hosts.json (network-hosts)",
+                    "Would remove a.tmp (stray)"
+                ]
+            );
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        #[test]
+        fn a_protected_list_and_a_kept_lock_are_shown_and_fail_a_real_run_only() {
+            let entries = || {
+                vec![
+                    outcome(
+                        DataKind::NetworkHosts,
+                        "network-hosts.json",
+                        "protected: it is a link",
+                    ),
+                    outcome(
+                        DataKind::NetworkHosts,
+                        "network-hosts.lock",
+                        "kept: the host list exists",
+                    ),
+                ]
+            };
+            let (lines, failures) = render_data_report(&report(entries()), false);
+            assert_eq!(
+                lines,
+                [
+                    "Protected network-hosts.json (network-hosts): it is a link",
+                    "Kept network-hosts.lock (network-hosts): the host list exists"
+                ]
+            );
+            assert_eq!(
+                failures.len(),
+                1,
+                "one summary, not one per entry: {failures:?}"
+            );
+            assert!(failures[0].contains(HINT), "{failures:?}");
+            assert!(
+                failures[0].contains("may still be in effect"),
+                "{failures:?}"
+            );
+            // A dry run reports and fails nothing.
+            let (lines, failures) = render_data_report(&report(entries()), true);
+            assert_eq!(lines.len(), 2);
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        #[test]
+        fn a_failed_delete_of_the_list_fails_with_the_reason_shown() {
+            let failed = outcome(DataKind::NetworkHosts, "network-hosts.json", "failed: busy");
+            let (lines, failures) = render_data_report(&report(vec![failed]), false);
+            assert_eq!(lines, ["Failed network-hosts.json (network-hosts): busy"]);
+            assert!(failures.iter().any(|f| f.contains(HINT)), "{failures:?}");
+        }
+
+        #[test]
+        fn a_skipped_network_hosts_kind_is_shown_and_fails_a_real_run() {
+            let skipped = |kind: DataKind, line: &str| PurgeReport {
+                skipped: vec![line.to_owned()],
+                skipped_kinds: vec![kind],
+                ..Default::default()
+            };
+            let hosts = skipped(
+                DataKind::NetworkHosts,
+                "network-hosts: in use: another process is changing the host list",
+            );
+            let (lines, failures) = render_data_report(&hosts, false);
+            assert_eq!(
+                lines,
+                ["Skipped network-hosts: in use: another process is changing the host list"]
+            );
+            assert!(failures.iter().any(|f| f.contains(HINT)), "{failures:?}");
+            assert!(render_data_report(&hosts, true).1.is_empty());
+            // Another kind that was skipped is shown and fails nothing here.
+            let other = skipped(DataKind::SandboxCargoCache, "sandbox-cargo-cache: busy");
+            let (lines, failures) = render_data_report(&other, false);
+            assert_eq!(lines, ["Skipped sandbox-cargo-cache: busy"]);
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        #[test]
+        fn a_protected_entry_of_another_kind_is_shown_without_a_failure() {
+            let entries = vec![outcome(
+                DataKind::Stray,
+                "left.tmp",
+                "protected: it is a link",
+            )];
+            let (lines, failures) = render_data_report(&report(entries), false);
+            assert_eq!(lines, ["Protected left.tmp (stray): it is a link"]);
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        /// The real purge of a symlinked list (a stow-style setup): the list is protected and
+        /// stays, the rendering says so and the run fails; nothing says "Removed".
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_symlinked_list_is_reported_as_protected_and_fails_the_uninstall() {
+            use crate::cli_data::{Locations, Selector};
+            use std::time::Duration;
+            use werk_worker::net_proxy::{allowlist::grant_for, user_hosts};
+            let dir = tempfile::tempdir().unwrap();
+            let folder = fs::canonicalize(dir.path()).unwrap().join("cfg/werkworker");
+            let list = folder.join(user_hosts::FILE_NAME);
+            let mut grant = grant_for("github.com");
+            grant.preapproved = true;
+            user_hosts::add(&list, &[grant]).unwrap();
+            let target = folder.join("target.json");
+            fs::rename(&list, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &list).unwrap();
+            let loc = Locations {
+                config_dir: Some(folder.clone()),
+                network_hosts: Some(list.clone()),
+                network_hosts_wait: Some(Duration::from_millis(300)),
+                ..Default::default()
+            };
+            let selector = Selector {
+                id: None,
+                all: true,
+                expired: false,
+                orphaned: false,
+            };
+            let report = cli_data::run_purge(&loc, DataKind::All, &selector, true, false)
+                .await
+                .unwrap();
+            let (lines, failures) = render_data_report(&report, false);
+            assert!(fs::symlink_metadata(&list).is_ok() && target.exists());
+            let shown = lines.join("\n");
+            assert!(shown.contains("Protected"), "{shown}");
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.starts_with("Removed") && l.contains("network-hosts.json")),
+                "{shown}"
+            );
+            assert!(failures.iter().any(|f| f.contains(HINT)), "{failures:?}");
+        }
     }
 }

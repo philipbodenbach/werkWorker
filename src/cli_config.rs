@@ -17,14 +17,43 @@ struct SavedPolicy {
     delegation_level: Option<DelegationLevel>,
 }
 
-fn policy_path(workspace: &runtime::Workspace) -> Result<PathBuf> {
-    Ok(crate::cli_setup::settings_path()?
-        .parent()
-        .expect("config parent")
+impl SavedPolicy {
+    /// What is written for a folder. `net.proxy` grants are never stored here (design 3.1):
+    /// network approvals come from the process session hosts and the user host list, so a
+    /// saved file cannot bring one back for a replaced or copied folder. Denies are kept.
+    fn for_saving(
+        workspace_identity: String,
+        mut policy: HostPolicy,
+        delegation_level: Option<DelegationLevel>,
+    ) -> Self {
+        net_proxy::strip_net_proxy_grants(&mut policy);
+        Self {
+            workspace_identity,
+            policy,
+            delegation_level,
+        }
+    }
+
+    /// What a saved file means. Files written before this rule can still hold `net.proxy`
+    /// grants (also ones the user edited in by hand); they are not read.
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut saved: Self = serde_json::from_slice(bytes)?;
+        net_proxy::strip_net_proxy_grants(&mut saved.policy);
+        Ok(saved)
+    }
+}
+
+fn policy_path(anchor: &std::path::Path, workspace: &runtime::Workspace) -> Result<PathBuf> {
+    Ok(policy_file(anchor, &workspace.identity))
+}
+
+/// The saved-grants file of the folder object `identity` below `anchor`.
+fn policy_file(anchor: &std::path::Path, identity: &str) -> PathBuf {
+    anchor
         .join("workspace-access")
         // v2 keys refer to the directory object, not its spelling. Legacy
         // path-keyed grants are not transferred to a replacement directory.
-        .join(format!("v2-{}.json", fingerprint(&workspace.identity))))
+        .join(format!("v2-{}.json", fingerprint(&identity)))
 }
 
 /// Project markers that suggest multi-process toolchains.
@@ -51,8 +80,16 @@ fn hint_file(config_dir: &std::path::Path, identity: &str) -> PathBuf {
         .join(format!("hint-v2-{}.json", fingerprint(&identity)))
 }
 
+/// The hint carries no authority: a file that is missing, untrusted, too large or unparsable
+/// leaves the hint shown (design D-H5).
 async fn hint_dismissed(config_dir: &std::path::Path, identity: &str) -> bool {
-    let Ok(bytes) = crate::cli_setup::read_settings(&hint_file(config_dir, identity)).await else {
+    let Ok(Some(bytes)) = crate::cli_config_files::read(
+        config_dir,
+        &hint_file(config_dir, identity),
+        crate::cli_config_files::MAX_BYTES,
+    )
+    .await
+    else {
         return false;
     };
     serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -65,10 +102,7 @@ pub async fn sandbox_hint(
     identity: &str,
     tree_applies: bool,
 ) -> Option<&'static str> {
-    let config_dir = crate::cli_setup::settings_path()
-        .ok()?
-        .parent()?
-        .to_path_buf();
+    let config_dir = crate::cli_config_files::config_anchor().ok()?;
     sandbox_hint_in(
         &config_dir,
         workspace,
@@ -99,15 +133,13 @@ async fn sandbox_hint_in(
 
 /// Remember that the user does not want the hint for this workspace.
 pub async fn dismiss_sandbox_hint(identity: &str) -> Result<()> {
-    let config_dir = crate::cli_setup::settings_path()?
-        .parent()
-        .expect("config parent")
-        .to_path_buf();
+    let config_dir = crate::cli_config_files::config_anchor()?;
     dismiss_sandbox_hint_in(&config_dir, identity).await
 }
 
 async fn dismiss_sandbox_hint_in(config_dir: &std::path::Path, identity: &str) -> Result<()> {
-    crate::cli_setup::save(
+    crate::cli_config_files::write_json(
+        config_dir,
         &hint_file(config_dir, identity),
         &serde_json::json!({"workspace_identity": identity, "sandbox_hint_dismissed": true}),
     )
@@ -115,20 +147,37 @@ async fn dismiss_sandbox_hint_in(config_dir: &std::path::Path, identity: &str) -
 }
 
 async fn load_saved(workspace: &runtime::Workspace) -> Result<Option<SavedPolicy>> {
+    load_saved_in(&crate::cli_config_files::config_anchor()?, workspace).await
+}
+
+/// The saved grants of `workspace` below `anchor`. A missing file grants nothing (`None`). A file
+/// that fails the trust check, is too large or cannot be read is a **loud error**: the grants are
+/// never used and never silently dropped, and the message (the one of `trusted_file`, with the
+/// fix of design D-H14) says what to do. A file that does not parse is an error as well.
+async fn load_saved_in(
+    anchor: &std::path::Path,
+    workspace: &runtime::Workspace,
+) -> Result<Option<SavedPolicy>> {
     workspace.revalidate().await?;
     if !workspace.supports_persistent_identity() {
         // No durable incarnation: never import old approvals into a new live
         // allocation. Fresh sessions continue with explicitly selected policy.
         return Ok(None);
     }
-    let bytes = match crate::cli_setup::read_settings(&policy_path(workspace)?).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let saved: SavedPolicy = serde_json::from_slice(&bytes)?;
+    let saved = read_saved_file(anchor, &policy_path(anchor, workspace)?).await?;
     workspace.revalidate().await?;
-    Ok((saved.workspace_identity == workspace.identity).then_some(saved))
+    Ok(saved.filter(|saved| saved.workspace_identity == workspace.identity))
+}
+
+/// The file part of [`load_saved_in`]: the trusted read and the parse of the file at `path`.
+async fn read_saved_file(
+    anchor: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<Option<SavedPolicy>> {
+    match crate::cli_config_files::read(anchor, path, crate::cli_config_files::MAX_BYTES).await? {
+        Some(bytes) => Ok(Some(SavedPolicy::parse(&bytes)?)),
+        None => Ok(None),
+    }
 }
 
 pub async fn load_policy(workspace: &runtime::Workspace) -> Result<Option<HostPolicy>> {
@@ -149,27 +198,52 @@ pub async fn session_metadata(
     Ok(metadata)
 }
 
+/// Saves `policy` as the grants of `workspace`. The saved grants are read first (to keep the
+/// delegation preference), so a grants file that fails the trust check makes every save fail
+/// loudly with the message of `trusted_file` (design D-H5: grants are loud, never replaced
+/// behind the user's back).
 pub async fn save_policy(workspace: &runtime::Workspace, policy: HostPolicy) -> Result<()> {
-    let preference = load_saved(workspace)
-        .await?
-        .and_then(|s| s.delegation_level);
-    save_preferences(workspace, policy, preference).await
+    save_policy_in(
+        &crate::cli_config_files::config_anchor()?,
+        workspace,
+        policy,
+    )
+    .await
 }
 
-async fn save_preferences(
+async fn save_policy_in(
+    anchor: &std::path::Path,
+    workspace: &runtime::Workspace,
+    policy: HostPolicy,
+) -> Result<()> {
+    let preference = load_saved_in(anchor, workspace)
+        .await?
+        .and_then(|s| s.delegation_level);
+    save_preferences_in(anchor, workspace, policy, preference).await
+}
+
+async fn save_preferences_in(
+    anchor: &std::path::Path,
     workspace: &runtime::Workspace,
     policy: HostPolicy,
     delegation_level: Option<DelegationLevel>,
 ) -> Result<()> {
     workspace.require_persistent_identity()?;
     workspace.revalidate().await?;
-    crate::cli_setup::save(
-        &policy_path(workspace)?,
-        &SavedPolicy {
-            workspace_identity: workspace.identity.clone(),
-            policy,
-            delegation_level,
-        },
+    write_saved_file(anchor, &workspace.identity, policy, delegation_level).await
+}
+
+/// The file part of [`save_preferences_in`]: the trusted write of the grants of `identity`.
+async fn write_saved_file(
+    anchor: &std::path::Path,
+    identity: &str,
+    policy: HostPolicy,
+    delegation_level: Option<DelegationLevel>,
+) -> Result<()> {
+    crate::cli_config_files::write_json(
+        anchor,
+        &policy_file(anchor, identity),
+        &SavedPolicy::for_saving(identity.to_owned(), policy, delegation_level),
     )
     .await
 }
@@ -376,17 +450,22 @@ pub struct Editor {
     saved_draft: String,
     saved_access: String,
     sandbox: crate::cli_sandbox::SandboxPanel,
+    /// The configuration folder of the user: profiles are read below it and grants saved there.
+    anchor: std::path::PathBuf,
 }
 
 impl Editor {
     pub async fn open(session: &SessionHandle) -> Result<Self> {
+        Self::open_in(session, &crate::cli_config_files::config_anchor()?).await
+    }
+
+    /// Like [`Editor::open`] with the configuration folder `anchor` given (tests inject one, so
+    /// no real profile or grants file is read or written).
+    pub async fn open_in(session: &SessionHandle, anchor: &std::path::Path) -> Result<Self> {
         let data = session.snapshot().await?;
         let workspace = session_workspace(&data).await?;
         let project = Project::load(&data.workspace).await?;
-        let global = crate::cli_setup::settings_path()?
-            .parent()
-            .expect("config parent")
-            .to_path_buf();
+        let global = anchor.to_path_buf();
         // Start from each preset's tool/skill set; explicit permission choices
         // are retained when the user later activates a preset.
         let mut presets = project.clone();
@@ -450,6 +529,7 @@ impl Editor {
             saved_draft,
             saved_access,
             sandbox: Default::default(),
+            anchor: global,
         })
     }
 
@@ -806,7 +886,8 @@ impl Editor {
                     .save_in_workspace(&self.workspace, &config)
                     .await?;
                 self.project = Project::load(&self.workspace.path).await?;
-                save_preferences(
+                save_preferences_in(
+                    &self.anchor,
                     &self.workspace,
                     session.snapshot().await?.policy,
                     Some(self.delegation_level),
@@ -877,18 +958,21 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut editor = Editor::open(&session).await.unwrap();
-        let old_key = policy_path(&editor.workspace).unwrap();
+        // An injected configuration folder: no real profile or grants file is read.
+        let anchor = directory.path().join("werkworker");
+        let mut editor = Editor::open_in(&session, &anchor).await.unwrap();
+        let anchor = anchor.as_path();
+        let old_key = policy_path(anchor, &editor.workspace).unwrap();
         std::fs::rename(&path, directory.path().join("original")).unwrap();
         std::fs::create_dir(&path).unwrap();
         let replacement = runtime::Workspace::open(&path).await.unwrap();
-        assert_ne!(old_key, policy_path(&replacement).unwrap());
+        assert_ne!(old_key, policy_path(anchor, &replacement).unwrap());
         assert_eq!(
             save_defaults(&session).await.unwrap_err().code,
             "workspace_conflict"
         );
         assert_eq!(
-            Editor::open(&session).await.err().unwrap().code,
+            Editor::open_in(&session, anchor).await.err().unwrap().code,
             "workspace_conflict"
         );
         assert_eq!(
@@ -943,7 +1027,8 @@ mod tests {
             )
             .unwrap();
 
-            let mut editor = Editor::open(&session).await.unwrap();
+            let anchor = global.path().join("werkworker");
+            let mut editor = Editor::open_in(&session, &anchor).await.unwrap();
             assert_eq!(editor.profile.prompt, prompt);
             assert!(!editor.is_dirty());
             editor.tab = 0;
@@ -996,41 +1081,98 @@ mod tests {
         assert!(!sandbox_hint_applies(true, false, true, true), "dismissed");
     }
 
+    fn proxy_grant(host: &str) -> policy::CapabilityGrant {
+        net_proxy::allowlist::grant_for(host)
+    }
+
+    /// Design 3.1: a saved file never carries a `net.proxy` grant, in either direction.
+    #[test]
+    fn saved_policies_drop_net_proxy_grants_on_save_and_on_load() {
+        let mut policy = HostPolicy {
+            grants: vec![
+                proxy_grant("a.example.com"),
+                policy::CapabilityGrant {
+                    tool: "files.write".into(),
+                    resource: "src".into(),
+                    ..proxy_grant("x.example.com")
+                },
+            ],
+            remembered_grants: vec![proxy_grant("b.example.com")],
+            hard_denied_tools: vec!["net.proxy".into()],
+            ..Default::default()
+        };
+        policy
+            .tool_permissions
+            .insert("net.proxy".into(), ToolPermission::Deny);
+
+        // Save: what is serialized has no net.proxy grant; the denies are written.
+        let saved = SavedPolicy::for_saving("id".into(), policy.clone(), None);
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("example.com"), "{text}");
+        assert!(text.contains("files.write"), "{text}");
+        let back = SavedPolicy::parse(&bytes).unwrap();
+        assert_eq!(back.policy.grants.len(), 1);
+        assert!(back.policy.remembered_grants.is_empty());
+        assert_eq!(back.policy.hard_denied_tools, ["net.proxy"]);
+        assert_eq!(
+            back.policy.tool_permissions.get("net.proxy"),
+            Some(&ToolPermission::Deny)
+        );
+
+        // Load: an older file (or a hand-edited one) with net.proxy grants is not read.
+        let old = serde_json::to_vec(&SavedPolicy {
+            workspace_identity: "id".into(),
+            policy,
+            delegation_level: None,
+        })
+        .unwrap();
+        assert!(String::from_utf8_lossy(&old).contains("a.example.com"));
+        let loaded = SavedPolicy::parse(&old).unwrap();
+        assert_eq!(loaded.workspace_identity, "id");
+        assert_eq!(loaded.policy.grants.len(), 1);
+        assert_eq!(loaded.policy.grants[0].tool, "files.write");
+        assert!(loaded.policy.remembered_grants.is_empty());
+    }
+
     #[tokio::test]
     async fn sandbox_hint_is_dismissed_once_per_workspace() {
-        let config = tempfile::tempdir().unwrap();
+        // The anchor is a folder of its own, not the shared temp folder, whose ACL a machine may
+        // have changed (such a folder fails the trust rule on Windows).
+        let config_root = tempfile::tempdir().unwrap();
+        let config = config_root.path().join("werkworker");
         let workspace = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let plain = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("Cargo.toml"), "").unwrap();
         std::fs::write(other.path().join("package.json"), "").unwrap();
         assert_eq!(
-            sandbox_hint_in(config.path(), workspace.path(), "a", false, true).await,
+            sandbox_hint_in(&config, workspace.path(), "a", false, true).await,
             Some(SANDBOX_HINT)
         );
         assert_eq!(
-            sandbox_hint_in(config.path(), workspace.path(), "a", true, true).await,
+            sandbox_hint_in(&config, workspace.path(), "a", true, true).await,
             None
         );
         assert_eq!(
-            sandbox_hint_in(config.path(), plain.path(), "p", false, true).await,
+            sandbox_hint_in(&config, plain.path(), "p", false, true).await,
             None
         );
         assert_eq!(
-            sandbox_hint_in(config.path(), workspace.path(), "a", false, false).await,
+            sandbox_hint_in(&config, workspace.path(), "a", false, false).await,
             None
         );
-        dismiss_sandbox_hint_in(config.path(), "a").await.unwrap();
+        dismiss_sandbox_hint_in(&config, "a").await.unwrap();
         assert_eq!(
-            sandbox_hint_in(config.path(), workspace.path(), "a", false, true).await,
+            sandbox_hint_in(&config, workspace.path(), "a", false, true).await,
             None
         );
         assert_eq!(
-            sandbox_hint_in(config.path(), other.path(), "b", false, true).await,
+            sandbox_hint_in(&config, other.path(), "b", false, true).await,
             Some(SANDBOX_HINT)
         );
         // The file sits in the access folder and names its workspace for `ww data`.
-        let files: Vec<_> = std::fs::read_dir(config.path().join("workspace-access"))
+        let files: Vec<_> = std::fs::read_dir(config.join("workspace-access"))
             .unwrap()
             .flatten()
             .collect();
@@ -1038,5 +1180,270 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
         assert_eq!(value["workspace_identity"], "a");
+    }
+
+    /// The saved grants and the hint below an injected anchor (design D-H4, D-H5).
+    #[cfg(unix)]
+    mod trusted_files {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::{Path, PathBuf};
+
+        struct Fixture {
+            _dir: tempfile::TempDir,
+            anchor: PathBuf,
+            /// The identity of the folder object the files belong to. (The workspace object
+            /// itself has no persistent identity on every file system, so the file part is
+            /// tested without it.)
+            identity: String,
+            grants: PathBuf,
+            hint: PathBuf,
+        }
+
+        fn mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn names(folder: &Path) -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// A 0700 anchor with saved grants and a dismissed hint for one workspace, both 0600.
+        async fn fixture() -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let identity = "folder-object-1".to_owned();
+            let anchor = dir.path().join("werkworker");
+            write_saved_file(&anchor, &identity, Access::Ask.policy(), None)
+                .await
+                .unwrap();
+            dismiss_sandbox_hint_in(&anchor, &identity).await.unwrap();
+            let grants = policy_file(&anchor, &identity);
+            let hint = hint_file(&anchor, &identity);
+            Fixture {
+                _dir: dir,
+                anchor,
+                identity,
+                grants,
+                hint,
+            }
+        }
+
+        async fn grants(f: &Fixture) -> Result<Option<SavedPolicy>> {
+            read_saved_file(&f.anchor, &f.grants).await
+        }
+
+        async fn save_grants(f: &Fixture) -> Result<()> {
+            write_saved_file(&f.anchor, &f.identity, Access::Read.policy(), None).await
+        }
+
+        async fn hint_is_dismissed(f: &Fixture) -> bool {
+            hint_dismissed(&f.anchor, &f.identity).await
+        }
+
+        #[tokio::test]
+        async fn the_baseline_reads_the_grants_and_the_dismissed_hint() {
+            let f = fixture().await;
+            assert!(grants(&f).await.unwrap().is_some());
+            assert!(hint_is_dismissed(&f).await);
+            assert_eq!(
+                std::fs::metadata(&f.grants).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        /// A missing file grants nothing: no grants, and the hint is shown. Reading creates
+        /// nothing.
+        #[tokio::test]
+        async fn missing_files_mean_no_grants_and_a_shown_hint() {
+            let f = fixture().await;
+            std::fs::remove_file(&f.grants).unwrap();
+            std::fs::remove_file(&f.hint).unwrap();
+            assert!(grants(&f).await.unwrap().is_none());
+            assert!(!hint_is_dismissed(&f).await);
+            assert!(names(f.grants.parent().unwrap()).is_empty());
+            // Not even the anchor: a reader never creates a folder.
+            let nowhere = f.anchor.join("elsewhere");
+            assert!(
+                read_saved_file(&nowhere, &policy_file(&nowhere, &f.identity))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!nowhere.exists());
+        }
+
+        /// D-H5 row `workspace-access/v2-*.json`: untrusted is a loud error that carries the
+        /// message of `trusted_file` (the fix), unchanged.
+        #[tokio::test]
+        async fn grants_of_mode_0666_are_a_loud_error_with_the_fix() {
+            let f = fixture().await;
+            mode(&f.grants, 0o666);
+            let error = grants(&f).await.err().expect("must fail");
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            assert!(
+                error.message.ends_with(&format!(
+                    "chmod go-w '{}', or delete it",
+                    f.grants.display()
+                )),
+                "{}",
+                error.message
+            );
+        }
+
+        #[tokio::test]
+        async fn a_link_as_the_grants_file_is_a_loud_error() {
+            let f = fixture().await;
+            let real = f.anchor.join("real.json");
+            std::fs::rename(&f.grants, &real).unwrap();
+            symlink(&real, &f.grants).unwrap();
+            let error = grants(&f).await.err().expect("must fail");
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            assert!(error.message.contains("is a link"), "{}", error.message);
+            assert!(error.message.contains("Replace the link with a real file"));
+        }
+
+        #[tokio::test]
+        async fn an_anchor_of_mode_0775_makes_the_grants_a_loud_error_with_the_folder_fix() {
+            let f = fixture().await;
+            mode(&f.anchor, 0o775);
+            let error = grants(&f).await.err().expect("must fail");
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            assert!(
+                error.message.ends_with(&format!(
+                    "run: find '{}' -type d -exec chmod go-w {{}} +",
+                    f.anchor.display()
+                )),
+                "{}",
+                error.message
+            );
+            mode(&f.anchor, 0o700);
+        }
+
+        #[tokio::test]
+        async fn grants_that_do_not_parse_are_an_error() {
+            let f = fixture().await;
+            std::fs::write(&f.grants, b"{ not json").unwrap();
+            assert!(grants(&f).await.is_err());
+        }
+
+        /// The hint has no authority: an untrusted file leaves it shown, whatever it says.
+        #[tokio::test]
+        async fn an_untrusted_or_unparsable_hint_file_leaves_the_hint_shown() {
+            let f = fixture().await;
+            mode(&f.hint, 0o666);
+            assert!(!hint_is_dismissed(&f).await, "mode 0666");
+            mode(&f.hint, 0o600);
+            assert!(hint_is_dismissed(&f).await);
+            let real = f.anchor.join("real.json");
+            std::fs::rename(&f.hint, &real).unwrap();
+            symlink(&real, &f.hint).unwrap();
+            assert!(!hint_is_dismissed(&f).await, "link");
+            std::fs::remove_file(&f.hint).unwrap();
+            std::fs::rename(&real, &f.hint).unwrap();
+            assert!(hint_is_dismissed(&f).await);
+            mode(&f.anchor, 0o775);
+            assert!(!hint_is_dismissed(&f).await, "anchor 0775");
+            mode(&f.anchor, 0o700);
+            std::fs::write(&f.hint, b"{ not json").unwrap();
+            assert!(!hint_is_dismissed(&f).await, "does not parse");
+        }
+
+        /// The file-level writers (`write_saved_file`, `dismiss_sandbox_hint_in`) replace an
+        /// existing untrusted file in a correct chain with a 0600 file. This is not what a save of
+        /// the product does with grants: `save_policy` reads them first and refuses (see
+        /// `save_policy_refuses_over_untrusted_grants_and_changes_nothing`).
+        #[tokio::test]
+        async fn the_file_writers_replace_untrusted_grants_and_hint_files() {
+            let f = fixture().await;
+            mode(&f.grants, 0o666);
+            mode(&f.hint, 0o666);
+            save_grants(&f).await.unwrap();
+            dismiss_sandbox_hint_in(&f.anchor, &f.identity)
+                .await
+                .unwrap();
+            for file in [&f.grants, &f.hint] {
+                assert_eq!(
+                    std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{}",
+                    file.display()
+                );
+            }
+            assert!(grants(&f).await.unwrap().is_some());
+            assert!(hint_is_dismissed(&f).await);
+        }
+
+        /// D-H5: grants are loud. `save_policy` reads the saved grants first, so an untrusted
+        /// grants file makes the save fail with the message of `trusted_file`, and nothing is
+        /// changed. Uses a real `Workspace` with an injected anchor. Linux only: only a folder on
+        /// ext4 has a persistent identity there (macOS and other file systems keep no saved
+        /// grants), so on any other file system the test prints `SKIP` and returns.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn save_policy_refuses_over_untrusted_grants_and_changes_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("work");
+            std::fs::create_dir(&folder).unwrap();
+            let workspace = runtime::Workspace::open(&folder).await.unwrap();
+            if !workspace.supports_persistent_identity() {
+                eprintln!("SKIP: this folder has no persistent identity (not ext4)");
+                return;
+            }
+            let anchor = dir.path().join("werkworker");
+            // Baseline: a trusted (absent) file saves, and the saved grants load again.
+            save_policy_in(&anchor, &workspace, Access::Ask.policy())
+                .await
+                .unwrap();
+            assert!(load_saved_in(&anchor, &workspace).await.unwrap().is_some());
+            let file = policy_path(&anchor, &workspace).unwrap();
+            mode(&file, 0o666);
+            let before = std::fs::read(&file).unwrap();
+            let error = save_policy_in(&anchor, &workspace, Access::Read.policy())
+                .await
+                .expect_err("a save over untrusted grants must fail");
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!("chmod go-w '{}', or delete it", file.display())),
+                "{}",
+                error.message
+            );
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                before,
+                "the file is unchanged"
+            );
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o666,
+                "nothing replaced the file"
+            );
+        }
+
+        /// A failing folder is reported and never written into.
+        #[tokio::test]
+        async fn a_save_into_a_0775_anchor_or_access_folder_is_refused_and_writes_nothing() {
+            let f = fixture().await;
+            let access = f.grants.parent().unwrap().to_path_buf();
+            for folder in [f.anchor.clone(), access.clone()] {
+                mode(&folder, 0o775);
+                let before = names(&access);
+                let error = save_grants(&f).await.unwrap_err();
+                assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+                assert!(
+                    dismiss_sandbox_hint_in(&f.anchor, &f.identity)
+                        .await
+                        .is_err()
+                );
+                mode(&folder, 0o700);
+                assert_eq!(before, names(&access), "nothing was written");
+            }
+        }
     }
 }

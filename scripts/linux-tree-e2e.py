@@ -11,12 +11,16 @@ unless --keep is given; the host configuration of the user is never touched, bec
 sandbox is selected with --native-sandbox-config.
 
 With --network the crate also depends on one small registry crate (`itoa`, pinned) and Cargo
-runs online: the script approves the `rust` host group for its own temporary workspace
-(`ww sandbox net allow --preset rust --project --yes`), so the run reaches crates.io only
-through the run's host proxy (needs internet access). The approval is saved in a private
-configuration folder (XDG_CONFIG_HOME of the checked commands lives in the scratch folder, never
-in your own configuration), is revoked host by host at the end, also when the run fails, and the
-script proves that the grants file is gone.
+runs online through one route that is the same on every platform: the script approves the `rust`
+hosts (`index.crates.io`, `static.crates.io`) in the user host list of its private configuration
+folder (`ww sandbox net allow --global --preset rust --yes`; XDG_CONFIG_HOME of the checked
+commands lives in the scratch folder, never in your own configuration), and the run reads that
+list like any `ww run`, so it reaches crates.io only through the run's host proxy (needs internet
+access). At the end, also when the run or the approval failed, the script withdraws the
+approval: `ww sandbox net revoke --global <host>` for each host, then `ww data purge --kind
+network-hosts --orphaned` (the last revoke leaves the lock file), and it proves on disk that
+`<config>/werkworker/` holds no `network-hosts.json`, no `network-hosts.lock` and no
+`network-hosts.json.*.tmp` (`network_hosts_gone`).
 
 Needs bubblewrap, a systemd user session with delegated pids and memory controllers and a
 Rust toolchain (see docs/linux-process-tree.md). Build `ww` first (cargo build --bin ww).
@@ -98,8 +102,13 @@ BACKEND = "bubblewrap-tree"
 MARKERS = ["E2E_GRANDCHILD_OK", "E2E_WORKSPACE_WRITE_OK", "E2E_OUTSIDE_WRITE_DENIED",
            "E2E_NETWORK_DENIED", "test result: ok. 4 passed; 0 failed;"]
 NETWORK_MARKERS = MARKERS[:-1] + ["E2E_CRATE_DOWNLOADED", "test result: ok. 5 passed; 0 failed;"]
-# `ww sandbox net allow --preset rust`: the hosts of the preset, revoked one by one at the end.
-NETWORK_HOSTS = ["index.crates.io", "static.crates.io", "crates.io"]
+# The hosts of the `rust` preset (port 443), revoked one by one at the end: the two download
+# hosts cargo needs. `crates.io` itself (the API host of `cargo publish`) is not part of it.
+NETWORK_HOSTS = ["index.crates.io", "static.crates.io"]
+# The files of the user host list in `<config>/werkworker/` (design 3.7): the list, its lock and
+# the temporary files of its writes, `network-hosts.json.<id>.tmp`.
+LIST_NAME = "network-hosts.json"
+LOCK_NAME = "network-hosts.lock"
 
 
 def default_toolchain(rustup_home=None, home=None):
@@ -150,27 +159,89 @@ def parse_args(argv=None):
     parser.add_argument("--bin", type=Path, default=Path(__file__).resolve().parents[1] / "target/debug")
     parser.add_argument("--keep", action="store_true", help="Keep the generated crate and run files")
     parser.add_argument("--network", action="store_true",
-                        help="Approve the rust hosts for the test workspace and let Cargo download "
-                             "a pinned crate through the run's proxy (needs internet access)")
+                        help="Approve the rust hosts in the private user host list and let Cargo "
+                             "download a pinned crate through the run's proxy (needs internet access)")
     return parser.parse_args(argv)
 
 
-def config_env(config_home):
-    """Environment of the checked `ww` commands with a private configuration folder."""
-    return {**os.environ, "XDG_CONFIG_HOME": str(config_home)}
+def config_env(config_home, home=None, environ=None):
+    """Environment of the checked `ww` commands: private configuration folder, private HOME."""
+    env = dict(os.environ if environ is None else environ)
+    env["XDG_CONFIG_HOME"] = str(config_home)
+    if home is not None:
+        env["HOME"] = str(home)
+        # Hermetic: the caller's own XDG folders must never receive a review store or any other
+        # state of the checked commands. They live inside the private HOME.
+        home_path = Path(home)
+        env["XDG_STATE_HOME"] = str(home_path / ".local" / "state")
+        env["XDG_DATA_HOME"] = str(home_path / ".local" / "share")
+        env["XDG_CACHE_HOME"] = str(home_path / ".cache")
+    return env
 
 
-def grants_files(config_home):
-    """The saved network approvals below a private configuration folder (empty when none)."""
-    folder = Path(config_home) / "werkworker" / "workspace-access"
+def is_network_hosts_file(name):
+    """Whether a file name in `<config>/werkworker/` belongs to the user host list."""
+    return name in (LIST_NAME, LOCK_NAME) or (
+        name.startswith(LIST_NAME + ".") and name.endswith(".tmp") and len(name) > len(LIST_NAME) + 5)
+
+
+def network_list_file(config_home):
+    return Path(config_home) / "werkworker" / LIST_NAME
+
+
+def network_hosts_files(config_home):
+    """The files of the user host list below a private configuration folder (empty when none).
+
+    Only the list, its lock and the temporary files of its writes count; anything else in the
+    folder does not. A folder that cannot be read is reported as one entry, so that the proof
+    fails instead of passing.
+    """
+    folder = Path(config_home) / "werkworker"
     try:
-        return sorted(str(path) for path in folder.glob("net-v2-*.json"))
-    except OSError:
+        names = [path.name for path in folder.iterdir()]
+    except FileNotFoundError:
         return []
+    except OSError as error:
+        return [f"{folder}: cannot be read ({error})"]
+    return sorted(str(folder / name) for name in names if is_network_hosts_file(name))
 
 
-def net_command(ww, workspace, *action):
-    return [str(ww), "--workspace", str(workspace), "sandbox", "net", *action]
+def net_command(ww, *action):
+    return [str(ww), "sandbox", "net", *action]
+
+
+def approve_command(ww):
+    return net_command(ww, "allow", "--global", "--preset", "rust", "--yes")
+
+
+def revoke_command(ww, host):
+    return net_command(ww, "revoke", "--global", host)
+
+
+def purge_command(ww):
+    """The last revoke deletes the list and leaves its lock file; this removes it."""
+    return [str(ww), "data", "purge", "--kind", "network-hosts", "--orphaned"]
+
+
+def run_quiet(command, env, cwd=None, timeout=120):
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
+        return {"exit": done.returncode, "stdout_tail": done.stdout[-500:], "stderr_tail": done.stderr[-1000:]}
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"exit": None, "error": str(error), "stderr_tail": ""}
+
+
+def withdraw_network_hosts(ww, env, config_home, cwd=None, run=run_quiet):
+    """Withdraws the approval and proves it on disk, in this order: revoke each host, purge the
+    lock file that the last revoke leaves, then look at the folder. Every step is recorded (exit
+    code, stderr tail) and none is assumed from another."""
+    steps = {"revokes": {}}
+    for host in NETWORK_HOSTS:
+        steps["revokes"][host] = run(revoke_command(ww, host), env, cwd=cwd, timeout=60)
+    steps["purge"] = run(purge_command(ww), env, cwd=cwd, timeout=60)
+    steps["files_left"] = network_hosts_files(config_home)
+    steps["network_hosts_gone"] = not steps["files_left"]
+    return steps
 
 
 def tool_turn(tool, arguments):
@@ -197,8 +268,12 @@ def receipt_ok(receipt, network=False):
             and receipt.get("cleanup_confirmed") is True)
     if network:
         # The proxy counted at least one tunnel (index and download are two or more).
-        allowed = (receipt.get("network") or {}).get("allowed_connections")
+        observed = receipt.get("network") or {}
+        allowed = observed.get("allowed_connections")
         good = good and isinstance(allowed, int) and allowed >= 1
+        # The run started with exactly the two hosts of the list, when the receipt says.
+        if "hosts_approved" in observed:
+            good = good and observed["hosts_approved"] == len(NETWORK_HOSTS)
     return good
 
 
@@ -225,19 +300,24 @@ def main():
                "/usr/e2e-outside-probe.txt",
                "/opt/toolchain/e2e-outside-probe.txt"]
     ww = args.bin / "ww"
-    # With --network the approval lives in a private configuration folder inside the scratch
-    # folder; nothing of it can reach the user's own configuration.
+    # Hermetic in both modes (design 15.5 M-6): the configuration (with --network it holds the
+    # approval), HOME, the state home (the review store of the guarded launch), the data and
+    # the cache folders all live inside the scratch folder; nothing of it can reach the user's
+    # own folders. Every checked command runs with this environment.
     config_home = scratch / "config"
-    env = config_env(config_home) if network else None
+    private_home = scratch / "home"
+    config_home.mkdir(mode=0o700)
+    private_home.mkdir(mode=0o700)
+    env = config_env(config_home, private_home)
     result = {"passed": False, "crate": str(crate), "toolchain": str(toolchain), "network": network}
     try:
         if network:
-            allowed = subprocess.run(
-                net_command(ww, workspace, "allow", "--preset", "rust", "--project", "--yes"),
-                capture_output=True, text=True, timeout=60, env=env)
-            result["net_allow_exit"] = allowed.returncode
-            if allowed.returncode != 0 or len(grants_files(config_home)) != 1:
-                result["error"] = "could not approve the rust hosts: " + allowed.stderr[-1000:]
+            # The one route of every platform: the hosts go into the user host list of the
+            # private configuration, and the run reads it like any `ww run`.
+            approved = run_quiet(approve_command(ww), env, cwd=workspace, timeout=60)
+            result["net_allow"] = approved
+            if approved["exit"] != 0 or not network_list_file(config_home).is_file():
+                result["error"] = "could not approve the rust hosts: " + approved.get("stderr_tail", "")
                 return result
         (crate / "src").mkdir(parents=True)
         (crate / "Cargo.toml").write_text(render_cargo_toml(network), encoding="utf-8")
@@ -309,18 +389,11 @@ def main():
         for path in outside:
             Path(path).unlink(missing_ok=True)
         if network:
-            # Revoke host by host (also after a failed run or a failed approval), then prove on
-            # disk that no grants file is left. Never assumed from the exit codes.
-            for host in NETWORK_HOSTS:
-                try:
-                    revoked = subprocess.run(net_command(ww, workspace, "revoke", host),
-                                             capture_output=True, text=True, timeout=60, env=env)
-                    result.setdefault("revokes", {})[host] = {
-                        "exit": revoked.returncode, "stderr_tail": revoked.stderr[-500:]}
-                except (OSError, subprocess.SubprocessError) as error:
-                    result.setdefault("revoke_errors", []).append(f"{host}: {error}")
-            result["grants_left"] = grants_files(config_home)
-            result["grants_revoked"] = not result["grants_left"]
+            # Also after a failed run or a failed approval: revoke each host, purge the lock
+            # file, then prove on disk that the list, its lock and its temporary files are
+            # gone. Never assumed from the exit codes.
+            result["net_withdraw"] = withdraw_network_hosts(ww, env, config_home, cwd=workspace)
+            result["network_hosts_gone"] = result["net_withdraw"]["network_hosts_gone"]
         if not args.keep:
             for _ in range(5):
                 shutil.rmtree(workspace, ignore_errors=True)
@@ -344,4 +417,4 @@ if __name__ == "__main__":
     outcome = main()
     print(json.dumps(outcome, indent=2))
     sys.exit(0 if (outcome.get("passed") and outcome.get("cleaned_up", True)
-                   and outcome.get("grants_revoked", True)) else 1)
+                   and outcome.get("network_hosts_gone", True)) else 1)

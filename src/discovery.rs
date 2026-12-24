@@ -87,6 +87,7 @@ pub(crate) async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> Resu
     let mut rows = Vec::new();
     let mut seen = 0;
     let mut skipped = 0;
+    let mut skipped_protected = 0;
     let mut has_more = false;
     let mut bytes_read = 0;
     let mut scan_limited = scan_limited;
@@ -101,9 +102,29 @@ pub(crate) async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> Resu
         let candidates = if finding {
             vec![json!(file)]
         } else {
-            let Ok(bytes) = ctx.workspace.read(&file, 1_048_576).await else {
-                skipped += 1;
+            // Discovery already skips refused-read entries; this is the second line of defence.
+            // Content of a file whose read is not free (secrets) is never returned: reading
+            // it needs a one-time approval that a directory-wide search cannot ask for.
+            if crate::protected_paths::access_in_workspace(&file, &ctx.workspace.path, false)
+                != crate::protected_paths::Access::Free
+            {
+                skipped_protected += 1;
                 continue;
+            }
+            // A file with several names (hard links) may be a protected file under another
+            // name: it is skipped like one, unless it lies in `.git` or a dependency tree.
+            let several =
+                crate::protected_paths::several_names_allowed(&file, &ctx.workspace.path, false);
+            let bytes = match ctx.workspace.read_with(&file, 1_048_576, several).await {
+                Ok(bytes) => bytes,
+                Err(error) if error.code == "protected_path" => {
+                    skipped_protected += 1;
+                    continue;
+                }
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
             };
             bytes_read += bytes.len();
             if bytes_read > 32 * 1024 * 1024 {
@@ -165,7 +186,7 @@ pub(crate) async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> Resu
     let next = has_more.then_some(offset + rows.len());
     Ok(
         json!({if finding {"paths"} else {"matches"}: rows,"offset":offset,"next_offset":next,
-        "has_more":has_more,"scan_limited":scan_limited,"skipped_files":skipped,"recursive":recursive,
+        "has_more":has_more,"scan_limited":scan_limited,"skipped_files":skipped,"skipped_protected":skipped_protected,"recursive":recursive,
         "hint":"Follow next_offset with the same query; narrow path/include if scan_limited. Results reflect current files. Read matched line ranges before editing."}),
     )
 }

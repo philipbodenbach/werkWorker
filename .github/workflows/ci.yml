@@ -80,6 +80,8 @@ jobs:
           # Exercise the custom-host-port positive control on this SIP-relaxed
           # runner; the regression must not pass via the SIP-protected branch.
           WERK_REQUIRE_CUSTOM_MACH_HOST_PORT: ${{ runner.os == 'macOS' && '1' || '0' }}
+          # A job-private state home: no test may use (or leave anything in) a real review store.
+          XDG_STATE_HOME: ${{ runner.temp }}/ww-state
         run: |
           import subprocess
           import sys
@@ -88,7 +90,34 @@ jobs:
               ["cargo", "test", "--locked", "--lib", "parallel::tests"],
               ["cargo", "test", "--locked", "--lib", "runtime::macos::"],
               ["cargo", "test", "--locked", "--lib", "runtime::windows"],
-              ["cargo", "test", "--locked", "--no-fail-fast", "--test", "platform", "--test", "native_workspace", "--test", "sandbox_contract", "--test", "native_coding", "--test", "native_lifecycle", "--test", "native_policy", "--test", "contracts", "--test", "provider_routing", "--test", "provider_transport", "--test", "provider_execution_policy", "--test", "macos_process", "--test", "windows_sandbox"],
+              ["cargo", "test", "--locked", "--lib", "trusted_file::"],
+              ["cargo", "test", "--locked", "--lib", "native_host_config::"],
+              ["cargo", "test", "--locked", "--lib", "net_proxy::user_hosts::"],
+              ["cargo", "test", "--locked", "--lib", "net_proxy::effective::"],
+              ["cargo", "test", "--locked", "--lib", "api::net_merge_tests"],
+              ["cargo", "test", "--locked", "--lib", "net_proxy::allowlist::strip_tests"],
+              ["cargo", "test", "--locked", "--lib", "net_proxy::allowlist::digest_tests"],
+              ["cargo", "test", "--locked", "--lib", "net_proxy::allowlist::preset_tests"],
+              ["cargo", "test", "--locked", "--lib", "runtime::sandbox_contract::hosts_digest_tests"],
+              ["cargo", "test", "--locked", "--lib", "net_proxy::grants::"],
+              ["cargo", "test", "--locked", "--lib", "error_guide::"],
+              ["cargo", "test", "--locked", "--bin", "ww", "cli_net_flags::"],
+              ["cargo", "test", "--locked", "--bin", "ww", "cli_sandbox_net::"],
+              ["cargo", "test", "--locked", "--bin", "ww", "cli_sandbox::"],
+              ["cargo", "test", "--locked", "--bin", "ww", "cli_data::tests::network_hosts"],
+              ["cargo", "test", "--locked", "--bin", "ww", "cli_uninstall::tests::data_report"],
+              ["cargo", "test", "--locked", "--test", "data_cli", "network_hosts_kind"],
+              ["cargo", "test", "--locked", "--lib", "net_hosts_refusal_tests"],
+              ["cargo", "test", "--locked", "--lib", "runtime::net_failure"],
+              ["cargo", "test", "--locked", "--lib", "runtime::net_rule_tests"],
+              ["cargo", "test", "--locked", "--lib", "runtime::sandbox_contract::network_proxy_report_tests"],
+              ["cargo", "test", "--locked", "--lib", "user_dirs::"],
+              ["cargo", "test", "--locked", "--lib", "observability::key::"],
+              ["cargo", "test", "--locked", "--bin", "ww", "cli_config_files::"],
+              ["cargo", "test", "--locked", "--test", "data_cli", "data_list_names_a_relative_appdata_it_ignored"],
+              ["cargo", "test", "--locked", "--test", "cleanup_cli", "tree_orphans_of_the_fixture_base"],
+              ["cargo", "test", "--locked", "--test", "cleanup_cli", "a_bad_tree_base_variable_is_an_error_that_names_it"],
+              ["cargo", "test", "--locked", "--no-fail-fast", "--test", "platform", "--test", "native_workspace", "--test", "sandbox_contract", "--test", "native_coding", "--test", "native_lifecycle", "--test", "native_policy", "--test", "contracts", "--test", "provider_routing", "--test", "provider_transport", "--test", "provider_execution_policy", "--test", "macos_process", "--test", "windows_sandbox", "--test", "net_flags", "--test", "sandbox_net_cli"],
           ]
           if sys.platform == "win32":
               commands[-1].extend(["--test", "permissions"])
@@ -103,10 +132,70 @@ jobs:
               else:
                   if result.returncode != 0:
                       failed = True
+          # Second layer (design 16.4): every real-sandbox test injects its own store, so the
+          # job-private state home must still hold no file.
+          import os
+          import pathlib
+
+          store = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "werk-worker" / "sandbox-review"
+          leftovers = [p for p in store.rglob("*") if p.is_file()] if store.is_dir() else []
+          if leftovers:
+              print("A test wrote into the review store of the runner:", file=sys.stderr, flush=True)
+              for leftover in leftovers:
+                  print(f"  {leftover}", file=sys.stderr, flush=True)
+              failed = True
           sys.exit(1 if failed else 0)
       - name: Report macOS native denial evidence
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native_integration.outcome == 'failure' }}
         run: python scripts/macos-native-diagnostics.py
+      - name: Test the macOS process-tree profile
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: python
+        env:
+          REQUIRE_MACOS_TREE: "1"
+          REQUIRE_SANDBOX: "1"
+          XDG_STATE_HOME: ${{ runner.temp }}/ww-state
+        run: |
+          import subprocess
+          import sys
+
+          # Build ww and the helper first: the end-to-end script runs them from target/debug and
+          # reads the developer directory with `xcode-select -p` (a versioned Xcode_*.app here).
+          # Every command runs even after a failure; the offline run comes before the online one.
+          commands = [
+              ["cargo", "build", "--locked", "--bin", "ww", "--bin", "ww-macos-tree-supervisor"],
+              ["cargo", "test", "--locked", "--no-fail-fast", "--test", "macos_process_tree", "--test", "macos_tree_run", "--test", "macos_tree_supervisor"],
+              ["cargo", "test", "--locked", "--lib", "runtime::macos_tree"],
+              ["cargo", "test", "--locked", "--test", "macos_host_config"],
+              ["cargo", "test", "--locked", "--lib", "native_host_config"],
+              ["cargo", "test", "--locked", "--bin", "ww", "--", "cli_sandbox_macos", "macos_tree_tests"],
+              ["python3", "scripts/macos-tree-e2e.py"],
+              ["python3", "scripts/macos-tree-e2e.py", "--network"],
+          ]
+          failed = False
+          for command in commands:
+              print("+ " + " ".join(command), flush=True)
+              try:
+                  result = subprocess.run(command, check=False)
+              except OSError as error:
+                  print(f"Cannot start {command[0]}: {error}", file=sys.stderr, flush=True)
+                  failed = True
+              else:
+                  if result.returncode != 0:
+                      failed = True
+          # Second layer (design 16.4): every real-sandbox test injects its own store, so the
+          # job-private state home must still hold no file.
+          import os
+          import pathlib
+
+          store = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "werk-worker" / "sandbox-review"
+          leftovers = [p for p in store.rglob("*") if p.is_file()] if store.is_dir() else []
+          if leftovers:
+              print("A test wrote into the review store of the runner:", file=sys.stderr, flush=True)
+              for leftover in leftovers:
+                  print(f"  {leftover}", file=sys.stderr, flush=True)
+              failed = True
+          sys.exit(1 if failed else 0)
       - name: Check native SDK and lint
         if: ${{ !cancelled() && runner.os != 'Linux' }}
         shell: python
@@ -173,6 +262,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo "REQUIRE_SANDBOX=1" >> "$GITHUB_ENV"
           echo "WERK_WORKER_BWRAP=/usr/bin/bwrap" >> "$GITHUB_ENV"
+          echo "XDG_STATE_HOME=$RUNNER_TEMP/ww-state" >> "$GITHUB_ENV"
       - name: Lint and test with real Linux sandbox
         if: runner.os == 'Linux'
         run: |
@@ -196,7 +286,7 @@ jobs:
           test -S "/run/user/$uid/bus"
           export XDG_RUNTIME_DIR="/run/user/$uid"
           cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
-          cargo nextest run --locked --test linux_process_tree --no-fail-fast
+          cargo nextest run --locked --test linux_process_tree --no-fail-fast --test-threads=1
           # The gate, listener and seccomp tests are library unit tests that skip without
           # REQUIRE_LINUX_TREE; run them here as well.
           cargo nextest run --locked --lib --no-fail-fast -E 'test(/linux_tree|linux_netns|linux_seccomp/)'
@@ -243,6 +333,17 @@ jobs:
           /tmp/worker-install/bin/werk-worker profiles inspect coding-basic
           /tmp/worker-install/bin/werk-worker skills inspect ticket-drafting
           /tmp/worker-install/bin/ww --store /tmp/worker-short.sqlite run --demo "short command smoke"
+      - name: Check that no test used the review store of the runner
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          # Second layer (design 16.4): every real-sandbox test injects its own store, so the
+          # job-private state home must still hold no file.
+          store="$XDG_STATE_HOME/werk-worker/sandbox-review"
+          if [ -d "$store" ] && [ -n "$(find "$store" -type f -print -quit)" ]; then
+            echo "A test wrote into the review store of the runner:" >&2
+            find "$store" -type f >&2
+            exit 1
+          fi
 
   windows_process_tree:
     # Full native acceptance of the Windows process-tree profile. It needs Windows 11 x64, an

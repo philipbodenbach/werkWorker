@@ -11,6 +11,7 @@
 //! The child never execs, so `O_CLOEXEC` protects nothing in it. Between `fork` and `_exit` it
 //! therefore makes raw, async-signal-safe system calls only (the host is multi-threaded), and
 //! the first thing it does is to close every descriptor it does not need.
+use super::net_failure::Detail;
 use super::*;
 use std::fs::File;
 use std::net::TcpListener;
@@ -24,11 +25,19 @@ const NS_GET_USERNS: libc::c_ulong = 0xb701;
 const NS_GET_OWNER_UID: libc::c_ulong = 0xb704;
 const SIOCGSKNS: libc::c_ulong = 0x894c;
 
-fn unavailable(detail: impl std::fmt::Display) -> WorkerError {
-    WorkerError::new(
-        "network_unavailable",
-        format!("The job network namespace listener could not be opened: {detail}"),
-    )
+fn unavailable(detail: Detail) -> WorkerError {
+    super::net_failure::unavailable(super::net_failure::Reason::Listener, detail)
+}
+
+/// A fixed sentence as the detail of the failure.
+fn fixed(text: &'static str) -> WorkerError {
+    unavailable(Detail::Fixed(text))
+}
+
+/// The kind of the I/O error as the detail of the failure (never its message, which can name a
+/// path).
+fn failed(error: &std::io::Error) -> WorkerError {
+    unavailable(Detail::of(error))
 }
 
 /// The user namespace that owns the job's network namespace must belong to this user; a
@@ -52,18 +61,19 @@ struct ChildPlan {
     fd_slot: *mut libc::c_int,
 }
 
-/// Steps of the child; its exit code is the number of the step that failed. Code 1 never
-/// fires: `close_others` cannot report failure (its fallback loop ignores EBADF by design).
+/// Steps of the child, as the fixed failure sentence of each; its exit code is the number of the
+/// step that failed. Code 1 never fires: `close_others` cannot report failure (its fallback
+/// loop ignores EBADF by design).
 const STEPS: [&str; 9] = [
-    "done",
-    "closing inherited descriptors",
-    "joining the job's user namespace",
-    "joining the job's network namespace",
-    "creating the socket",
-    "binding the loopback address",
-    "listening",
-    "passing the socket to the host",
-    "binding the loopback address before the interface is up",
+    "the helper failed after its last step",
+    "the helper failed while closing inherited descriptors",
+    "the helper failed while joining the job's user namespace",
+    "the helper failed while joining the job's network namespace",
+    "the helper failed while creating the socket",
+    "the helper failed while binding the loopback address",
+    "the helper failed while listening",
+    "the helper failed while passing the socket to the host",
+    "the helper failed while binding the loopback address before the interface is up",
 ];
 
 /// Exit code of the helper when `bind` fails with `EADDRNOTAVAIL`: bubblewrap has not brought
@@ -283,9 +293,7 @@ fn receive_fd(sock: RawFd) -> Result<Option<OwnedFd>> {
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(unavailable(format!(
-                "receiving the listener failed: {error}"
-            )));
+            return Err(failed(&error));
         }
     }
     let mut found: Option<OwnedFd> = None;
@@ -310,23 +318,21 @@ fn receive_fd(sock: RawFd) -> Result<Option<OwnedFd>> {
     }
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
         // `found` closes whatever did arrive.
-        return Err(unavailable("listener handoff truncated"));
+        return Err(fixed("listener handoff truncated"));
     }
     Ok(found)
 }
 
-fn describe_exit(status: libc::c_int) -> String {
+fn describe_exit(status: libc::c_int) -> &'static str {
     if libc::WIFEXITED(status) {
-        let code = libc::WEXITSTATUS(status);
-        let step = STEPS
-            .get(code as usize)
+        STEPS
+            .get(libc::WEXITSTATUS(status) as usize)
             .copied()
-            .unwrap_or("an unknown step");
-        format!("the helper failed while {step} (exit code {code})")
+            .unwrap_or("the helper failed in an unknown step")
     } else if libc::WIFSIGNALED(status) {
-        format!("the helper was killed by signal {}", libc::WTERMSIG(status))
+        "the helper was killed by a signal"
     } else {
-        "the helper ended abnormally".to_string()
+        "the helper ended abnormally"
     }
 }
 
@@ -335,7 +341,7 @@ fn exit_error(status: libc::c_int) -> WorkerError {
     if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == EXIT_LOOPBACK_DOWN {
         return WorkerError::new(LOOPBACK_DOWN, describe_exit(status));
     }
-    unavailable(describe_exit(status))
+    fixed(describe_exit(status))
 }
 
 /// Open the listener in the job's network namespace. Bubblewrap reports the sandbox before it
@@ -348,7 +354,7 @@ pub(super) fn listen_in(child_pid: u32, port: u16, timeout: Duration) -> Result<
         match listen_once(child_pid, port, left.max(Duration::from_millis(100))) {
             Err(error) if error.code == LOOPBACK_DOWN => {
                 if std::time::Instant::now() >= deadline {
-                    return Err(unavailable(
+                    return Err(fixed(
                         "the loopback interface of the job did not come up in time",
                     ));
                 }
@@ -360,38 +366,29 @@ pub(super) fn listen_in(child_pid: u32, port: u16, timeout: Duration) -> Result<
 }
 
 fn listen_once(child_pid: u32, port: u16, timeout: Duration) -> Result<TcpListener> {
-    let net = File::open(format!("/proc/{child_pid}/ns/net")).map_err(|error| {
-        unavailable(format!("cannot open the job's network namespace: {error}"))
-    })?;
-    let net_inode = inode(&net)
-        .map_err(|error| unavailable(format!("cannot stat the job's namespace: {error}")))?;
+    let net = File::open(format!("/proc/{child_pid}/ns/net")).map_err(|error| failed(&error))?;
+    let net_inode = inode(&net).map_err(|error| failed(&error))?;
     let own = File::open("/proc/self/ns/net")
         .and_then(|file| inode(&file))
-        .map_err(|error| {
-            unavailable(format!("cannot read the host's network namespace: {error}"))
-        })?;
+        .map_err(|error| failed(&error))?;
     if net_inode == own {
-        return Err(unavailable(
+        return Err(fixed(
             "the job shares the host's own network namespace; it would not be isolated",
         ));
     }
-    let owner = ioctl_fd(net.as_raw_fd(), NS_GET_USERNS)
-        .map_err(|error| unavailable(format!("cannot find the namespace owner: {error}")))?;
+    let owner = ioctl_fd(net.as_raw_fd(), NS_GET_USERNS).map_err(|error| failed(&error))?;
     let mut owner_uid: u32 = 0;
     // SAFETY: NS_GET_OWNER_UID writes one uid_t through the pointer.
     let result = unsafe { libc::ioctl(owner.as_raw_fd(), NS_GET_OWNER_UID as _, &mut owner_uid) };
     if result < 0 {
-        return Err(unavailable(format!(
-            "cannot read the namespace owner: {}",
-            std::io::Error::last_os_error()
-        )));
+        return Err(failed(&std::io::Error::last_os_error()));
     }
     // SAFETY: geteuid has no preconditions.
     let euid = unsafe { libc::geteuid() };
     if !owner_ok(owner_uid, euid) {
-        return Err(unavailable(format!(
-            "the job's user namespace is owned by uid {owner_uid}, not by this user ({euid}); a setuid bubblewrap is not supported"
-        )));
+        return Err(fixed(
+            "the job's user namespace is not owned by this user; a setuid bubblewrap is not supported",
+        ));
     }
 
     let mut pair = [0 as libc::c_int; 2];
@@ -405,10 +402,7 @@ fn listen_once(child_pid: u32, port: u16, timeout: Duration) -> Result<TcpListen
         )
     };
     if result != 0 {
-        return Err(unavailable(format!(
-            "cannot create the socket pair: {}",
-            std::io::Error::last_os_error()
-        )));
+        return Err(failed(&std::io::Error::last_os_error()));
     }
     // SAFETY: socketpair returned two fresh descriptors that nothing else owns.
     let (parent_end, child_end) =
@@ -468,10 +462,7 @@ fn listen_once(child_pid: u32, port: u16, timeout: Duration) -> Result<TcpListen
     // SAFETY: the child only calls child_main, which makes raw system calls and never returns.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        return Err(unavailable(format!(
-            "cannot fork the helper: {}",
-            std::io::Error::last_os_error()
-        )));
+        return Err(failed(&std::io::Error::last_os_error()));
     }
     if pid == 0 {
         // SAFETY: we are the child right after fork; see child_main.
@@ -486,17 +477,12 @@ fn listen_once(child_pid: u32, port: u16, timeout: Duration) -> Result<TcpListen
         Ok(readable) => readable,
         Err(error) => {
             helper.kill_and_reap();
-            return Err(unavailable(format!(
-                "waiting for the helper failed: {error}"
-            )));
+            return Err(failed(&error));
         }
     };
     if !readable {
         helper.kill_and_reap();
-        return Err(unavailable(format!(
-            "the helper did not answer within {} ms",
-            timeout.as_millis()
-        )));
+        return Err(fixed("the helper did not answer in time"));
     }
     let received = match receive_fd(parent_end.as_raw_fd()) {
         Ok(received) => received,
@@ -508,12 +494,12 @@ fn listen_once(child_pid: u32, port: u16, timeout: Duration) -> Result<TcpListen
     let Some(fd) = received else {
         // The helper closed without a descriptor: its exit code names the failed step.
         let status = helper.reap();
-        return Err(status.map_or_else(|| unavailable("the helper vanished"), exit_error));
+        return Err(status.map_or_else(|| fixed("the helper vanished"), exit_error));
     };
     match helper.reap() {
         Some(status) if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 => {}
         Some(status) => return Err(exit_error(status)),
-        None => return Err(unavailable("the helper vanished")),
+        None => return Err(fixed("the helper vanished")),
     }
 
     verify(&fd, port, net_inode)?;
@@ -543,21 +529,21 @@ fn socket_option(fd: RawFd, option: libc::c_int) -> std::io::Result<libc::c_int>
 /// the job's network namespace, whatever the helper claims.
 fn verify(fd: &OwnedFd, port: u16, net_inode: u64) -> Result<()> {
     let raw = fd.as_raw_fd();
-    let check = |what: &str, result: std::io::Result<bool>| -> Result<()> {
+    // `wrong` is the fixed sentence for a socket that fails the check; a check that cannot run
+    // reports the kind of its I/O error.
+    let check = |wrong: &'static str, result: std::io::Result<bool>| -> Result<()> {
         match result {
             Ok(true) => Ok(()),
-            Ok(false) => Err(unavailable(format!(
-                "the received descriptor failed the {what} check"
-            ))),
-            Err(error) => Err(unavailable(format!("the {what} check failed: {error}"))),
+            Ok(false) => Err(fixed(wrong)),
+            Err(error) => Err(failed(&error)),
         }
     };
     check(
-        "domain",
+        "the received descriptor is not an IPv4 socket",
         socket_option(raw, libc::SO_DOMAIN).map(|v| v == libc::AF_INET),
     )?;
     check(
-        "listening",
+        "the received descriptor is not a listening socket",
         socket_option(raw, libc::SO_ACCEPTCONN).map(|v| v == 1),
     )?;
     // SAFETY: a zeroed sockaddr_in is a valid out buffer.
@@ -578,11 +564,17 @@ fn verify(fd: &OwnedFd, port: u16, net_inode: u64) -> Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     };
-    check("address", name)?;
+    check(
+        "the received descriptor is not bound to the loopback address and port of the job",
+        name,
+    )?;
     let namespace = ioctl_fd(raw, SIOCGSKNS)
         .and_then(|ns| inode(&File::from(ns)))
         .map(|found| found == net_inode);
-    check("namespace", namespace)
+    check(
+        "the received descriptor does not live in the job's network namespace",
+        namespace,
+    )
 }
 
 #[cfg(test)]

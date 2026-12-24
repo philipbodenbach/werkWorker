@@ -448,12 +448,28 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
 - **Hard denies.** Explicit deny entries for the three SIDs, written after the allows:
   write access (`FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_WRITE_EA`, `FILE_WRITE_ATTRIBUTES`,
   `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, plus add-file, add-subdirectory and delete-child on
-  directories, inheritable) on `.git`, `.werkworker`, `.vscode`, `.husky` and
-  `.github\workflows` (reading stays possible), and read plus write on existing `.env*`,
-  `*.pem` and `*.key` files at any depth. Files created *later* (for example a new
-  `.env.local`) cannot be covered by an entry on the folder; the host file tools refuse such
-  paths as well. `--deny-file` extends the defaults with lines `write <relative path>` or
-  `secret <file name with at most one *>`.
+  directories, inheritable) on every entry of the
+  [protected-path table](security.md#the-protected-path-table) that exists: `.git`, `.vscode`,
+  `.husky`, `.github\workflows`, `.idea`, `.devcontainer`, `.pre-commit-config.yaml`,
+  `.cargo\config.toml`, `.cargo\config`, `rust-toolchain.toml`, `rust-toolchain`, `.npmrc`,
+  `.yarnrc.yml`, `.yarnrc` and `.pnpmfile.cjs` (reading stays possible), and read plus write
+  on `.werkworker` and on existing secret files at any depth (`.env*` without the three
+  templates `.env.example`, `.env.sample` and `.env.template`, `*.pem` and `*.key`). The list
+  is derived from the table, not typed here (`DenyList::default`,
+  `src/runtime/windows_attach.rs:306-322`); a change of the table changes it. File entries
+  (`.npmrc`, `.cargo\config.toml` and the others) are protected when they exist. A file made
+  *later* cannot be covered by an entry on the folder. The host file tools refuse such paths. A new
+  table-named object that the sandbox made (a new `.npmrc`, say) is found by the check after the
+  run and blocks the next start. A new secret file (for example a `.env.local` that you made) is
+  not a finding: the next start protects it with the same deny as at attach, also below
+  dependency trees and inside protected folders (not inside a protected folder that the sandbox
+  owns), and the receipt names it (see "The receipt"). A secret file that the sandbox made stays
+  open to it (see "Risks that remain"). `--deny-file` extends the
+  defaults with lines `write <relative path>` or `secret <file name with at most one *>`. A
+  project's own `secret .env*` line is a raw pattern: it hides the three templates too. Only
+  the built-in `.env*` pattern leaves them out (`windows_attach.rs:364-366`). The journal records
+  the project's patterns (`secret_patterns`, `raw_env_secret`), so that the scan at a later start
+  protects a new secret file by the same names.
   - **Every depth.** The built-in names match at every depth (nested repositories such as
     `projA\.git`, `projA\.github\workflows`, `tools\x\.vscode`); a nested match inside an
     already protected folder is not listed again. Paths added with `--deny-file` stay relative
@@ -464,15 +480,18 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     in such a directory stays allowed. The protected path itself denies the same three rights.
     Detach removes them with all other sandbox entries; launch verification checks them
     (`ancestors_denied` in the journal; older journals are not required to have them). Cost: the
-    sandbox cannot delete or rename those directories. Everything below a `node_modules` folder
-    is exempt from the nested name matching and from ancestor denies (so `npm ci` and package
-    updates work); secret patterns still apply there.
+    sandbox cannot delete or rename those directories. Everything below a dependency folder
+    (`node_modules`, `site-packages` or `dist-packages`, compared with the same fold as the
+    table) is exempt from the nested matching of repository and auto-run names and from ancestor
+    denies, so `npm ci`, `pip install` and package updates work. Secret patterns still apply
+    there, and so does `.werkworker`: it stays protected at any depth, also below a dependency
+    folder.
   - **`.werkworker` is host-only.** The folder (ww's API key file `secrets.json`, endpoint
     `werk-config.json`) at any depth is read AND write denied for the sandbox. Nothing in the
     sandbox payload path reads it: ww reads it in the host process.
-  - **Placeholders.** Missing protected directories at the root (`.werkworker`, `.git`,
-    `.vscode`, `.husky`, `.github\workflows`) are created empty at attach time and protected,
-    so the sandbox cannot create them itself: a `.git\config` with `core.fsmonitor` would run on
+  - **Placeholders.** Missing protected FOLDERS of the table at the root (`.werkworker`, `.git`,
+    `.vscode`, `.husky`, `.github\workflows`, `.idea`, `.devcontainer`) are created empty at
+    attach time and protected, so the sandbox cannot create them itself: a `.git\config` with `core.fsmonitor` would run on
     the user's next `git status`, a `.werkworker\werk-config.json` would redirect ww's model
     endpoint. An empty `.git` directory is not a valid repository (git skips it during
     discovery; `git init` still works in it). The preview lists them ("placeholder, removed on
@@ -484,13 +503,20 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     place. A resumed attach accepts an existing placeholder only if it is a plain, empty folder
     owned by the user; otherwise it stops with `attach_placeholder` naming it (never re-owned);
     a protected path with a file in the way (for example a file named `.github`) is reported as
-    NOT protected in the preview.
+    NOT protected in the preview. File entries of the table (`.npmrc`, `.cargo\config.toml` and the others)
+    get no placeholder: they are protected when they exist, and a sandbox-made one is a blocking
+    finding after the run (`DenyList::folder_entry`, `src/runtime/windows_attach.rs:422-441`).
+    A folder that was attached before the table grew has no `.idea` and `.devcontainer`
+    placeholders until you detach it and attach it again.
   - **Sandbox-created arming names.** The payload can create `sub\.git\config`
-    (`core.fsmonitor`), `.husky`, `.vscode` or `.werkworker` in a folder that has none. While
-    attached this is harmless (the owner is the sandbox account, git's ownership check refuses),
-    so detach does NOT hand such objects (or anything below them, at any depth) to the user: they
-    stay owned by the sandbox account and are listed in `problems` ("created by the sandbox, left
-    owned by the sandbox account; review before use", `left_sandbox_owned`).
+    (`core.fsmonitor`), `.husky`, `.vscode`, `.npmrc` or `.werkworker` in a folder that has none.
+    A repository folder `.git` that the sandbox made is inert while attached (the owner is the
+    sandbox account, git's ownership check refuses). Every other object with a table name that
+    the sandbox made is not inert, and outside dependency trees it blocks the next start (see
+    "Protected configuration that the sandbox wrote" below). Detach does NOT hand such objects
+    (or anything below them, at any depth) to the user: they stay owned by the sandbox account
+    and are listed in `problems` ("created by the sandbox, left owned by the sandbox account;
+    review before use", `left_sandbox_owned`).
   - **Sandbox-created objects with permissions only for the sandbox.** A program in the sandbox
     can create a file or folder whose permission list names only the sandbox principals. Detach
     removes those entries and hands the object to the user, but no allow entry that applies to
@@ -499,12 +525,19 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     deleted). Detach does not guess new permissions (it never re-inherits from a parent that may
     still carry sandbox entries); it succeeds and lists each such object in `problems` (after 20
     paths one "N more objects" line). The path is shown only as sanitized data, because the name
-    is chosen by the sandbox: no note contains a command with a path. The advice is generic (give
+    is chosen by the sandbox: no note contains a command with a path the sandbox chose (a command in
+    a text uses the literal `"<path>"`). The advice is generic (give
     the object the folder's normal permissions: Explorer, Properties, Security, Advanced, Enable
     inheritance, or `icacls` with `/reset` on that file). A hard-linked file or a link with
-    several names keeps its owner (the descriptor is shared): when the sandbox account still owns
-    it, the note says so and that taking ownership needs an elevated terminal (`takeown`, then
-    `icacls /reset`). A junction or symbolic link, whoever owns it, gets no reset advice at all
+    several names keeps its owner (the descriptor is shared). When the sandbox account still owns
+    it, there are two notes (`emptied_note`, `windows_attach.rs:3896-3917`):
+    - a file with a table name is protected configuration the sandbox wrote. The note gives the
+      way out of "Protected configuration that the sandbox wrote" (delete it) and says "Recreate it
+      yourself if you need it". It does not advise taking it over;
+    - any other file keeps the note that taking ownership needs an elevated terminal: `takeown`
+      on that file without `/r`, then `icacls` with `/reset` on that file.
+
+    A junction or symbolic link, whoever owns it, gets no reset advice at all
     (permission tools would act on its target): the note says to review it and delete the link if
     it is not needed. A name that ends with a dot or a space (which most Windows tools ignore) is
     flagged in the note. Links inside a kept workspace on removal get the same link note.
@@ -516,14 +549,15 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     user, so git's ownership check passes and VS Code reads it while still attached. The walk
     therefore adds an explicit, NON-inheritable deny of `DELETE` for the three sandbox SIDs to
     every folder that exists at attach time, the root included, except everything below a
-    `node_modules` folder (a folder named `node_modules` itself is covered). Rename and delete
+    dependency folder (`node_modules`, `site-packages` or `dist-packages`; a folder with such a
+    name itself is covered). Rename and delete
     both need `DELETE` on the folder (the grant has no `FILE_DELETE_CHILD`). The root is
     covered although its parent grants the sandbox nothing: the Modify grant includes `DELETE`
     on the root, and a rename inside the parent needs no right on the parent, so it could be
     renamed to `.git` next to the user's other folders (the entry goes with the restored
     descriptor at detach; launch verification checks it).
-    Known gap: a folder below `node_modules` (user-owned, written by the package manager) can
-    still be renamed into a protected name elsewhere; the exemption keeps `npm ci` working. Folders the sandbox creates are unaffected
+    Known gap: a folder below a dependency folder (user-owned, written by the package manager)
+    can still be renamed into a protected name elsewhere; the exemption keeps `npm ci` working. Folders the sandbox creates are unaffected
     (they only inherit the allow); files inside protected folders keep their inherited denies.
     Where a folder also needs the ancestor deny, the two are one widened entry. The entries are
     applied by the walk like the inherited grant, not recorded one by one: the journal holds
@@ -542,30 +576,37 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     R4) - and for EVERY attached folder of it (after the invocation lock is taken, so no
     payload of this provisioning can be running; `Provisioning::scan_attachment`) a bounded
     scan runs as the launching user,
-    with no privilege (the owner may always change the DACL of its own objects). It finds
-    `.git`, `.husky`, `.vscode`, `.werkworker` and `.github\workflows` at any depth outside
-    `node_modules`, never follows reparse points and never enters `.git`, `node_modules` or the
-    protected paths the journal knows (it does list below `node_modules` to record a baseline,
+    with no privilege (the owner may always change the DACL of its own objects). It finds every
+    name of the [protected-path table](security.md#the-protected-path-table) at any depth
+    outside dependency folders (`node_modules`, `site-packages`, `dist-packages`; `.werkworker`
+    also below them), never follows reparse points and never enters `.git`, dependency folders
+    or the protected paths the journal knows (it does list below dependency folders to record a baseline,
     see the post-run scan). The bound is an entry count only (1,000,000, plus a 60 s safety
     net against a stuck disk), so the result does not depend on disk speed. Above it the
     scan REFUSES the launch (`attach_scan_limit`, naming the largest subfolder; sandbox build
     output such as `target` counts, nothing is exempted): an unfinished scan verifies
     nothing. A folder shaped like a bare repository (HEAD, objects, refs) is treated like
-    `.git`. A junction, symbolic link or multi-link file with a protected name, and any link
-    inside a new `.git`, is never followed and never blessed: the launch is refused
-    (`attach_metadata_unsafe`). Per object without the sandbox deny:
+    `.git`. A junction, symbolic link or multi-link file with a protected name, a link named
+    like the first part of a multi-part entry (`.github`, `.cargo`; the names are folded, so
+    `.v\u{17F}code` counts as `.vscode`), and any link inside a new `.git`, is never followed
+    and never blessed: the launch is refused (`attach_metadata_unsafe`) until you remove the
+    link (`src/runtime/windows_attach_scan.rs:885-900`). Per object without the sandbox deny:
     - owned by the user, BUILTIN\Administrators (what an elevated shell of the user makes
       objects owned by, for example an elevated `git clone`) or SYSTEM: the same denies attach
       would have applied (and the ancestor guard on the folders above) are written, below first
       and the object last, so an interrupted scan is finished by the next one; an object inside
-      it that none of them owns, or that cannot be changed, stops the launch. The run receipt lists it ("protected new repository metadata: <path>"; the path
+      it that none of them owns, or that cannot be changed, stops the launch. The run receipt lists it ("protected new configuration (repository, editor or tool settings): <path>"; the path
       is shown locally only, like denied hosts). Detach removes these entries with all other
       sandbox entries;
-    - owned by the sandbox account: left as it is and listed by `ww sandbox doctor`. For `.git`
-      this is inert while attached (Git for Windows refuses a repository, a gitdir or a gitfile
-      not owned by the current user, "dubious ownership"; this is the documented behaviour of
-      git and is relied on, not tested here, because a sandbox-owned object cannot be created
-      without elevation); detach never hands such objects over;
+    - owned by the sandbox account: a `.git` FOLDER is left as it is and listed by
+      `ww sandbox doctor`. It is inert while attached (Git for Windows refuses a repository, a
+      gitdir or a gitfile not owned by the current user, "dubious ownership"; this is the
+      documented behaviour of git and is relied on, not tested here, because a sandbox-owned
+      object cannot be created without elevation); detach never hands such objects over. Any
+      other object with a table name outside dependency folders (a `.vscode`, a `.husky`, an
+      `.npmrc`, a gitfile, `.werkworker`) REFUSES the start with `attach_metadata_unsafe`
+      (the "written by the sandbox account" text, below). Only deleting it helps
+      (`sandbox_object_must_be_deleted`, `windows_attach_scan.rs:136-148`);
     - owned by anyone else, or unreadable: the launch is refused (`attach_metadata_unsafe`)
       naming the path.
     Every refusal of this scan is also recorded as a finding ("could not be protected: N
@@ -593,30 +634,44 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     judged like any folder (HEAD, objects and refs at the root make git open it as a bare
     repository and skip the empty `.git` placeholder; a pre-run scan that finds the root
     shaped refuses the launch), and a junction or symbolic link in the place of HEAD, objects
-    or refs counts as a member of the shape AND is a finding itself. BLOCKING findings are
-    only: user-owned protected-name objects that appeared during the run, gitfiles, links and
-    multi-link files with protected names, bare-repository shapes (root and link members
-    included) and anything unreadable. Objects owned by the SANDBOX account are report-only
-    (receipt and `doctor`, never blocking): a sandbox-owned `.git` is inert by git's ownership
-    check, `.werkworker` by the host-side ownership check below; a sandbox-owned nested
-    `.vscode` or `.husky` is NOT inert (nothing checks its owner) and stays a documented risk,
-    so a sandboxed `npm install` or `git clone` does not block every launch. Findings whose
+    or refs counts as a member of the shape AND is a finding itself. BLOCKING findings are:
+    objects with a table name that appeared during the run, whoever owns them, outside
+    dependency folders (a sandbox-owned `.git` FOLDER is the one exception); gitfiles; links
+    and multi-link files with protected names, also links named like the first part of a
+    multi-part entry (`.github`, `.cargo`); bare-repository shapes (root and link members
+    included); and anything unreadable. Objects owned by the SANDBOX account are blocking too
+    when they have a table name outside dependency folders: the sandbox, as the owner, keeps
+    the right to change their permissions, so no deny entry could hold them, and your editor or
+    tools would run what they contain. Only deleting such an object resolves the finding
+    (`windows_attach_scan.rs:1653-1672`; see "Protected configuration that the sandbox wrote"
+    below). Report-only (receipt and `doctor`, never blocking) are a sandbox-made `.git` FOLDER
+    (inert by git's ownership check, see "Git in an attached folder") and sandbox-owned objects
+    with repository or auto-run names below dependency folders; `.werkworker` is not exempt
+    there. So a sandboxed `npm install` that installs `.github` folders below `node_modules` does not block
+    every launch, and a `git clone` or `cargo vendor` that brings `.vscode` or
+    `.github\workflows` folders outside dependency folders does, until you delete them. Findings whose
     object no longer exists are dropped automatically, and `--accept` of a missing path just
     clears it. Findings go to the host-only file
     `findings-<id>.json` in the provisioning area (removed by `detach`), the run receipt prints
     them ("the sandbox created repository/config metadata that your own git or editor could
     run: <path> ... review it"), and every further launch is refused
     (`attach_findings_pending`) until each finding is reviewed. `ww sandbox review` lists them;
-    `ww sandbox review --accept <path>` retries what the pre-run scan would do for that one
-    object: for an object the user, Administrators or SYSTEM own it writes the protection deny
-    and clears the finding; a sandbox-owned object (inert for git) is cleared and left as it
-    is; below `node_modules` (never protected) it only clears. When something is still in the
+    `ww sandbox review --accept-id <id>` retries what the pre-run scan would do for that one
+    object (`--accept <path>` does the same by path, see "Ids, paths and the warning line"): for an object the user, Administrators or SYSTEM own it writes the protection deny
+    and clears the finding; a sandbox-owned `.git` FOLDER (inert for git) is cleared and left as
+    it is; below a dependency folder (never protected, except `.werkworker`) it only clears.
+    Any other sandbox-owned object with a table name is NOT cleared: `--accept` refuses it with
+    `review_unresolved` and the way out below, because accepting would hold nothing
+    (`windows_attach.rs:6866-6872`). On Windows both `--accept-id <id>` and `--accept <path>` exist
+    (`cli_sandbox_setup.rs:152-160`); dropping a pending check with `--accept-id` is macOS and
+    Linux only, because on Windows a check that cannot finish counts as a finding. When something is still in the
     way the finding STAYS and `review_unresolved` names it with the next step: a link (delete
-    the link itself; `rmdir` leaves a junction's target alone), objects owned by the sandbox
-    account inside it (the sandbox wrote them, so the only step offered is deleting them -
-    taking them over would bless, say, a planted `core.fsmonitor` config), objects of another
-    owner or objects whose permissions cannot be changed (delete them, or
-    `takeown /f "<path>" /r /d y`, elevated if needed, then accept again), a link member or an unresolvable `commondir` in a
+    the link itself; the text names the kind, see "Links" below), objects owned by the sandbox
+    account inside it (the sandbox wrote them, so the only step offered is deleting them, or
+    moving them out - never taking them over, which would bless, say, a planted
+    `core.fsmonitor` config), objects of another owner or objects whose permissions cannot be
+    changed (delete them, or `takeown /f "<path>" /r /d y`, elevated if needed, then accept
+    again; this advice is for other owners only), a link member or an unresolvable `commondir` in a
     repository-shaped folder, or - for `.`, the folder itself, which is never write-denied - a
     root that still looks like a repository. Accepting therefore never clears something the
     next launch would only refuse again. An object that is neither a protected name nor
@@ -646,7 +701,57 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     they run the load, lock and cleanup checks, compare a marker a crash left open first, and
     wait while any attached folder has unreviewed findings. So what the user creates between
     runs (a clone, `.vscode`) is protected by the next payload's scan and named in its receipt
-    ("protected new repository metadata"), never a finding.
+    ("protected new configuration ..."), never a finding.
+  - **Ids, paths and the warning line.** Every finding has an id: 12 hex characters of SHA-256
+    over the attached folder, the path and the kind, each followed by a NUL
+    (`attach_notes.rs:58-72`). The listing of `ww sandbox review` ends each line with `id <12 hex>`
+    and leads with `ww sandbox review --accept-id <id>`. The id holds no name that the sandbox
+    chose, so it is the way to prefer. An id that matches no finding gives `review_not_found`
+    ("List the findings again with `ww sandbox review`"), and an id that matches more than one gives
+    `review_ambiguous`. `--accept <path>` stays as the second way, for scripts or a path you type
+    yourself. The listing says: never paste a listed path into a command line, because the sandbox
+    chose these names and a shell can run parts of a name as code. A finding whose shown path holds
+    a shell-active character gets one more line under it: "this name holds characters that a shell
+    can run as code: accept it by its id and never paste it into a command line". The characters
+    are `$`, the backtick, `'`, `"`, `%`, `!`, `;`, `&`, `|`, `(`, `)`, `<`, `>` and the seven
+    typographic quotes U+2018 to U+201E (`attach_notes.rs:79-107`; `cli_sandbox_setup.rs:3625-3660`).
+  - **Links.** No text of werkWorker holds a command with a path that the sandbox chose. A command
+    uses the literal `"<path>"`, and the message names the path once, as data. The text of a link
+    inside protected configuration names its kind (`link_way_out`, `windows_attach_scan.rs:414-425`):
+    "Delete the link itself: in Command Prompt run `rmdir "<path>"` with the path named here (this
+    removes only the link, not what it points to). Never use `rmdir /s`, `del` on a folder link, or
+    PowerShell `Remove-Item` on a link: these can delete what the link points to." A file link, or a
+    file with several names, gets `del "<path>"` instead of `rmdir "<path>"`. The kind comes from the
+    attributes of the object. Attach uses this text when it refuses, and `--accept` uses it for a
+    link, ending with "Then accept again" (`windows_attach.rs:6851-6852`).
+  - **The receipt.** The receipt keeps a limited number of lines, so the order puts what blocks
+    first (`ScanLines::receipt`, `windows_attach.rs:5414-5430`):
+    1. the findings (they block the next start), and the line that a check "could not be
+       recorded";
+    2. the table-name notes of the pre-run scan ("protected new configuration (repository, editor
+       or tool settings): <path>");
+    3. the repository notes (notes on a repository folder the sandbox made, such as the warning
+       never to add it to `safe.directory`);
+    4. the report-only notes;
+    5. the secret lines of the pre-run scan.
+
+    The secret lines come last and are capped, so they cannot push a warning out of the receipt.
+    There are at most 10, then one summary line. Their order is "NOT checked", then "NOT protected",
+    then the protected ones. The texts (`windows_attach.rs:6270-6296`, `attach_notes.rs:107-140`;
+    the path is shown as data):
+    - `protected new secret file (the sandbox can neither read nor change it): <path>`
+    - `secret file NOT protected (has several names (hard link)): <path>`, and the same with
+      `is owned by another account`, `its permissions could not be changed` and
+      `it could not be checked`
+    - `secret files below this folder were NOT checked (<reason>): <path>`, with the reasons
+      `the folder cannot be listed`, `an entry cannot be read` and `an entry's metadata cannot be read`
+    - `secret files were NOT all checked (the check reached its limit); <n> folder(s) left, the first: <path>`
+    - `... and <n> more secret file notes (<p> protected, <q> NOT protected or NOT checked)`
+
+    The secret part of the scan never refuses a start and never makes a finding. It walks after the
+    table scan and uses the rest of the same entry budget. It enters dependency trees, `.git`,
+    other known folders and protected folders, but not a folder that the sandbox owns. A file that
+    the sandbox owns gets no line. A file with several names gets no line below a dependency tree.
   - **What counts as a repository shape (review R3, round 3).** One shared rule (root, pre-run,
     post-run and detach): a folder is repository-shaped when it has a HEAD that git opens AND
     (an `objects` and a `refs` entry of any kind, or a `commondir` entry of any kind). A HEAD
@@ -685,11 +790,18 @@ ww-windows-provision.exe --deprovision ROOT [--keep-unrestorable-attachments]
     attached when the trusted manifest named in `native-sandbox.json` lists it or a folder above it
     (not guessed from its permissions; a configuration or manifest that cannot be read fails
     closed: some explicit sandbox deny is then required); then `.werkworker` must also carry the explicit sandbox deny
-    (`project_untrusted`). The message names the file, its owner and how to restore ownership
-    (`takeown`); it never advises deleting `.werkworker`, which holds the API key.
-  - **Older attachments.** A journal without `ancestors_denied` or `dirs_delete_denied`
-    (attached before these protections) does not verify at launch (`Partial`: "attached by an
-    older version; run detach and attach again"); detach still works.
+    (`project_untrusted`). The message names the file and its owner. For an object that the
+    sandbox account owns it gives the way out below (delete it, or move it out; the settings
+    could send your API key elsewhere). For another foreign owner it says to delete it unless
+    you made it yourself, and only then to give it back to your account.
+  - **Older attachments.** A journal without `ancestors_denied`, `dirs_delete_denied` or
+    `owners_checked` (attached before these protections) does not verify at launch (`Partial`:
+    "attached by an older version; run detach and attach again"); detach still works
+    (`src/runtime/windows_attach.rs:5216-5223`). So every folder that was attached before the
+    owner check needs one detach and one attach after the upgrade. That attach also creates the
+    `.idea` and `.devcontainer` placeholders. The reverse does not work: every journal that this
+    version writes carries `owners_checked`, and a werkWorker from before that field refuses such a
+    journal (the field list is closed: `deny_unknown_fields`, `windows_attach.rs:176-183`). **Detach with this version before a downgrade.**
 - **Before the first change** the elevated tool writes the journal (see below). Detach reads
   it; so do `doctor` and the launch check.
 
@@ -702,9 +814,77 @@ of those names), browser profile folders; Windows, Program Files, ProgramData an
 containing them; the provisioning root, the sandbox profile, private temp and toolchains; the
 primary workspace and other attached folders (either way round); a folder owned by someone
 else. Profile folders other than the above are allowed (most repositories live there).
+The attach also refuses (nothing is changed, nothing is recorded):
+
+- a folder inside protected data (werkWorker's `.werkworker` or settings, data, state or
+  store folders, or any other protected folder), with the way out "detach it if it is attached
+  (`ww sandbox detach "<folder>"`), then attach the project folder instead"
+  (`windows_attach.rs:692-707`, `protected_paths.rs:480-510`);
+- a folder that holds werkWorker's own folders (a configured `--store` inside it, say), with
+  `sandbox_workspace_holds_ww_state`. The same check runs at every start of an attached
+  folder, and for the primary workspace (`windows_attach.rs:713-716`,
+  `windows_provision.rs:1295-1310`);
+- a folder that holds protected configuration the sandbox wrote, or a link inside protected
+  configuration, with `attach_sandbox_object` (see "Protected configuration that the sandbox
+  wrote").
 Before the administrator prompt the host counts the objects (with progress) and shows the
 plan; above 100,000 files and folders it asks for explicit confirmation (`--accept-large`
 for the elevated tool), above 1,000,000 it refuses.
+
+### Protected configuration that the sandbox wrote
+
+An object with a table name that the sandbox account owns can only be deleted. The sandbox is
+its owner, so it keeps the right to change its permissions and can rewrite the object in
+place, whatever deny entry or identity check werkWorker puts on it. werkWorker never takes
+ownership of it. File tools write as you, so a file written after "Allow once" is yours and
+stays protected. The rule applies outside dependency folders (`.werkworker` also below them),
+to every table name except a `.git` folder, which is inert (see "Risks that remain").
+
+- **At attach** (`attach_sandbox_object`, guide title "Attach refused: protected configuration needs attention", `error_guide.rs:240`; `windows_attach_scan.rs:229-370`). Before it changes
+  anything, attach reads the owner of every protected object that exists and of everything
+  inside the protected folders. It refuses when the sandbox owns an object it must delete, when
+  a link is inside protected configuration (also inside folders of other owners; delete the
+  link itself: `rmdir "<path>"` in Command Prompt for a folder link, `del "<path>"` for a file link or
+  a file with several names, with the path the message names; this removes only the link; never
+  `rmdir /s`, `del` on a folder link or PowerShell `Remove-Item` on a link; then attach again), or when an owner cannot be read ("fix its permissions or
+  delete it, then attach again"). The message names the first object and how many more there
+  are. Nothing is attached or recorded, and `ww sandbox review` lists nothing. A sandbox-made
+  `.git` folder is not entered and does not refuse, but it gets the `safe.directory` warning.
+- **The dry run shows the refusal in advance** (`windows_attach.rs:7217-7260`): `ww sandbox
+  attach --dry-run` runs the same check. An owner it cannot read without administrator rights
+  becomes a warning "the owner cannot be read here; checked again by the administrator step".
+  It runs only for a folder that is not attached yet.
+- **At every start** the pre-run scan refuses such an object too, and **after every run** it is
+  a blocking finding. `ww sandbox review --accept-id <id>` (or `--accept <path>`) refuses it with `review_unresolved`.
+- **The way out.** The text in the messages is one sentence everywhere (`WAY_OUT`,
+  `windows_attach_scan.rs:369-374`): delete it (`del "<path>"` for a file, `rmdir /s /q
+  "<path>"` for a folder). If deleting is refused, move it, or the folder that holds it, out of
+  the project folder to a folder of yours on the same drive (`move "<path>" "<that folder>"`).
+  A move needs no ownership: it needs only the right to delete the object, which the folder
+  that holds it gives you, and it opens neither the content nor any link inside it. Never
+  take ownership of it or of anything inside it (links inside it can point anywhere else), and
+  never use its content. Afterwards the path is gone, the finding disappears and the next
+  start works. This route is unverified on Windows: it follows from the way NTFS renames
+  work, and no test ran it on a real locked folder.
+- **After you recreated an object yourself** (for example a `.vscode` you want to keep), accept
+  it first: `ww sandbox review --accept-id <id>` (the id the listing shows; `--accept <path>` also works, but never paste a listed path into a command line). That protects your own copy. Then start again.
+- **For administrators: removing a locked folder by hand.** Use this only when `rmdir /s /q`
+  and `move` are both refused. The recipe is careful because the sandbox controls the folder
+  and can plant a junction in it that points to system files. It is unverified on Windows.
+  1. In an elevated prompt, take the folder itself and one level at a time. Run
+     `takeown /f "<folder>"` and `icacls "<folder>" /grant "%USERNAME%:F"`. Never add `/r`
+     (takeown) or `/t` (icacls) and never use `/d y`.
+  2. List it with `dir /a "<folder>"`. A link shows as `<JUNCTION>` or `<SYMLINKD>`. Remove
+     a link with `rmdir "<link>"` (folder link) or `del "<link>"` (file link). That removes only
+     the link. Never take over a link or look inside it.
+  3. Delete the files in it. For each subfolder that is not a link, repeat steps 1 to 3
+     inside it. Delete the empty folder with `rmdir`.
+  Why not `takeown /r`: it walks the whole tree, and a junction the sandbox planted inside
+  can lead out of the project folder. An elevated recursive takeover would then change the
+  owner of objects anywhere on the drive.
+- **A secret file that the sandbox made** stays readable for the sandbox (see "Risks that
+  remain"): delete it and create it yourself before you fill in secrets. The scan leaves such a
+  file alone and says nothing about it.
 
 ### Journal format
 
@@ -724,6 +904,9 @@ the first ACL change:
 | `created_placeholders` | Empty protected directories attach created (parents first); detach removes them while empty. Default empty |
 | `prelabelled` | Sub-folders that already had the user's own inheritable Low label; detach keeps labels below them. Default empty |
 | `ancestors_denied` | The directories above protected paths carry the delete/DAC/owner deny. Default `false` (older journals; they do not verify at launch) |
+| `owners_checked` | The attach ran the owner check of the protected configuration before it changed anything (see "Protected configuration that the sandbox wrote"). Default `false` (older journals; they do not verify at launch). Every journal that this version writes carries it, so a werkWorker from before the field refuses every such journal (`deny_unknown_fields`): detach with this version before a downgrade (`windows_attach.rs:176-183`) |
+| `secret_patterns` | The secret file-name patterns of the attachment when they differ from the built-in ones (the project's own `secret` lines included). The scan at a later start protects secret files that appear after the attach by them. Not written when empty (`windows_attach.rs:184-191`) |
+| `raw_env_secret` | A project's own `secret .env*` line was recorded, so the three templates are hidden too. Written only when `true` (`windows_attach.rs:192-194`) |
 | `dirs_delete_denied` | Every pre-existing folder (the root included, except below `node_modules`) carries the non-inheritable delete deny. A flag only, never one entry per folder. Default `false` (older journals; they do not verify at launch) |
 | `ancestor_grants` | Per parent folder that got the metadata-only entry git needs (`path`, `volume_serial`, `file_id`, `sids`); detach removes exactly these (see "Git in an attached folder"). Default empty and not written when empty (older journals detach as before) |
 | `phase`, `objects_total`, `objects_done` | Progress |
@@ -798,14 +981,17 @@ apply to another.
 - Attached folders cannot be made fully safe against a sandbox that can write files: it can
   produce user-owned repository or editor configuration that the user's own git, VS Code or
   other tools run later. The defence is detection after the fact (the post-run scan above), not
-  prevention, and it covers the names and shapes it knows. Folders below `node_modules` stay
-  exempt from the rename ban (a package folder can be renamed into a protected name; the
-  post-run scan then reports it). A sandbox-owned `.vscode`, `.husky` or `.werkworker` is not
-  inert (nothing checks its owner); only `.git` relies on Git for Windows refusing a
-  repository the user does not own. Other files that tools run on their own (`*.code-workspace`,
-  `.envrc`, `.npmrc`, build scripts, `package.json` scripts, test configs) are NOT covered at
+  prevention, and it covers the names and shapes it knows. Folders below a dependency folder
+  (`node_modules`, `site-packages`, `dist-packages`) stay exempt from the rename ban (a package folder can be renamed into a protected name; the
+  post-run scan then reports it). A sandbox-owned `.vscode`, `.husky`, `.npmrc` or `.werkworker`
+  is not inert (nothing checks its owner), so outside dependency folders it blocks the next
+  start until you delete it; only a `.git` folder relies on Git for Windows refusing a
+  repository the user does not own. The table now covers `.npmrc`, `.yarnrc`, `.pnpmfile.cjs`,
+  `.cargo\config.toml`, `rust-toolchain`, `.idea`, `.devcontainer` and
+  `.pre-commit-config.yaml` too. Other files that tools run on their own (`*.code-workspace`,
+  `.envrc`, build scripts, `package.json` scripts, test configs) are NOT covered at
   all: review every change the sandbox made before you run or open it. Both scans walk the
-  folder on every launch (the pre-run scan also lists `node_modules`, the post-run scan walks
+  folder on every launch (the pre-run scan also lists dependency folders, the post-run scan walks
   everything again after the run), so a launch costs time proportional to the folder size.
   Recommended: `git config --global safe.bareRepository
   explicit`, VS Code Workspace Trust (keep the attached folder untrusted), and run
@@ -858,15 +1044,37 @@ apply to another.
   first. A lock file that cannot be opened at all is `invocation_lock_unusable`, not "busy".
   Older per-folder markers of folders without a journal are ignored and removed.
 - The PRIMARY workspace is sandbox output and is not scanned at all: do not run your own git,
-  editor or build tools there without reviewing what the sandbox wrote.
+  editor or build tools there without reviewing what the sandbox wrote. It gets no deny list.
+  It is refused at every start only when it holds werkWorker's own folders (a configured
+  `--store` inside it, say).
+- **A repository folder that the sandbox made stays inert, and only git's ownership check
+  makes it so.** A `git clone` or `git init` in a subfolder can make one. Git then says "dubious ownership" when you use that folder, and suggests
+  `git config --global --add safe.directory`. Never do that for such a folder: the sandbox
+  owns it and can still change its configuration at any later run. Delete it, or clone it
+  yourself. werkWorker names each such folder with this warning in three places: the receipt
+  of the run that made it, the warnings of the next attach, and `ww sandbox doctor` / status
+  (`windows_attach.rs:5470-5478`, `:6720-6735`, `cli_sandbox.rs:126` and `:405`).
 - A `.werkworker` folder or settings file owned by the sandbox account is reported as written
-  by the sandbox (delete it, never take it over); for any other foreign owner (named by
+  by the sandbox (the way out below; never take it over); for any other foreign owner (named by
   account, not by SID) the advice leads with deleting it unless you made it yourself.
 - When werkWorker cannot change the permissions of an object while protecting, it reads the
   owner with READ_CONTROL alone (never through a link): an object owned by the sandbox, or
-  whose owner cannot be read at all, counts as written by the sandbox and only deleting it is
-  offered; `takeown` is offered only for Administrators, SYSTEM or another known account; for
-  an object you own the advice is to give yourself back the right to change it.
+  whose owner cannot be read at all, counts as written by the sandbox and only the way out
+  below is offered (delete it, or move it out; never `takeown`); `takeown` is offered only for
+  Administrators, SYSTEM or another known account; for an object you own the advice is to give
+  yourself back the right to change it.
+- **A secret file that the sandbox made stays readable for it.** Secret patterns are no table
+  entries, so a sandbox-owned `.env` does not refuse an attach and is not a finding. As the
+  owner, the sandbox can lift the read deny on it and read it. If a sandboxed setup created a
+  `.env` (for example by copying `.env.example`), delete it and create it yourself before you
+  put secrets into it. This is a documented limit; a later round may add an OWNER RIGHTS entry
+  or make secrets delete-only.
+- **A secret file with several names, or of another account, is not protected.** The scan notes
+  it in the receipt ("secret file NOT protected (...)") at every start while it stays true, and
+  the start goes on. A file with several names below a dependency tree is skipped without a note.
+  A folder that the scan could not list, or a scan that reached its limit, gives a "NOT checked"
+  note. Delete such a file and create it yourself, or give it one name. The file tools refuse
+  every file with several names on Windows.
 - A user-owned git dir whose `commondir` points at a folder that does not exist yet is not
   covered: when the sandbox later creates that folder, it supplies the objects and the
   configuration git reads through the user's git dir, and no scan protected or judged the
@@ -1244,7 +1452,7 @@ to its ALE flow, and the proxy's accept is the host's, not the account's. Withou
 permit nothing can reach a socket of the account, whoever sources from a range port (the
 default range is outside the dynamic range, but another account with the same range could still
 try). The startup probe confirms that the proxy is reachable without it; if it is not, the probe
-fails and the run goes without network rather than widening the filters. The resource assignment
+fails and the run does not start (`network_unavailable`) rather than widening the filters. The resource assignment
 permit matches the account alone: schema 9 narrowed it to TCP and local port 0, and the live test
 showed that such a permit never matches (every bind, hence every connect, failed with 10013), so
 schema 10 drops both conditions. Accepted residual: during a run the payload can bind TCP/UDP
@@ -1330,8 +1538,9 @@ The filters permit the range for the sandbox at any time, also in runs without a
 Therefore **every** launch of a provisioning with the network option holds the whole range on
 `127.0.0.1` and `::1` (exclusive) before the payload process is created and until its whole Job
 has ended: the proxy does it in a networked run; otherwise a deny-all holder does (it accepts and
-drops; concurrent runs in one host process share it). This also applies after
-`network_probe_failed`, after `proxy_bind_failed` and for the doctor probe. If a range port cannot
+drops; concurrent runs in one host process share it). This also applies after a refused
+start with approved hosts (`network_unavailable`, which now also covers a failed fence probe and a proxy that
+could not bind) and for the doctor probe. If a range port cannot
 be held because another program uses it (a wildcard listener on `0.0.0.0` or `[::]` counts), the
 run is **refused** with `network_range_busy`, which names the port; find the program with
 `netstat -ano | findstr :<port>` and stop it, or run `ww sandbox doctor`. A run never continues
@@ -1355,16 +1564,20 @@ thread dies.
 Beside everything in "Launch checks", loading verifies the optional part independently: every
 permit filter by key, layer, sublayer, flags, weight, action, name and conditions (account
 descriptor, remote address, port range), the exemption entry, and the hashes of the CA bundle and
-the probe. A mismatch usually does not fail the launch; it turns the network off for that launch
-(`network_unavailable`) and says why in plain text (the range is still held, see above). The one
+the probe. A mismatch does not break a launch that carries no approved hosts. A launch with approved hosts is refused
+before the program starts with `network_unavailable` (a changed CA bundle copy: `sandbox_network_ca_missing`)
+and says why in plain text (the range is still held, see above); `--net-off` starts `ww` without the hosts. The one
 exception is a recorded permit filter that exists but differs from its definition: it stays active
 in the system, so the launch is refused with `network_permit_changed` (next step: `ww sandbox
 remove`, then `ww sandbox setup --network`). The user binding is unchanged.
 
 ### A networked run
 
-The host starts the proxy only when the provisioning has the option **and** the policy yields at
-least one approved host (`net.proxy` grants). It then:
+The host starts the proxy only when the provisioning has the option **and** the effective allowlist yields at
+least one approved host (the user host list, the hosts of the process and the session policy; see
+[Network approvals](sandbox-commands.md#network-approvals)). When approved hosts exist on a provisioning without the
+option, the run does not start: `network_unavailable` ("the sandbox was set up without the network option",
+fix: `ww sandbox remove`, then `ww sandbox setup --network`). With the option, it then:
 
 1. runs the **startup probe** once per host process and provisioning: the probe payload (the
    runner copy in the network tree, `--net-probe ...`) must find that external TCP, external UDP,
@@ -1375,8 +1588,11 @@ least one approved host (`net.proxy` grants). It then:
    see, and starts the probe proxy with all range ports reserved, so a foreign service on a range
    port fails the probe. (A listen test in which the host dials from an in-range source port is
    not needed: the sandbox cannot listen at all, so there is nothing to dial.) On any failure (or
-   if the probe cannot run) the run goes on without network (range still held) and shows `network_probe_failed` in
-   plain words; the verdict is remembered until the host restarts;
+   if the probe cannot run) the run does not start (range still held): it fails with `network_unavailable`
+   and says in plain words that the fence check failed or could not run. Only a real verdict (a parsed and
+   evaluated report) is remembered until the host restarts; a cancel, or a probe that could not run, is not
+   remembered and the next run checks again. A probe whose cleanup cannot be confirmed fails the run with
+   `cleanup_failed` and engages the cleanup gate (the range stays held);
 2. starts the N1 proxy on the first free port of the range, bound to loopback, with a fresh 256-bit
    token and the approved hosts, and reserves the other range ports so no other local process can
    take one the filters permit (if the range is busy, no proxy starts and the launch is refused as above);
@@ -1457,8 +1673,8 @@ Two things made git unusable inside an attached folder (live test of the schema 
   are checked against every allowed root on that form. Only then does it pass the ordinary
   spelling (`C:\...`) instead of `\\?\C:\...`, and only if that spelling resolves back to the
   same path. Otherwise the program and the working directory are refused with `path_denied`; for
-  the ceiling (which has no allowed-root check of its own) the run gets no network
-  (`network_unavailable`). A `\\?\` program
+  the ceiling (which has no allowed-root check of its own) a run with approved hosts
+  does not start (`network_unavailable`). A `\\?\` program
   path made `cmd.exe` set `COMSPEC` to that spelling, so every `cmd /c` pipe failed with "path not
   found", and programs that read their own module path saw it too. The program keeps the
   `\\?\` spelling only when the ordinary one would not fit `MAX_PATH` (the launch would fail
@@ -1482,10 +1698,11 @@ in the global namespace); that is a limit of the sandbox, not something these se
 refused host names are untrusted text from the sandboxed process: they are kept in memory
 (`runtime::network_notes`), referenced from the tool result by an opaque id only, sanitized and
 shown below the receipt on this machine, never in metrics, the model's result or a stored
-session. Approve a host with `ww sandbox net allow <host[:port]> [--project|--session]` (details
-in [cli.md](cli.md)). The approval boundary line and the doctor say "Network: only approved hosts
-through the local proxy (N hosts approved)"; the count is part of the approved sandbox
-description, so changing the approved hosts asks again.
+session. Approve a host for every project with `ww sandbox net allow --global <host[:port]>`, or for one
+process with `--net-allow <host[:port]>` (details in [sandbox-commands.md](sandbox-commands.md#network-approvals)). The approval
+boundary line and the doctor say "Network: only approved hosts through the local proxy (N hosts
+approved)"; the approved sandbox description also carries `hosts_digest`, a digest of the exact host set,
+so changing the approved hosts (not only their number) asks again.
 
 ### Removal
 
@@ -1493,8 +1710,11 @@ description, so changing the approved hosts asks again.
 foreign), deletes them with the blocks in one transaction and then removes only this package SID
 from the loopback exemption list. `--deprovision --dry-run` prints `network_permit_filters` and
 `loopback_exemption_present`; the report prints `network_permit_filters_removed` and
-`loopback_exemption_removed`. Approved hosts saved by `ww sandbox net allow` are ordinary access
-settings (see [cleanup](cleanup.md)) and are not removed with the sandbox.
+`loopback_exemption_removed`. The user host list saved by `ww sandbox net allow --global` (the `ww data`
+kind `network-hosts`, see [cleanup](cleanup.md#network-approvals)) is configuration of the user, not of the
+sandbox, and is not removed with it; without the network option the sandbox cannot serve it, so every
+process start that carries approved hosts fails with `network_unavailable` until the list is revoked or `ww`
+is started with `--net-off`.
 
 ### Risks that remain
 

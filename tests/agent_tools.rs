@@ -4,7 +4,10 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use werk_worker::{runtime::*, tools::*, *};
 
-async fn context(dir: &std::path::Path) -> ToolContext {
+#[path = "support/platform.rs"]
+mod platform;
+
+async fn context(dir: &std::path::Path, store: &platform::PrivateStore) -> ToolContext {
     ToolContext {
         workspace: Workspace::open(dir).await.unwrap(),
         workspace_lease: None,
@@ -13,12 +16,12 @@ async fn context(dir: &std::path::Path) -> ToolContext {
         invocation_id: "invocation_test".into(),
         writable: true,
         cancel: CancellationToken::new(),
-        sandbox: Sandbox::default(),
+        sandbox: store.sandbox(),
         jobs: Arc::new(JobManager::default()),
         artifacts: None,
         artifact_refs: vec![],
         skills: Default::default(),
-        native_jobs: vec![],
+        native_receipts: vec![],
     }
 }
 async fn call(ctx: &ToolContext, name: &str, args: Value) -> Result<ToolResult> {
@@ -40,7 +43,8 @@ async fn recursive_discovery_filters_pages_and_single_file_search() {
     std::fs::write(dir.path().join("src/nested/b.js"), "ROTATE(3)\n").unwrap();
     std::fs::write(dir.path().join("src/nested/c.txt"), "rotate(4)\n").unwrap();
     std::os::unix::fs::symlink("/etc", dir.path().join("escape")).unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     let first = call(
         &ctx,
         "files.find",
@@ -97,7 +101,8 @@ async fn local_image_is_normalized_and_not_duplicated_as_base64_text() {
     image::RgbImage::from_pixel(1500, 1200, image::Rgb([100, 120, 140]))
         .save(dir.path().join("image.png"))
         .unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     let result = call(&ctx, "files.read_image", json!({"path":"image.png"}))
         .await
         .unwrap();
@@ -117,7 +122,8 @@ async fn local_image_is_normalized_and_not_duplicated_as_base64_text() {
 #[tokio::test]
 async fn live_job_logs_wait_and_cancellation_are_run_scoped() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     if let Err(error) = ctx.sandbox.require_process_backend().await {
         assert!(std::env::var_os("REQUIRE_SANDBOX").is_none(), "{error}");
         return;
@@ -246,7 +252,8 @@ async fn real_browser_exercises_input_catches_failures_and_returns_screenshot() 
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     std::fs::write(dir.path().join("game.html"),r#"<!doctype html><body><button id="start">Start</button><span id="score">0</span><canvas id="game"></canvas><script>
     let playing=false;start.onclick=()=>playing=true;document.onkeydown=e=>{if(playing&&e.key==='ArrowLeft')score.textContent=String(+score.textContent+1)};
     </script>"#).unwrap();
@@ -286,7 +293,8 @@ async fn source_inventory_does_not_emit_a_passing_verification() {
         "<script>const STEPS = [ const BROKEN = 1;</script>",
     )
     .unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     let result = call(&ctx, "process.run", json!({
         "argv":["python3","-c","import re;s=open('/workspace/index.html',encoding='utf-8').read();print(repr(s[:220]))"],
         "verification":{"criteria":["Inspect the STEPS source"],"paths":["index.html"]}
@@ -308,7 +316,8 @@ async fn browser_startup_syntax_error_reports_location_before_interaction() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     let args = json!({"path":"index.html","screenshot":false,
         "actions":[{"type":"click","selector":"#next"},{"type":"expect_text","selector":"#next","text":"Model"}],
         "verification":{"criteria":["Next advances to Model"],"paths":["index.html"]}});
@@ -360,7 +369,8 @@ async fn browser_failure_identifies_wrong_tab_expectation_and_missing_selector()
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     let html = r#"<!doctype html><title>Tabs</title><body>
       <button id="explain" role="tab" aria-selected="true">Explanation</button>
       <button id="example" role="tab" aria-selected="false">Example</button>
@@ -497,7 +507,8 @@ async fn browser_rejects_truthy_values_but_preserves_real_application_errors() {
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("index.html"), "<body><button id=boom>Fail</button><script>document.getElementById('boom').onclick=()=>{throw new Error('application handler failed')};</script>").unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     for expression in [
         "'0:0'",
         "1",
@@ -553,7 +564,8 @@ async fn browser_expect_waits_for_delayed_boolean_and_async_results() {
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("index.html"), "<body><button id=next>Next</button><output id=state>Waiting</output><script>document.querySelector('#next').onclick=()=>setTimeout(()=>document.querySelector('#state').textContent='Ready',350);</script>").unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     for expression in [
         "document.querySelector('#state').textContent === 'Ready'",
         "async () => { await new Promise(r => setTimeout(r, 20)); return document.querySelector('#state').textContent === 'Ready'; }",
@@ -587,7 +599,8 @@ async fn browser_internal_failure_is_not_recorded_as_application_test_evidence()
         "<body>Fixture<script>Promise.race=()=>false;</script>",
     )
     .unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     let result=call(&ctx,"browser.check",json!({"path":"index.html","screenshot":false,"actions":[{"type":"expect","expression":"true"}],"verification":{"criteria":["Fixture works"],"paths":["index.html"]}})).await.unwrap();
     assert_eq!(result.status, Outcome::Failed, "{}", result.data);
     assert_eq!(
@@ -605,7 +618,8 @@ async fn saved_page_wrong_check_can_be_corrected_without_application_edits() {
     let source = std::fs::read(std::env::var("WW_BROWSER_REPLAY_ENTRY").unwrap()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("index.html"), &source).unwrap();
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     let failed=call(&ctx,"browser.check",json!({"path":"index.html","screenshot":false,
         "actions":[{"type":"click","selector":"#nextBtn"},{"type":"expect","expression":"document.querySelector('#panelStep').textContent === 'Step 02'"}]})).await.unwrap();
     assert_eq!(failed.data["failure_origin"], "check", "{}", failed.data);
@@ -640,7 +654,8 @@ async fn saved_browser_scenario_reports_actual_assertion_failure() {
     args.as_object_mut().unwrap().remove("verification");
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("index.html"), &source).unwrap();
-    let result = call(&context(dir.path()).await, "browser.check", args)
+    let store = platform::PrivateStore::new();
+    let result = call(&context(dir.path(), &store).await, "browser.check", args)
         .await
         .unwrap();
     assert_eq!(result.status, Outcome::Succeeded);
@@ -735,7 +750,9 @@ async fn engine_background_wait_preserves_tool_groups_and_releases_workspace() {
         step: AtomicUsize::new(0),
         requests: Mutex::new(vec![]),
     });
+    let store = platform::PrivateStore::new();
     let engine = WorkerEngine::builder(provider.clone())
+        .sandbox(store.sandbox())
         .build()
         .await
         .unwrap();
@@ -841,7 +858,9 @@ async fn browser_evidence_allows_completion_only_for_current_file_hashes() {
         check("two"),
         ScriptedTurn::text("Current version verified"),
     ]));
+    let store = platform::PrivateStore::new();
     let engine = WorkerEngine::builder(provider.clone())
+        .sandbox(store.sandbox())
         .build()
         .await
         .unwrap();
@@ -887,7 +906,8 @@ async fn browser_evidence_allows_completion_only_for_current_file_hashes() {
     }
     engine.close().await.unwrap();
     // Preparation pins the declared dependencies, not just the entry HTML.
-    let ctx = context(dir.path()).await;
+    let store = platform::PrivateStore::new();
+    let ctx = context(dir.path(), &store).await;
     std::fs::write(dir.path().join("game.js"), "let n=1").unwrap();
     let tool = ToolRegistry::builtins()
         .unwrap()

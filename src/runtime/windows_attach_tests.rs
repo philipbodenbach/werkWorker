@@ -266,18 +266,59 @@ fn location_rules_follow_the_decisions() {
 #[test]
 fn deny_list_defaults_and_project_extension() {
     let list = DenyList::default();
+    // Every entry of the platform-neutral table, folders and files, in table order.
+    let table: Vec<String> = crate::protected_paths::builtin_entries()
+        .iter()
+        .map(|(path, _)| path.replace('/', "\\"))
+        .collect();
+    assert_eq!(list.write, table);
+    assert_eq!(list.nested, table);
     assert_eq!(
-        list.write,
+        table,
         [
-            ".git",
             ".werkworker",
-            ".vscode",
+            ".git",
             ".husky",
-            r".github\workflows"
+            ".vscode",
+            r".github\workflows",
+            ".idea",
+            ".devcontainer",
+            ".pre-commit-config.yaml",
+            r".cargo\config.toml",
+            r".cargo\config",
+            "rust-toolchain.toml",
+            "rust-toolchain",
+            ".npmrc",
+            ".yarnrc.yml",
+            ".yarnrc",
+            ".pnpmfile.cjs",
         ]
     );
     assert_eq!(list.secret, [".env*", "*.pem", "*.key"]);
     assert!(list.secret_matches(".env") && list.secret_matches(".ENV.local"));
+    // The three documentation templates are no secrets, in any case, exactly as in
+    // `protected_paths::is_secret_name`; `.env*` names next to them still are.
+    for template in [".env.example", ".ENV.Sample", ".env.template"] {
+        assert!(!list.secret_matches(template), "{template}");
+        assert!(
+            !crate::protected_paths::is_secret_name(template),
+            "{template}"
+        );
+    }
+    for name in [
+        ".env",
+        ".env.local",
+        ".envrc",
+        ".env.example.bak",
+        ".ENV.PRODUCTION",
+    ] {
+        assert!(list.secret_matches(name), "{name}");
+        assert_eq!(
+            list.secret_matches(name),
+            crate::protected_paths::is_secret_name(name),
+            "{name}"
+        );
+    }
     assert!(list.secret_matches("a.pem") && list.secret_matches("Id.KEY"));
     assert!(!list.secret_matches("env.txt") && !list.secret_matches("key.txt"));
     let extended = DenyList::parse_extension(
@@ -288,6 +329,37 @@ fn deny_list_defaults_and_project_extension() {
     assert!(extended.write.contains(&r"docs\private".to_string()));
     assert_eq!(extended.write.iter().filter(|p| *p == ".git").count(), 1);
     assert!(extended.secret_matches("a.pfx") && extended.secret_matches("credentials.json"));
+    // A pattern of the project's own is not touched by the template exception.
+    let own = DenyList::parse_extension("secret .env.example").unwrap();
+    assert!(own.secret_matches(".env.example"));
+    // A project's own `.env*` line is a raw pattern and hides the three templates too; only the
+    // built-in pattern keeps the exception (design 18.7, M-5). The line is no duplicate of the
+    // built-in one, but a repeat of the project's own line is.
+    let raw = DenyList::parse_extension("secret .env*\n").unwrap();
+    for template in [".env.example", ".ENV.Sample", ".env.template"] {
+        assert!(raw.secret_matches(template), "{template}");
+    }
+    assert!(raw.secret_matches(".env.local") && raw.secret_matches("a.pem"));
+    assert_eq!(raw.secret, [".env*", "*.pem", "*.key", ".env*"]);
+    let twice = DenyList::parse_extension("secret .env*\nsecret .ENV*\nsecret *.pem\n").unwrap();
+    assert_eq!(twice.secret, [".env*", "*.pem", "*.key", ".env*"]);
+    for template in [".env.example", ".ENV.Sample", ".env.template"] {
+        assert!(!DenyList::default().secret_matches(template), "{template}");
+    }
+    // The built-in pattern is marked explicitly, not by its position (design 18.8, m5): the
+    // order of `secret` does not change what the two kinds of `.env*` line do.
+    let mut reordered = DenyList::default();
+    reordered.secret.reverse();
+    reordered.secret.sort();
+    for template in [".env.example", ".ENV.Sample", ".env.template"] {
+        assert!(!reordered.secret_matches(template), "{template}");
+    }
+    assert!(reordered.secret_matches(".env.local"));
+    let mut raw_reordered = DenyList::parse_extension("secret .env*\n").unwrap();
+    raw_reordered.secret.reverse();
+    for template in [".env.example", ".ENV.Sample", ".env.template"] {
+        assert!(raw_reordered.secret_matches(template), "{template}");
+    }
     for bad in [
         "..\\x",
         "C:\\x",
@@ -1318,9 +1390,10 @@ fn protected_names_match_at_every_depth_and_missing_root_ones_become_placeholder
         !paths.iter().any(|x| x.contains("modules")),
         "no duplicate inside a protected folder: {paths:?}"
     );
+    // Folder entries only, in table order; `.git` and `.github\workflows` exist in the fixture.
     assert_eq!(
         pre.to_create,
-        [".werkworker", ".vscode", ".husky"],
+        [".werkworker", ".husky", ".vscode", ".idea", ".devcontainer"],
         "{pre:?}"
     );
     assert!(
@@ -1330,7 +1403,7 @@ fn protected_names_match_at_every_depth_and_missing_root_ones_become_placeholder
     );
 
     let report = attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
-    for placeholder in [".werkworker", ".vscode", ".husky"] {
+    for placeholder in [".werkworker", ".vscode", ".husky", ".idea", ".devcontainer"] {
         let path = p.join(placeholder);
         assert!(path.is_dir(), "{placeholder} must exist");
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
@@ -1343,11 +1416,11 @@ fn protected_names_match_at_every_depth_and_missing_root_ones_become_placeholder
     let journal = only_journal(&f);
     assert_eq!(
         journal.created_placeholders,
-        [".werkworker", ".vscode", ".husky"]
+        [".werkworker", ".husky", ".vscode", ".idea", ".devcontainer"]
     );
 
     let done = detach_with(&f.ctx, p).unwrap();
-    assert_eq!(done.placeholders_removed, 3, "{done:?}");
+    assert_eq!(done.placeholders_removed, 5, "{done:?}");
     assert!(done.problems.is_empty(), "{done:?}");
     assert!(!p.join(".werkworker").exists() && !p.join(".husky").exists());
     assert!(p.join(".git").exists() && p.join("projA").join(".git").exists());
@@ -1361,7 +1434,8 @@ fn a_placeholder_that_is_no_longer_empty_stays_and_is_reported() {
     let done = detach_with(&f.ctx, &f.project).unwrap();
     assert!(f.project.join(".husky").join("pre-commit").exists());
     assert!(!f.project.join(".vscode").exists());
-    assert_eq!(done.placeholders_removed, 2, "{done:?}");
+    // Five folder placeholders, one of them is no longer empty.
+    assert_eq!(done.placeholders_removed, 4, "{done:?}");
     assert!(done.journal_removed);
     assert!(
         done.problems
@@ -1822,6 +1896,21 @@ fn sandbox_created_arming_names_are_not_handed_over_on_detach() {
         (r"src\main.rs", false),
         (".gitignore", false),
         (".github", false),
+        // The other entries of the table, files and multi-component ones included.
+        (r".github\workflows", true),
+        (r"a\.github\workflows\ci.yml", true),
+        (r"x\.IDEA\workspace.xml", true),
+        (".devcontainer", true),
+        (".npmrc", true),
+        (r"sub\.cargo\config.toml", true),
+        (r".cargo\config", true),
+        ("rust-toolchain", true),
+        (r"d\.pre-commit-config.yaml", true),
+        (".yarnrc.yml", true),
+        (".pnpmfile.cjs", true),
+        (".cargo", false),
+        (r".cargo\registry", false),
+        (".npmrc.bak", false),
     ] {
         assert_eq!(arming_path(Path::new(path)), arming, "{path}");
     }
@@ -1900,7 +1989,8 @@ fn resuming_after_placeholders_works_when_github_was_itself_a_placeholder() {
     // A file the user put into the guard-only folder is fine; a leaf placeholder with content
     // is still refused.
     let done = detach_with(&f.ctx, &bare).unwrap();
-    assert_eq!(done.placeholders_removed, 6, "{done:?}");
+    // .git, .werkworker, .husky, .vscode, .github, .github\workflows, .idea, .devcontainer.
+    assert_eq!(done.placeholders_removed, 8, "{done:?}");
     assert!(!bare.join(".github").exists());
 }
 
@@ -1942,7 +2032,7 @@ fn only_attach_requires_the_restore_privilege() {
 // user creates after the attach (G2)
 // ---------------------------------------------------------------------------------------
 
-use scan::{ScanLimits, ScanMode, ScanOutcome, scan_protected_names};
+use scan::{ScanLimits, ScanMode, ScanOutcome, scan_protected_names, scan_protected_names_with};
 
 const DELETE_RIGHT: u32 = 0x10000;
 
@@ -2039,6 +2129,525 @@ fn a_journal_without_the_directory_deny_flag_does_not_verify() {
         "{}",
         fault.message
     );
+}
+
+#[test]
+fn a_journal_without_the_owner_check_flag_does_not_verify() {
+    let f = fixture();
+    let report = attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    // A fresh attach ran the check and says so.
+    assert!(only_journal(&f).owners_checked);
+    let (manifest, entry) = (manifest_on_disk(&f), entry_of(&f));
+    check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap();
+    let mut journal = read_journal_file(&f.ctx.journal_path(&report.id)).unwrap();
+    journal.owners_checked = false;
+    f.ctx.write_journal(&journal).unwrap();
+    let fault =
+        check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap_err();
+    assert_eq!(fault.health, AttachmentHealth::Partial);
+    assert!(
+        fault.message.contains("attached by an older version")
+            && fault.message.contains("ww sandbox detach")
+            && fault.message.contains("ww sandbox attach"),
+        "{}",
+        fault.message
+    );
+    // A journal from a version that never wrote the key loads with the flag off.
+    let path = f.ctx.journal_path(&report.id);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("owners_checked")
+            .is_some()
+    );
+    write_trusted(
+        &path,
+        &serde_json::to_vec(&value).unwrap(),
+        &f.ctx.trusted_sddl,
+    )
+    .unwrap();
+    assert!(!read_journal_file(&path).unwrap().owners_checked);
+    // A resumed attach runs the check again and sets the flag.
+    let mut resumed = read_journal_file(&path).unwrap();
+    resumed.status = AttachmentState::Attaching;
+    f.ctx.write_journal(&resumed).unwrap();
+    attach_with(&f.ctx, &f.project, &DenyList::default(), false).unwrap();
+    assert!(only_journal(&f).owners_checked);
+    check_attachment(&f.ctx.root, &manifest, &entry, &f.host, &mut Vec::new()).unwrap();
+}
+
+#[test]
+fn a_repository_folder_the_sandbox_made_reaches_the_user_with_the_safe_directory_warning() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("cargo-new").join(".git"));
+    let root = std::fs::canonicalize(p).unwrap();
+    let journal = only_journal(&f);
+    let (notes, _) = compare_and_record(
+        &f.ctx.root,
+        &root,
+        &playing_sandbox(&f),
+        &journal.id,
+        &journal.deny_targets,
+        &Default::default(),
+    )
+    .unwrap();
+    let notes = notes.into_lines();
+    let shown = plain(&root.join("cargo-new").join(".git"))
+        .display()
+        .to_string();
+    let note = notes
+        .iter()
+        .find(|n| n.ends_with(&shown))
+        .unwrap_or_else(|| panic!("{notes:?}"));
+    // The warning comes before the path, so a line cut at the end keeps it.
+    let before_path = note.strip_suffix(&shown).unwrap();
+    assert!(
+        before_path.starts_with("never add this repository folder to safe.directory")
+            && before_path.contains("the sandbox made it and can still change it")
+            && before_path.contains("Delete it, or clone it yourself")
+            && before_path.len() < 200,
+        "{note}"
+    );
+    // Inert and not blocking: no finding was recorded.
+    assert!(read_findings(&f.ctx.root, &journal.id).is_empty());
+}
+
+fn deny_dir(path: &str) -> DenyTarget {
+    DenyTarget {
+        path: path.into(),
+        dir: true,
+        secret: false,
+    }
+}
+
+fn deny_file(path: &str) -> DenyTarget {
+    DenyTarget {
+        dir: false,
+        ..deny_dir(path)
+    }
+}
+
+#[test]
+fn the_attach_owner_check_refuses_what_the_sandbox_owns_and_names_it() {
+    let f = fixture();
+    let p = &f.project;
+    let root = std::fs::canonicalize(p).unwrap();
+    // The real owner plays the sandbox account: every object below is "owned by the sandbox".
+    let sandbox = playing_sandbox(&f);
+    mk(&p.join("x").join(".vscode"));
+    std::fs::write(p.join("x").join(".npmrc"), b"x").unwrap();
+    mk(&p.join("x").join("cargo-new").join(".git"));
+    mk(&p.join("y"));
+    std::fs::write(p.join("y").join(".git"), b"gitdir: ../z").unwrap();
+    mk(&p.join("node_modules").join("pkg").join(".vscode"));
+    mk(&p.join("node_modules").join("pkg").join(".werkworker"));
+    std::fs::write(p.join("src").join("secret.pem"), b"k").unwrap();
+    let check = |targets: &[DenyTarget]| {
+        scan::check_owners_with(
+            &root,
+            targets,
+            &sandbox,
+            &scan::owner_of,
+            scan::Unreadable::Refuse,
+        )
+    };
+    let before = summary(p);
+    // A folder, a file and a gitfile (a FILE named `.git`) that the sandbox owns can only be
+    // deleted: the attach is refused, naming the object and the way out.
+    for (target, shown) in [
+        (deny_dir(r"x\.vscode"), r"x\.vscode"),
+        (deny_file(r"x\.npmrc"), r"x\.npmrc"),
+        (deny_file(r"y\.git"), r"y\.git"),
+        (
+            deny_dir(r"node_modules\pkg\.werkworker"),
+            r"pkg\.werkworker",
+        ),
+    ] {
+        let error = check(&[target]).unwrap_err();
+        assert_eq!(error.code, "attach_sandbox_object", "{shown}: {error}");
+        assert!(
+            error.message.contains(shown)
+                && error.message.contains("written by the sandbox")
+                && error.message.contains("attach again")
+                && error.message.contains(r#"`move "<path>" "<that folder>"`"#)
+                && error.message.contains("Never take ownership")
+                && !error.message.contains("takeown"),
+            "{shown}: {error}"
+        );
+    }
+    // Nothing was changed by the check.
+    assert_eq!(summary(p), before);
+    // A `.git` FOLDER stays inert, below a dependency tree the other names stay exempt, and a
+    // secret or project entry is no table name.
+    for target in [
+        deny_dir(r"x\cargo-new\.git"),
+        deny_dir(r"node_modules\pkg\.vscode"),
+        deny_file(r"src\secret.pem"),
+        deny_dir(r"x"),
+    ] {
+        check(std::slice::from_ref(&target)).unwrap_or_else(|e| panic!("{}: {e}", target.path));
+    }
+    // The inert repository folder is returned, so attach can warn about it.
+    let checked = check(&[deny_dir(r"x\cargo-new\.git")]).unwrap();
+    assert_eq!(checked.inert_git.len(), 1, "{checked:?}");
+    assert!(
+        checked.inert_git[0].ends_with(r"x\cargo-new\.git"),
+        "{checked:?}"
+    );
+    assert!(check(&[deny_dir(r"x")]).unwrap().inert_git.is_empty());
+    // A target that does not exist yet (a placeholder) has no owner to judge.
+    check(&[deny_dir(".idea")]).unwrap();
+    // Several objects: the first is named, the others counted.
+    let error = check(&[deny_dir(r"x\.vscode"), deny_file(r"x\.npmrc")]).unwrap_err();
+    assert!(error.message.contains("1 more object(s)"), "{error}");
+}
+
+#[test]
+fn the_attach_owner_check_looks_inside_target_folders_of_the_user() {
+    let f = fixture();
+    let p = &f.project;
+    let root = std::fs::canonicalize(p).unwrap();
+    mk(&p.join("x").join(".vscode").join("sub"));
+    std::fs::write(p.join("x").join(".vscode").join("tasks.json"), b"{}").unwrap();
+    std::fs::write(
+        p.join("x").join(".vscode").join("sub").join("deep.json"),
+        b"{}",
+    )
+    .unwrap();
+    mk(&p.join("x").join(".vscode").join("repo").join(".git"));
+    // The folders are the user's; the files named here are the sandbox's (an unelevated test
+    // cannot make objects of two owners, so the owner lookup is given).
+    let sandbox_files: std::cell::RefCell<Vec<&str>> = Default::default();
+    let owner = |path: &Path| -> Option<String> {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let theirs = sandbox_files.borrow().contains(&name.as_str());
+        Some(if theirs {
+            ACCOUNT.into()
+        } else {
+            f.host.clone()
+        })
+    };
+    let run = |targets: &[DenyTarget]| {
+        scan::check_owners_with(
+            &root,
+            targets,
+            &f.ctx.sids,
+            &owner,
+            scan::Unreadable::Refuse,
+        )
+    };
+    let target = [deny_dir(r"x\.vscode")];
+    run(&target).unwrap();
+    // A file of the sandbox inside: refused, named, with the way out.
+    sandbox_files.borrow_mut().push("tasks.json");
+    let error = run(&target).unwrap_err();
+    assert_eq!(error.code, "attach_sandbox_object", "{error}");
+    assert!(
+        error.message.contains(r"x\.vscode\tasks.json")
+            && error.message.contains("written by the sandbox")
+            && error.message.contains("attach again"),
+        "{error}"
+    );
+    // Deeper down too.
+    sandbox_files.borrow_mut().clear();
+    sandbox_files.borrow_mut().push("deep.json");
+    let error = run(&target).unwrap_err();
+    assert!(error.message.contains("deep.json"), "{error}");
+    // A `.git` folder of the sandbox inside stays inert (neither refused nor entered).
+    sandbox_files.borrow_mut().clear();
+    sandbox_files.borrow_mut().push(".git");
+    let checked = run(&target).unwrap();
+    assert_eq!(checked.inert_git.len(), 1, "{checked:?}");
+    assert!(
+        checked.inert_git[0].ends_with(r"x\.vscode\repo\.git"),
+        "{checked:?}"
+    );
+    // A target below a walked folder is covered by that walk (reported once).
+    sandbox_files.borrow_mut().clear();
+    sandbox_files.borrow_mut().push("deep.json");
+    let error = run(&[deny_dir(r"x\.vscode\sub"), deny_dir(r"x\.vscode")]).unwrap_err();
+    assert!(!error.message.contains("more object(s)"), "{error}");
+}
+
+/// A lookup that makes every object whose path has a `.vscode` component the sandbox's, and
+/// every other object the user's.
+fn sandbox_vscode_lookup(host: &str) -> OwnerLookup {
+    let host = host.to_owned();
+    Box::new(move |path: &Path| {
+        let theirs = path
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".vscode"));
+        Some(if theirs { ACCOUNT.into() } else { host.clone() })
+    })
+}
+
+#[test]
+fn a_link_inside_a_target_folder_refuses_the_attach_whoever_owns_it() {
+    let f = fixture();
+    let p = &f.project;
+    let root = std::fs::canonicalize(p).unwrap();
+    mk(&p.join("elsewhere"));
+    mk(&p.join("x").join(".vscode"));
+    junction(
+        &p.join("x").join(".vscode").join("tasks"),
+        &p.join("elsewhere"),
+    );
+    let target = [deny_dir(r"x\.vscode")];
+    // The folder is the user's, Administrators' or another account's: the link refuses either
+    // way, with its own text and the `rmdir` way out.
+    for owner in [f.host.as_str(), ADMINISTRATORS_SID, OTHER] {
+        let owner = owner.to_owned();
+        let lookup = move |_: &Path| Some(owner.clone());
+        let error = scan::check_owners_with(
+            &root,
+            &target,
+            &f.ctx.sids,
+            &lookup,
+            scan::Unreadable::Refuse,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "attach_sandbox_object", "{error}");
+        let link = plain(&root.join("x").join(".vscode").join("tasks"))
+            .display()
+            .to_string();
+        // The path is data (once, at the start); the command holds the literal placeholder, and
+        // the kind comes from the junction's attributes (design 19.1).
+        assert!(
+            error.message.contains(&format!(
+                "{link} is a link inside protected configuration. Delete the link itself: in Command Prompt run `rmdir \"<path>\"` with the path named here (this removes only the link, not what it points to). Never use `rmdir /s`, `del` on a folder link, or PowerShell `Remove-Item` on a link: these can delete what the link points to. Then attach again"
+            )),
+            "{error}"
+        );
+        assert!(
+            !error.message.contains(&format!("\"{link}\"")) && !error.message.contains("`del \""),
+            "no command holds the path: {error}"
+        );
+        assert!(!error.message.contains("written by the sandbox"), "{error}");
+    }
+    // A link is never inert, not even one named `.git` (a `.git` folder of the sandbox is).
+    std::fs::remove_dir(p.join("x").join(".vscode").join("tasks")).unwrap();
+    junction(
+        &p.join("x").join(".vscode").join(".git"),
+        &p.join("elsewhere"),
+    );
+    let user = by_host(f.host.clone());
+    let error =
+        scan::check_owners_with(&root, &target, &f.ctx.sids, &user, scan::Unreadable::Refuse)
+            .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("is a link inside protected configuration")
+            && error.message.contains(r"x\.vscode\.git"),
+        "{error}"
+    );
+    // Nothing is refused for a folder without links.
+    std::fs::remove_dir(p.join("x").join(".vscode").join(".git")).unwrap();
+    scan::check_owners_with(&root, &target, &f.ctx.sids, &user, scan::Unreadable::Refuse).unwrap();
+    // A target that is itself a link is skipped, as step 4 skips it ("is a link: NOT
+    // protected"): no refusal here.
+    std::fs::remove_dir(p.join("x").join(".vscode")).unwrap();
+    junction(&p.join("x").join(".vscode"), &p.join("elsewhere"));
+    scan::check_owners_with(&root, &target, &f.ctx.sids, &user, scan::Unreadable::Refuse).unwrap();
+}
+
+fn by_host(host: String) -> impl Fn(&Path) -> Option<String> {
+    move |_: &Path| Some(host.clone())
+}
+
+#[test]
+fn an_owner_that_cannot_be_read_has_its_own_wording_and_the_dry_run_defers_it() {
+    let f = fixture();
+    let p = &f.project;
+    let root = std::fs::canonicalize(p).unwrap();
+    mk(&p.join("x").join(".vscode"));
+    std::fs::write(p.join("x").join(".vscode").join("tasks.json"), b"{}").unwrap();
+    let host = f.host.clone();
+    let lookup = move |path: &Path| -> Option<String> {
+        (path.file_name().unwrap() != "tasks.json").then(|| host.clone())
+    };
+    let target = [deny_dir(r"x\.vscode")];
+    let error = scan::check_owners_with(
+        &root,
+        &target,
+        &f.ctx.sids,
+        &lookup,
+        scan::Unreadable::Refuse,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "attach_sandbox_object", "{error}");
+    assert!(
+        error.message.contains(r"x\.vscode\tasks.json cannot be read, so werkWorker cannot check who wrote it: fix its permissions or delete it, then attach again"),
+        "{error}"
+    );
+    assert!(!error.message.contains("written by the sandbox"), "{error}");
+    // The unelevated dry run cannot tell: it reports the object, and the administrator step
+    // checks again.
+    let checked = scan::check_owners_with(
+        &root,
+        &target,
+        &f.ctx.sids,
+        &lookup,
+        scan::Unreadable::Defer,
+    )
+    .unwrap();
+    assert_eq!(checked.unread.len(), 1, "{checked:?}");
+    assert!(
+        checked.unread[0].ends_with(r"x\.vscode\tasks.json"),
+        "{checked:?}"
+    );
+}
+
+#[test]
+fn an_attach_refused_by_the_owner_check_changes_nothing_and_names_the_object() {
+    let mut f = fixture();
+    mk(&f.project.join("x").join(".vscode"));
+    std::fs::write(
+        f.project.join("x").join(".vscode").join("tasks.json"),
+        b"{}",
+    )
+    .unwrap();
+    f.ctx.owner_lookup = Some(sandbox_vscode_lookup(&f.host));
+    let p = f.project.clone();
+    let (root_before, x_before, vscode_before) = (
+        summary(&p),
+        summary(&p.join("x")),
+        summary(&p.join("x").join(".vscode")),
+    );
+    let manifest_before = std::fs::read(f.root.join("provisioning.json")).unwrap();
+    let error = attach_with(&f.ctx, &p, &DenyList::default(), false).unwrap_err();
+    assert_eq!(error.code, "attach_sandbox_object", "{error}");
+    assert!(error.message.contains(r"x\.vscode"), "{error}");
+    assert!(error.message.contains("written by the sandbox"), "{error}");
+    // Nothing was attached or recorded: same permissions, no journal, same manifest.
+    assert_eq!(summary(&p), root_before);
+    assert_eq!(summary(&p.join("x")), x_before);
+    assert_eq!(summary(&p.join("x").join(".vscode")), vscode_before);
+    let journals: Vec<_> = std::fs::read_dir(&f.ctx.root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("attachment-"))
+        .collect();
+    assert!(journals.is_empty(), "{journals:?}");
+    assert_eq!(
+        std::fs::read(f.root.join("provisioning.json")).unwrap(),
+        manifest_before
+    );
+    // With the real owners (the user's) the same attach works.
+    f.ctx.owner_lookup = None;
+    attach_with(&f.ctx, &p, &DenyList::default(), false).unwrap();
+}
+
+#[test]
+fn the_dry_run_shows_the_refusal_the_attach_would_give() {
+    let f = fixture();
+    let p = &f.project;
+    mk(&p.join("x").join(".vscode"));
+    let manifest = manifest_on_disk(&f);
+    let plan = |lookup: OwnerLookup| {
+        let mut ctx = Context::new(
+            f.ctx.root.clone(),
+            SandboxSids::from_manifest(&manifest),
+            Locations::default(),
+            f.ctx.trusted_sddl.clone(),
+        );
+        ctx.owner_lookup = Some(lookup);
+        plan_attachment_in(
+            ctx,
+            &manifest,
+            &f.host,
+            p,
+            &DenyList::default(),
+            &mut |_| {},
+        )
+    };
+    let error = plan(sandbox_vscode_lookup(&f.host)).unwrap_err();
+    assert_eq!(error.code, "attach_sandbox_object", "{error}");
+    assert!(error.message.contains(r"x\.vscode"), "{error}");
+    // An owner the unelevated step cannot read is not a refusal: the plan says who checks.
+    let planned = plan(Box::new(|_| None)).unwrap();
+    assert!(
+        planned.preflight.warnings.iter().any(|w| {
+            w.contains(r"x\.vscode") && w.contains("checked again by the administrator step")
+        }),
+        "{:?}",
+        planned.preflight.warnings
+    );
+}
+
+#[test]
+fn an_attach_warns_about_each_repository_folder_the_sandbox_made_and_doctor_names_them() {
+    let mut f = fixture();
+    let p = f.project.clone();
+    // The sandbox owns the `.git` folder of the project (the injected owner), which stays inert.
+    let host = f.host.clone();
+    f.ctx.owner_lookup = Some(Box::new(move |path: &Path| {
+        let git = path.file_name().is_some_and(|n| n == ".git");
+        Some(if git { ACCOUNT.into() } else { host.clone() })
+    }));
+    let report = attach_with(&f.ctx, &p, &DenyList::default(), false).unwrap();
+    let shown = plain(&std::fs::canonicalize(&p).unwrap().join(".git"))
+        .display()
+        .to_string();
+    let note = report
+        .warnings
+        .iter()
+        .find(|w| w.ends_with(&shown))
+        .unwrap_or_else(|| panic!("{:?}", report.warnings));
+    assert!(
+        note.starts_with("never add this repository folder to safe.directory"),
+        "{note}"
+    );
+    // Doctor and status: every known `.git` target the sandbox owns, from the owner alone.
+    let canonical = std::fs::canonicalize(&p).unwrap();
+    let targets = only_journal(&f).deny_targets;
+    assert!(known_sandbox_git_notes(&canonical, &targets, &f.ctx.sids).is_empty());
+    let notes = known_sandbox_git_notes(&canonical, &targets, &playing_sandbox(&f));
+    assert!(
+        notes.iter().any(|n| n.ends_with(&shown)),
+        "{notes:?} {shown}"
+    );
+}
+
+#[test]
+fn the_receipt_lists_findings_first_then_repository_notes_then_report_only_notes() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let journal = only_journal(&f);
+    let root = std::fs::canonicalize(p).unwrap();
+    // A repository folder the sandbox made (inert) and a bare-shaped one (report only, owned by
+    // the sandbox) next to a finding.
+    let as_sandbox = playing_sandbox(&f);
+    mk(&p.join("cargo-new").join(".git"));
+    bare_shape(&p.join("mirror"));
+    mk(&p.join("loose").join(".vscode"));
+    let (notes, _) = compare_and_record(
+        &f.ctx.root,
+        &root,
+        &as_sandbox,
+        &journal.id,
+        &journal.deny_targets,
+        &Default::default(),
+    )
+    .unwrap();
+    let notes = notes.into_lines();
+    let position = |needle: &str| notes.iter().position(|n| n.contains(needle));
+    let (finding, git) = (
+        position("review it with `ww sandbox review`"),
+        position("safe.directory"),
+    );
+    let report_only = position("it does not block further runs");
+    assert!(finding.is_some() && git.is_some(), "{notes:?}");
+    assert!(finding < git, "{notes:?}");
+    if let Some(report_only) = report_only {
+        assert!(git < Some(report_only), "{notes:?}");
+    }
 }
 
 fn scan_of(f: &Fixture, mode: ScanMode, limits: ScanLimits) -> Result<ScanOutcome> {
@@ -2302,7 +2911,9 @@ fn pre_run(f: &Fixture, after_activity: bool) -> Result<PreRun> {
     pre_run_scan(&f.ctx.root, &manifest_on_disk(f), &f.host, after_activity)
 }
 fn post_run(f: &Fixture, pre: &PreRun) -> Vec<String> {
-    post_run_scan(&f.ctx.root, &manifest_on_disk(f), &pre.folders).unwrap()
+    post_run_scan(&f.ctx.root, &manifest_on_disk(f), &pre.folders)
+        .unwrap()
+        .into_lines()
 }
 /// The one scan-pending marker of the provisioning.
 fn marker_of(f: &Fixture) -> PathBuf {
@@ -2327,7 +2938,7 @@ fn the_post_run_scan_finds_what_a_run_made_and_blocks_the_next_launch_until_revi
     mk(&p.join("node_modules").join("dep").join(".git"));
     let pre = pre_run(&f, false).unwrap();
     assert_eq!(pre.notes.len(), 1, "{pre:?}");
-    assert!(pre.notes[0].starts_with("protected new repository metadata:"));
+    assert!(pre.notes[0].starts_with("protected new configuration"));
     assert!(post_run(&f, &pre).is_empty());
     assert!(
         !f.ctx
@@ -2442,7 +3053,7 @@ fn detach_keeps_junction_targets_and_clears_the_findings_file() {
     assert!(
         done.problems
             .iter()
-            .any(|m| m.contains("target of a link named like repository metadata")),
+            .any(|m| m.contains("target of a link named like protected configuration")),
         "{done:?}"
     );
     assert!(done.problems.iter().any(|m| m.contains(r"sub\.git")));
@@ -2741,13 +3352,35 @@ fn link_members_count_toward_the_bare_shape_and_are_findings() {
 }
 
 #[test]
-fn sandbox_owned_objects_are_reported_but_never_block() {
+fn sandbox_owned_table_names_block_except_git_folders_shapes_and_dependency_trees() {
     let f = fixture();
     let p = &f.project;
     attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // `cargo new` makes a .git folder: inert. The table names below block the next launch.
     mk(&p.join("cargo-new").join(".git"));
     mk(&p.join("x").join(".vscode"));
     mk(&p.join("y").join(".github").join("workflows"));
+    mk(&p.join("z"));
+    std::fs::write(p.join("z").join(".npmrc"), b"registry=x").unwrap();
+    mk(&p.join("w").join(".cargo"));
+    std::fs::write(p.join("w").join(".cargo").join("config.toml"), b"[build]").unwrap();
+    mk(&p.join("v").join(".idea"));
+    // Below dependency trees (any case) nothing changes: reported, never blocking.
+    mk(&p.join("node_modules").join("pkg").join(".vscode"));
+    mk(&p
+        .join("venv")
+        .join("Lib")
+        .join("Site-Packages")
+        .join("pkg")
+        .join(".idea"));
+    mk(&p
+        .join("venv")
+        .join("Lib")
+        .join("dist-packages")
+        .join("pkg")
+        .join(".github")
+        .join("workflows"));
+    // A bare-repository shape is no table name: reported only.
     bare_shape(&p.join("mirror"));
     // The real owner plays the sandbox account.
     let mut as_sandbox = f.ctx.sids.clone();
@@ -2758,13 +3391,30 @@ fn sandbox_owned_objects_are_reported_but_never_block() {
     let none = Default::default();
     let result =
         scan::post_run_scan(&root, &as_sandbox, &known, &none, ScanLimits::default()).unwrap();
-    assert!(result.findings.is_empty(), "{result:?}");
+    let mut blocking: Vec<&str> = result.findings.iter().map(|f| f.path.as_str()).collect();
+    blocking.sort();
+    assert_eq!(
+        blocking,
+        [
+            r"v\.idea",
+            r"w\.cargo\config.toml",
+            r"x\.vscode",
+            r"y\.github\workflows",
+            r"z\.npmrc"
+        ],
+        "{result:?}"
+    );
     assert_eq!(result.sandbox_git, [r"cargo-new\.git"]);
     let mut reported: Vec<&str> = result.report_only.iter().map(|(p, _)| p.as_str()).collect();
     reported.sort();
     assert_eq!(
         reported,
-        [r"mirror", r"x\.vscode", r"y\.github\workflows"],
+        [
+            r"mirror",
+            r"node_modules\pkg\.vscode",
+            r"venv\Lib\Site-Packages\pkg\.idea",
+            r"venv\Lib\dist-packages\pkg\.github\workflows",
+        ],
         "{result:?}"
     );
     // A check that cannot finish blocks like a finding.
@@ -2773,6 +3423,764 @@ fn sandbox_owned_objects_are_reported_but_never_block() {
         ..ScanLimits::default()
     };
     assert!(scan::post_run_scan(&root, &f.ctx.sids, &known, &none, limited).is_err());
+}
+
+#[test]
+fn table_files_are_protected_when_they_exist_get_no_placeholder_and_follow_the_dependency_rule() {
+    let f = fixture();
+    let p = &f.project;
+    std::fs::write(p.join(".npmrc"), b"registry=x").unwrap();
+    std::fs::write(p.join(".pre-commit-config.yaml"), b"repos: []").unwrap();
+    mk(&p.join("sub").join(".cargo"));
+    std::fs::write(p.join("sub").join(".cargo").join("config.toml"), b"[build]").unwrap();
+    std::fs::write(p.join("rust-toolchain.toml"), b"[toolchain]").unwrap();
+    // Templates are no secrets; other `.env*` files are.
+    std::fs::write(p.join(".env.example"), b"A=").unwrap();
+    std::fs::write(p.join(".env.local"), b"A=1").unwrap();
+    // Dependency trees of any spelling: nested names are exempt, secrets still apply.
+    mk(&p.join("venv").join("Lib").join("SITE-PACKAGES").join("pkg"));
+    for name in [".npmrc", ".pnpmfile.cjs"] {
+        std::fs::write(
+            p.join("venv")
+                .join("Lib")
+                .join("SITE-PACKAGES")
+                .join("pkg")
+                .join(name),
+            b"x",
+        )
+        .unwrap();
+    }
+    mk(&p
+        .join("venv")
+        .join("Lib")
+        .join("SITE-PACKAGES")
+        .join("pkg")
+        .join(".github")
+        .join("workflows"));
+    std::fs::write(
+        p.join("venv")
+            .join("Lib")
+            .join("SITE-PACKAGES")
+            .join("pkg")
+            .join("cacert.pem"),
+        b"x",
+    )
+    .unwrap();
+    let pre = preflight_tree(p, &DenyList::default(), &mut |_| {}).unwrap();
+    let targets: Vec<(&str, bool, bool)> = pre
+        .deny
+        .iter()
+        .map(|t| (t.path.as_str(), t.dir, t.secret))
+        .collect();
+    for wanted in [
+        (".npmrc", false, false),
+        (".pre-commit-config.yaml", false, false),
+        (r"sub\.cargo\config.toml", false, false),
+        ("rust-toolchain.toml", false, false),
+        (".env.local", false, true),
+        (r"venv\Lib\SITE-PACKAGES\pkg\cacert.pem", false, true),
+    ] {
+        assert!(targets.contains(&wanted), "{wanted:?} missing: {targets:?}");
+    }
+    assert!(
+        !targets.iter().any(|t| t.0 == ".env.example"),
+        "{targets:?}"
+    );
+    assert!(
+        !targets
+            .iter()
+            .any(|t| t.0.contains("SITE-PACKAGES") && !t.0.ends_with("cacert.pem")),
+        "nothing by name below a dependency tree: {targets:?}"
+    );
+    // Only folder entries get placeholders; no file entry and no `.cargo` folder is made.
+    for name in pre.to_create.iter() {
+        assert!(
+            crate::protected_paths::builtin_entry_ending(name)
+                == Some(crate::protected_paths::EntryKind::Dir),
+            "{name} is no folder entry: {:?}",
+            pre.to_create
+        );
+    }
+    assert!(
+        !pre.to_create.iter().any(|d| d.contains(".cargo")),
+        "{pre:?}"
+    );
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    for file in [
+        ".npmrc",
+        ".pre-commit-config.yaml",
+        "rust-toolchain.toml",
+        r"sub\.cargo\config.toml",
+    ] {
+        assert_eq!(sandbox_denies(&p.join(file)).len(), 3, "{file}");
+    }
+    assert!(sandbox_denies(&p.join(".env.example")).is_empty());
+    for absent in [
+        ".yarnrc",
+        ".yarnrc.yml",
+        ".pnpmfile.cjs",
+        "rust-toolchain",
+        ".cargo",
+    ] {
+        assert!(!p.join(absent).exists(), "{absent} must not be created");
+    }
+    // The file entries need no ancestor placeholder, and detach leaves them as they were.
+    detach_with(&f.ctx, p).unwrap();
+    assert!(sandbox_denies(&p.join(".npmrc")).is_empty());
+    assert!(p.join(".npmrc").is_file());
+}
+
+#[test]
+fn a_new_table_name_or_link_is_judged_at_the_next_start_of_an_existing_attachment() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // The user adds a file entry after the attach: the pre-run scan protects it (user-owned).
+    std::fs::write(p.join(".npmrc"), b"registry=x").unwrap();
+    let outcome = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    assert!(
+        outcome.protected.contains(&".npmrc".to_string()),
+        "{outcome:?}"
+    );
+    assert_eq!(sandbox_denies(&p.join(".npmrc")).len(), 3);
+    // A link named like a new entry refuses the start until it is removed.
+    let outside = test_cleanup::scratch_dir();
+    mk(&p.join("sub"));
+    junction(&p.join("sub").join(".idea"), outside.path());
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains(r"sub\.idea"), "{error}");
+    std::fs::remove_dir(p.join("sub").join(".idea")).unwrap();
+    scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    // The same for a link named like a file entry.
+    std::fs::write(outside.path().join("target"), b"x").unwrap();
+    junction(&p.join("sub").join(".npmrc"), outside.path());
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains(r"sub\.npmrc"), "{error}");
+    std::fs::remove_dir(p.join("sub").join(".npmrc")).unwrap();
+}
+
+#[test]
+fn an_attachment_inside_protected_data_is_refused_with_the_codes_of_the_other_platforms() {
+    let f = fixture();
+    let parent = f.project.with_file_name("inside");
+    for (folder, code) in [
+        (".vscode", "sandbox_scan_unsafe"),
+        (".IDEA", "sandbox_scan_unsafe"),
+        (".git", "sandbox_scan_unsafe"),
+        (".werkworker", "sandbox_workspace_holds_ww_state"),
+    ] {
+        let dir = parent.join(folder).join("app");
+        mk(&dir);
+        let error = prepare_target(&f.ctx, &dir).err().unwrap();
+        assert_eq!(error.code, code, "{folder}: {error}");
+    }
+    // The last component of a multi-component entry counts as well.
+    let dir = parent.join(".github");
+    mk(&dir);
+    assert_eq!(
+        prepare_target(&f.ctx, &dir).err().unwrap().code,
+        "sandbox_scan_unsafe"
+    );
+    // werkWorker's own folders are `sandbox_workspace_holds_ww_state`, existing or not.
+    for hard in crate::protected_paths::user_hard_dirs() {
+        assert_eq!(
+            check_not_inside_protected(&hard.join("workspace"))
+                .unwrap_err()
+                .code,
+            "sandbox_workspace_holds_ww_state",
+            "{}",
+            hard.display()
+        );
+    }
+    // Neighbours with similar names stay attachable.
+    let ok = parent.join(".cargo-home").join("app");
+    mk(&ok);
+    assert!(prepare_target(&f.ctx, &ok).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------
+// Fix round P5a: the findings of the review of T5 (design 18)
+// ---------------------------------------------------------------------------------------
+
+/// Paths (relative) of the findings a post-run scan returned, sorted.
+fn finding_paths(result: &scan::PostRun) -> Vec<String> {
+    let mut paths: Vec<String> = result.findings.iter().map(|f| f.path.clone()).collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn a_link_named_like_the_first_part_of_an_entry_refuses_the_start_and_keeps_its_target() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // The attack of review I-1: `x\config.toml` plus a junction `.cargo` -> `x`.
+    mk(&p.join("sub").join("x"));
+    std::fs::write(p.join("sub").join("x").join("config.toml"), b"[build]").unwrap();
+    junction(&p.join("sub").join(".cargo"), &p.join("sub").join("x"));
+    let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(error.message.contains(r"sub\.cargo"), "{error}");
+    // Report mode (detach, doctor): listed, and its target stays owned by the sandbox.
+    let report = scan_of(&f, ScanMode::Report, ScanLimits::default()).unwrap();
+    assert_eq!(report.foreign, [r"sub\.cargo"], "{report:?}");
+    let target = norm(&std::fs::canonicalize(p.join("sub").join("x")).unwrap());
+    assert!(
+        report.link_targets.iter().any(|t| norm(t) == target),
+        "{report:?}"
+    );
+    std::fs::remove_dir(p.join("sub").join(".cargo")).unwrap();
+    scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap();
+    // The first part of `.github\workflows` counts too, in any spelling the fold equates.
+    for name in [".github", ".GITHUB", ".g\u{131}thub"] {
+        junction(&p.join("sub").join(name), &p.join("sub").join("x"));
+        let error = scan_of(&f, ScanMode::Protect, ScanLimits::default()).unwrap_err();
+        assert_eq!(error.code, "attach_metadata_unsafe", "{name}: {error}");
+        std::fs::remove_dir(p.join("sub").join(name)).unwrap();
+    }
+    // A name that is no first part is no concern, and a link below a dependency tree is not
+    // judged (it only enters the baseline).
+    junction(&p.join("sub").join(".cargo-home"), &p.join("sub").join("x"));
+    mk(&p.join("node_modules").join("pkg"));
+    junction(
+        &p.join("node_modules").join("pkg").join(".cargo"),
+        &p.join("sub").join("x"),
+    );
+    let root = std::fs::canonicalize(p).unwrap();
+    let known = only_journal(&f).deny_targets;
+    let deep = scan_protected_names(
+        &root,
+        &f.ctx.sids,
+        &known,
+        ScanMode::Protect,
+        ScanLimits::default(),
+        true,
+    )
+    .unwrap();
+    assert!(deep.refusals.is_empty(), "{deep:?}");
+    assert!(
+        deep.baseline.contains_key(r"node_modules\pkg\.cargo"),
+        "{deep:?}"
+    );
+    std::fs::remove_dir(p.join("sub").join(".cargo-home")).unwrap();
+    std::fs::remove_dir(p.join("node_modules").join("pkg").join(".cargo")).unwrap();
+}
+
+#[test]
+fn a_junction_named_like_the_first_part_of_an_entry_made_during_a_run_is_a_finding() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("node_modules").join("pkg"));
+    let pre = pre_run(&f, false).unwrap();
+    mk(&p.join("sub").join("x"));
+    junction(&p.join("sub").join(".github"), &p.join("sub").join("x"));
+    junction(&p.join("sub").join(".cargo"), &p.join("sub").join("x"));
+    junction(
+        &p.join("node_modules").join("pkg").join(".github"),
+        &p.join("sub").join("x"),
+    );
+    let root = std::fs::canonicalize(p).unwrap();
+    let known = only_journal(&f).deny_targets;
+    let baseline = pre.folders[0].baseline.clone();
+    let result =
+        scan::post_run_scan(&root, &f.ctx.sids, &known, &baseline, ScanLimits::default()).unwrap();
+    assert_eq!(
+        finding_paths(&result),
+        [r"sub\.cargo", r"sub\.github"],
+        "{result:?}"
+    );
+    assert!(
+        result
+            .findings
+            .iter()
+            .all(|f| f.kind == "link named like protected configuration"),
+        "{result:?}"
+    );
+    // A link below a dependency tree is not judged.
+    assert!(
+        !result
+            .findings
+            .iter()
+            .any(|f| f.path.contains("node_modules"))
+    );
+    for link in [
+        p.join("sub").join(".github"),
+        p.join("sub").join(".cargo"),
+        p.join("node_modules").join("pkg").join(".github"),
+    ] {
+        std::fs::remove_dir(link).unwrap();
+    }
+}
+
+#[test]
+fn detach_keeps_a_link_named_like_the_first_part_of_an_entry_and_its_target() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("target-dir"));
+    mk(&p.join("sub"));
+    junction(&p.join("sub").join(".cargo"), &p.join("target-dir"));
+    let done = detach_with(&f.ctx, p).unwrap();
+    assert!(
+        done.problems
+            .iter()
+            .any(|m| m.contains("target of a link named like protected configuration")),
+        "{done:?}"
+    );
+    assert!(done.problems.iter().any(|m| m.contains(r"sub\.cargo")));
+    // The decision for the link itself is the one for the table names.
+    assert!(arming_link(Path::new(r"sub\.cargo")));
+    assert!(arming_link(Path::new(r"sub\.GitHub")));
+    assert!(arming_link(Path::new(r"sub\.vscode")));
+    assert!(!arming_link(Path::new(r"sub\.cargo-home")));
+    assert!(!arming_path(Path::new(r"sub\.cargo")));
+    std::fs::remove_dir(p.join("sub").join(".cargo")).unwrap();
+}
+
+/// The manifest as the user sees it with the real user playing the sandbox account: objects
+/// the test makes are then "owned by the sandbox" (an unelevated test cannot make real ones).
+fn manifest_playing_sandbox(f: &Fixture) -> ProvisionManifest {
+    let mut m = manifest_on_disk(f);
+    m.host_sid = OTHER.into();
+    m.user_sid = f.host.clone();
+    m
+}
+
+fn finding_at(relative: &str) -> Finding {
+    Finding {
+        path: relative.into(),
+        kind: "protected configuration".into(),
+        owner: "the sandbox".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn accepting_an_object_with_a_table_name_that_the_sandbox_owns_is_refused_until_it_is_deleted() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let m = manifest_playing_sandbox(&f);
+    let entry = m.attachments[0].clone();
+    let try_accept =
+        |relative: &str| retry_protection(&f.ctx.root, &m, &entry, &f.host, &finding_at(relative));
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".npmrc"), b"node-options=x").unwrap();
+    mk(&p.join("sub").join(".vscode"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: ../x").unwrap();
+    mk(&p.join("sub").join("cargo-new").join(".git"));
+    mk(&p.join("node_modules").join("pkg"));
+    std::fs::write(p.join("node_modules").join("pkg").join(".npmrc"), b"x").unwrap();
+    mk(&p.join("node_modules").join("pkg").join(".werkworker"));
+    // A file, a folder and a gitfile (a FILE named `.git`) can only be deleted.
+    for (relative, command) in [
+        (r"sub\.npmrc", "del"),
+        (r"sub\.vscode", "rmdir /s /q"),
+        (r"sub\.git", "del"),
+        (r"node_modules\pkg\.werkworker", "rmdir /s /q"),
+    ] {
+        let error = try_accept(relative).unwrap_err();
+        assert_eq!(error.code, "review_unresolved", "{relative}: {error}");
+        assert!(
+            error.message.contains("written by the sandbox")
+                && error.message.contains(command)
+                && error.message.contains("Recreate it yourself")
+                && error.message.contains("accept again")
+                // The way out of design 18.9: move it, never take ownership, never use it.
+                && error.message.contains(r#"`move "<path>" "<that folder>"`"#)
+                && error.message.contains("Never take ownership of it or of anything inside it")
+                && !error.message.contains("takeown")
+                && error.message.contains("never use its content"),
+            "{relative}: {error}"
+        );
+    }
+    // A `.git` FOLDER stays inert; below a dependency tree the other names stay exempt.
+    for relative in [r"sub\cargo-new\.git", r"node_modules\pkg\.npmrc"] {
+        let done = try_accept(relative).unwrap();
+        if relative.ends_with(".git") {
+            assert!(
+                done.contains("git does not open a repository folder"),
+                "{relative}: {done}"
+            );
+        } else {
+            // Exempt below a dependency tree: nothing to say, as for the `Other` owner.
+            assert!(done.is_empty(), "{relative}: {done}");
+        }
+    }
+    // End to end: the finding stays while the object is there, and an object that is gone
+    // accepts as before.
+    write_trusted(
+        &f.ctx.root.join("provisioning.json"),
+        &serde_json::to_vec_pretty(&m).unwrap(),
+        &f.ctx.trusted_sddl,
+    )
+    .unwrap();
+    let id = entry.id.clone();
+    write_findings(
+        &f.ctx.root,
+        &id,
+        &[finding_at(r"sub\.npmrc"), finding_at(r"sub\gone\.npmrc")],
+    )
+    .unwrap();
+    let manifest_path = f.ctx.root.join("provisioning.json");
+    let root = std::fs::canonicalize(p).unwrap();
+    let error = accept_finding(&manifest_path, &root.join("sub").join(".npmrc")).unwrap_err();
+    assert_eq!(error.code, "review_unresolved", "{error}");
+    assert_eq!(list_findings(&manifest_path).len(), 1);
+    std::fs::remove_file(p.join("sub").join(".npmrc")).unwrap();
+    assert!(list_findings(&manifest_path).is_empty());
+}
+
+#[test]
+fn a_start_is_refused_while_the_sandbox_owns_an_object_with_a_table_name() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let root = std::fs::canonicalize(p).unwrap();
+    let known = only_journal(&f).deny_targets;
+    let sandbox = playing_sandbox(&f);
+    let scan = |mode, deep| {
+        scan_protected_names(&root, &sandbox, &known, mode, ScanLimits::default(), deep)
+    };
+    // Inert or exempt: a `.git` folder, a bare shape, names below dependency trees.
+    mk(&p.join("cargo-new").join(".git"));
+    bare_shape(&p.join("mirror"));
+    mk(&p.join("node_modules").join("pkg").join(".vscode"));
+    std::fs::write(p.join("node_modules").join("pkg").join(".npmrc"), b"x").unwrap();
+    let ok = scan(ScanMode::Protect, true).unwrap();
+    assert!(ok.refusals.is_empty(), "{ok:?}");
+    // A `.vscode` the sandbox made refuses every start, with the way out.
+    mk(&p.join("x").join(".vscode"));
+    let error = scan(ScanMode::Protect, false).unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(
+        error.message.contains(r"x\.vscode")
+            && error.message.contains("written by the sandbox")
+            && error.message.contains("rmdir /s /q")
+            && error.message.contains("del")
+            && error.message.contains("start again")
+            // A recreated object is accepted first: the finding stays while the path exists.
+            && error.message.contains("recreated it, accept it first with `ww sandbox review --accept-id <id>`")
+            && error.message.contains(r#"`move "<path>" "<that folder>"`"#)
+            && !error.message.contains("takeown"),
+        "{error}"
+    );
+    let outcome = scan::scan_recording(
+        &root,
+        &sandbox,
+        &known,
+        ScanMode::Protect,
+        ScanLimits::default(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome.refusals.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.refusals[0].finding.path, r"x\.vscode");
+    assert_eq!(outcome.refusals[0].finding.owner, "the sandbox");
+    // Report mode only lists it.
+    let report = scan(ScanMode::Report, false).unwrap();
+    assert!(
+        report.refusals.is_empty() && report.foreign.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        report.sandbox_owned.contains(&r"x\.vscode".to_string()),
+        "{report:?}"
+    );
+    // A file entry and a gitfile too; deleting them ends the refusal.
+    std::fs::remove_dir(p.join("x").join(".vscode")).unwrap();
+    std::fs::write(p.join("x").join(".npmrc"), b"x").unwrap();
+    assert!(scan(ScanMode::Protect, false).is_err());
+    std::fs::remove_file(p.join("x").join(".npmrc")).unwrap();
+    std::fs::write(p.join("x").join(".git"), b"gitdir: ../cargo-new").unwrap();
+    assert!(scan(ScanMode::Protect, false).is_err());
+    std::fs::remove_file(p.join("x").join(".git")).unwrap();
+    assert!(scan(ScanMode::Protect, false).unwrap().refusals.is_empty());
+}
+
+#[test]
+fn werkworker_is_protected_below_dependency_trees_for_the_user_and_refused_for_the_sandbox() {
+    let f = fixture();
+    let p = &f.project;
+    let pkg = p.join("node_modules").join("pkg");
+    mk(&pkg.join(".werkworker"));
+    std::fs::write(pkg.join(".werkworker").join("werk-config.json"), b"{}").unwrap();
+    mk(&pkg.join(".vscode"));
+    let pre = preflight_tree(p, &DenyList::default(), &mut |_| {}).unwrap();
+    let paths: Vec<&str> = pre.deny.iter().map(|t| t.path.as_str()).collect();
+    assert!(
+        paths.contains(&r"node_modules\pkg\.werkworker"),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.contains(&r"node_modules\pkg\.vscode"),
+        "the other names stay exempt (the root placeholder `.vscode` is always a target): {paths:?}"
+    );
+    assert!(!exempt_below_tree(true, r"node_modules\pkg\.WerkWorker"));
+    assert!(exempt_below_tree(true, r"node_modules\pkg\.vscode"));
+    assert!(!exempt_below_tree(false, r"src\.vscode"));
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // Read and write are denied for the sandbox, as outside a dependency tree.
+    let wanted = DENY_WRITE_DIR | DENY_READ;
+    let denies = sandbox_denies(&pkg.join(".werkworker"));
+    assert_eq!(denies.len(), 3, "{denies:?}");
+    for (_, mask) in denies {
+        assert_eq!(mask & wanted, wanted);
+    }
+    assert!(sandbox_denies(&pkg.join(".vscode")).is_empty());
+    assert!(
+        only_journal(&f)
+            .deny_targets
+            .iter()
+            .any(|t| t.path == r"node_modules\pkg\.werkworker" && t.dir && t.secret)
+    );
+    // A `.werkworker` the sandbox owns below the tree refuses the start; the user's does not.
+    let root = std::fs::canonicalize(p).unwrap();
+    let known = only_journal(&f).deny_targets;
+    let sandbox = playing_sandbox(&f);
+    mk(&p.join("node_modules").join("other").join(".werkworker"));
+    mk(&p.join("node_modules").join("other").join(".vscode"));
+    let error = scan_protected_names(
+        &root,
+        &sandbox,
+        &known,
+        ScanMode::Protect,
+        ScanLimits::default(),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "attach_metadata_unsafe", "{error}");
+    assert!(
+        error.message.contains(r"other\.werkworker") && !error.message.contains(".vscode"),
+        "{error}"
+    );
+    // During a run: sandbox-made `.werkworker` below the tree blocks, `.vscode` is only listed.
+    let none = Default::default();
+    let result =
+        scan::post_run_scan(&root, &sandbox, &known, &none, ScanLimits::default()).unwrap();
+    assert_eq!(
+        finding_paths(&result),
+        [r"node_modules\other\.werkworker"],
+        "{result:?}"
+    );
+    assert!(
+        result
+            .report_only
+            .iter()
+            .any(|(path, _)| path == r"node_modules\other\.vscode"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn an_entry_behind_a_link_gets_no_access_entry_and_nothing_outside_the_folder_changes() {
+    let f = fixture();
+    let p = &f.project;
+    let outside = test_cleanup::scratch_dir();
+    std::fs::write(outside.path().join("config.toml"), b"[build]").unwrap();
+    std::fs::write(outside.path().join("extra"), b"x").unwrap();
+    junction(&p.join(".cargo"), outside.path());
+    let before = descriptor(&outside.path().join("config.toml"));
+    // The shared helper: parents are checked, the last component is not (unless asked).
+    assert_eq!(
+        link_in_path(p, r".cargo\config.toml", false),
+        PathLink::Link
+    );
+    assert_eq!(link_in_path(p, ".cargo", false), PathLink::Clear);
+    assert_eq!(link_in_path(p, ".cargo", true), PathLink::Link);
+    assert_eq!(link_in_path(p, r"src\main.rs", true), PathLink::Clear);
+    assert_eq!(link_in_path(p, r"missing\x", true), PathLink::Clear);
+    // A component that fails with something other than NotFound cannot be checked (a NUL in a
+    // name is refused by std before the system call, whatever the system).
+    assert_eq!(link_in_path(p, "a\0b\\x", true), PathLink::Unchecked);
+    // Built-in and project-defined entries alike: warned about, never resolved.
+    let deny = DenyList::parse_extension(".cargo\\extra\n").unwrap();
+    let pre = preflight_tree(p, &deny, &mut |_| {}).unwrap();
+    for entry in [r".cargo\config.toml", r".cargo\extra"] {
+        assert!(
+            pre.warnings
+                .iter()
+                .any(|w| w.starts_with(entry) && w.contains("lies behind a link: NOT protected")),
+            "{entry}: {:?}",
+            pre.warnings
+        );
+        assert!(!pre.deny.iter().any(|t| t.path == entry), "{:?}", pre.deny);
+    }
+    let report = attach_with(&f.ctx, p, &deny, false).unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("lies behind a link")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(descriptor(&outside.path().join("config.toml")), before);
+    assert!(sandbox_denies(&outside.path().join("config.toml")).is_empty());
+    assert!(sandbox_denies(&outside.path().join("extra")).is_empty());
+    assert!(
+        only_journal(&f)
+            .deny_targets
+            .iter()
+            .all(|t| !t.path.starts_with(".cargo")),
+        "{:?}",
+        only_journal(&f).deny_targets
+    );
+    // The launch check still opens entries without a link and refuses one behind a link.
+    let canonical = std::fs::canonicalize(p).unwrap();
+    assert!(open_below(&canonical, ".git").unwrap().is_some());
+    assert!(open_below(&canonical, "nothing\\here").unwrap().is_none());
+    assert!(
+        open_below(&canonical, r".cargo\config.toml")
+            .err()
+            .is_some_and(|fault| fault.message.contains("is now a link"))
+    );
+    std::fs::remove_dir(p.join(".cargo")).unwrap();
+}
+
+#[test]
+fn built_in_names_in_their_folded_spellings_are_protected_like_the_ascii_ones() {
+    let f = fixture();
+    let p = &f.project;
+    mk(&p.join(".v\u{17F}code"));
+    std::fs::write(p.join(".v\u{17F}code").join("tasks.json"), b"{}").unwrap();
+    std::fs::write(p.join(".np\u{AD}mrc"), b"registry=x").unwrap();
+    mk(&p.join("sub").join(".\u{FF27}\u{FF29}\u{FF34}"));
+    let names = DenyList::default();
+    for relative in [
+        ".v\u{17F}code".to_owned(),
+        ".np\u{AD}mrc".to_owned(),
+        "sub\\.\u{FF27}\u{FF29}\u{FF34}".to_owned(),
+        "a\\.g\u{131}t".to_owned(),
+    ] {
+        assert!(names.nested_match(&relative), "{relative}");
+    }
+    // Project entries keep the ASCII comparison.
+    for relative in [".vscodex", ".vsc", "x.vscode.bak", r".github"] {
+        assert!(!names.nested_match(relative), "{relative}");
+    }
+    let pre = preflight_tree(p, &names, &mut |_| {}).unwrap();
+    let paths: Vec<&str> = pre.deny.iter().map(|t| t.path.as_str()).collect();
+    for wanted in [
+        ".v\u{17F}code",
+        ".np\u{AD}mrc",
+        "sub\\.\u{FF27}\u{FF29}\u{FF34}",
+    ] {
+        assert!(paths.contains(&wanted), "{wanted:?} missing: {paths:?}");
+    }
+    attach_with(&f.ctx, p, &names, false).unwrap();
+    for protected in [
+        p.join(".v\u{17F}code"),
+        p.join(".np\u{AD}mrc"),
+        p.join("sub").join(".\u{FF27}\u{FF29}\u{FF34}"),
+    ] {
+        assert_eq!(
+            sandbox_denies(&protected).len(),
+            3,
+            "{}",
+            protected.display()
+        );
+    }
+    // After the attach: a user-made folded name is protected by the next start, and the
+    // run does not find it new (the keys of the two scans agree).
+    mk(&p.join("later").join(".v\u{17F}code"));
+    let pre = pre_run(&f, false).unwrap();
+    assert!(
+        pre.notes.iter().any(|n| n.contains("later")),
+        "{:?}",
+        pre.notes
+    );
+    assert_eq!(
+        sandbox_denies(&p.join("later").join(".v\u{17F}code")).len(),
+        3
+    );
+    let notes = post_run(&f, &pre);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(list_findings(&f.ctx.root.join("provisioning.json")).is_empty());
+    // A name the sandbox makes during a run is a finding, whichever way it is spelled.
+    mk(&p.join("made").join(".g\u{131}t").join("hooks"));
+    let pre = pre_run(&f, false).unwrap();
+    let root = std::fs::canonicalize(p).unwrap();
+    mk(&p.join("again").join(".\u{FF36}scode"));
+    let result = scan::post_run_scan(
+        &root,
+        &f.ctx.sids,
+        &only_journal(&f).deny_targets,
+        &pre.folders[0].baseline,
+        ScanLimits::default(),
+    )
+    .unwrap();
+    assert!(
+        finding_paths(&result)
+            .iter()
+            .any(|path| path.starts_with("again")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn the_refusal_inside_protected_data_names_the_way_out_on_windows() {
+    let f = fixture();
+    let parent = f.project.with_file_name("inside2");
+    for (folder, code) in [
+        (".vscode", "sandbox_scan_unsafe"),
+        (".werkworker", "sandbox_workspace_holds_ww_state"),
+    ] {
+        let dir = parent.join(folder).join("app");
+        mk(&dir);
+        let error = prepare_target(&f.ctx, &dir).err().unwrap();
+        assert_eq!(error.code, code, "{folder}: {error}");
+        assert!(
+            error.message.contains(&format!(
+                "`ww sandbox detach \"{}\"`",
+                plain(&std::fs::canonicalize(&dir).unwrap()).display()
+            )) && error.message.contains("if this folder is attached")
+                && !error.message.contains("<path>"),
+            "{error}"
+        );
+        // One "instead", and the folder is named as the message shows it.
+        assert_eq!(error.message.matches("instead").count(), 1, "{error}");
+        // The shared text of macOS and Linux is unchanged.
+        let shared = crate::protected_paths::refuse_root_inside_protected(&dir, &[])
+            .unwrap_err()
+            .message;
+        assert!(!shared.contains("ww sandbox detach"), "{shared}");
+    }
+    let error = check_not_inside_protected_with(&parent.join(".git").join("x"), &[]).unwrap_err();
+    assert!(error.message.contains("ww sandbox detach"), "{error}");
+}
+
+#[test]
+fn a_launch_refuses_a_folder_that_holds_werkworkers_own_folders() {
+    let f = fixture();
+    let root = std::fs::canonicalize(&f.project).unwrap();
+    let store = root.join("data").join("store");
+    let hard = vec![store.clone()];
+    let error = check_launch_root(&root, &hard).unwrap_err();
+    assert_eq!(error.code, "sandbox_workspace_holds_ww_state", "{error}");
+    assert!(
+        error.message.contains("lie inside the workspace"),
+        "{error}"
+    );
+    // The spelling of the drive and the case of the folders do not matter on Windows.
+    let shouting = vec![PathBuf::from(
+        plain(&store).to_string_lossy().to_uppercase(),
+    )];
+    assert!(check_launch_root(&root, &shouting).is_err());
+    // Folders beside or above the attached folder are no concern; neither is an empty list.
+    let beside = vec![root.with_file_name("store")];
+    assert!(check_launch_root(&root, &beside).is_ok());
+    assert!(check_launch_root(&root, &[]).is_ok());
+    // The inside rule still applies with the same list.
+    let inside = root.join(".git").join("x");
+    mk(&inside);
+    assert_eq!(
+        check_launch_root(&inside, &[]).unwrap_err().code,
+        "sandbox_scan_unsafe"
+    );
 }
 
 #[test]
@@ -3578,6 +4986,11 @@ fn objects_the_sandbox_wrote_are_never_offered_for_taking_over() {
         !next.contains("takeown"),
         "following it would bless the config: {next}"
     );
+    // The way out is the shared sentence: move it, never take ownership, never use it.
+    assert!(
+        next.contains(scan::WAY_OUT) && next.contains("Never take ownership of it"),
+        "{next}"
+    );
     // Only objects of other owners (an elevated shell, another account) get the takeown step.
     let foreign = scan::Unprotectable {
         kind: "could not be protected: 1 object(s) inside owned by Administrators could not be changed".into(),
@@ -4007,7 +5420,9 @@ fn werkworker_settings_the_sandbox_wrote_are_never_offered_for_taking_over() {
     assert_eq!(error.code, "project_untrusted", "{error}");
     let text = error.message.to_lowercase();
     assert!(
-        text.contains("written by the sandbox") && text.contains("do not take ownership"),
+        text.contains("written by the sandbox")
+            && text.contains("never take ownership of it or of anything inside it")
+            && text.contains(r#"`move "<path>" "<that folder>"`"#),
         "{error}"
     );
     assert!(!text.contains("takeown"), "{error}");
@@ -4352,9 +5767,9 @@ fn admitting_tool_calls_neither_walks_nor_opens_the_marker() {
     // The next payload's single pre-run scan protects it as the user's and says so.
     let pre = pre_run(&f, false).unwrap();
     assert!(
-        pre.notes.iter().any(|n| {
-            n.starts_with("protected new repository metadata") && n.contains(r"clone\.git")
-        }),
+        pre.notes
+            .iter()
+            .any(|n| { n.starts_with("protected new configuration") && n.contains(r"clone\.git") }),
         "{pre:?}"
     );
     assert_eq!(sandbox_denies(&p.join("clone").join(".git")).len(), 3);
@@ -6345,6 +7760,69 @@ fn detach_reports_nothing_for_objects_that_keep_an_entry_for_the_user() {
     }
 }
 
+fn info(folder: &str, path: &str, kind: &str) -> FindingInfo {
+    FindingInfo {
+        folder: PathBuf::from(folder),
+        path: PathBuf::from(path),
+        kind: kind.into(),
+        owner: "you".into(),
+    }
+}
+
+#[test]
+fn accept_id_takes_exactly_the_one_finding_with_that_id() {
+    let listed = vec![
+        info(r"C:\p", r"C:\p\a\.git", "gitfile"),
+        info(r"C:\p", r"C:\p\$(calc)\.git", "gitfile"),
+        info(r"C:\q", r"C:\q\a\.git", "gitfile"),
+    ];
+    // The id is the one the listing prints; case and spaces around it do not matter.
+    let id = listed[1].id();
+    assert_eq!(id.len(), 12);
+    assert_eq!(
+        id,
+        crate::runtime::attach_notes::finding_id(r"C:\p", r"C:\p\$(calc)\.git", "gitfile")
+    );
+    assert_eq!(
+        finding_for_id(&listed, &format!("  {}\n", id.to_uppercase())).unwrap(),
+        PathBuf::from(r"C:\p\$(calc)\.git")
+    );
+    // No match: refused, with the way to list again (the code macOS and Linux use).
+    let error = finding_for_id(&listed, "000000000000").unwrap_err();
+    assert_eq!(error.code, "review_not_found");
+    assert!(error.message.contains("List the findings again"), "{error}");
+    assert_eq!(
+        finding_for_id(&[], &id).unwrap_err().code,
+        "review_not_found"
+    );
+    // Two findings with one id (the same folder, path and kind): refused.
+    let twice = vec![listed[0].clone(), listed[0].clone()];
+    let error = finding_for_id(&twice, &listed[0].id()).unwrap_err();
+    assert_eq!(error.code, "review_ambiguous", "{error}");
+    // The path alone is not enough: the folder and the kind are part of the id.
+    assert_ne!(listed[0].id(), listed[2].id());
+    assert_ne!(listed[0].id(), info(r"C:\p", r"C:\p\a\.git", "link").id());
+}
+
+#[test]
+fn the_receipt_lists_the_findings_of_both_scans_before_every_note() {
+    let post = ScanLines {
+        findings: vec!["finding 1".into(), "finding 2".into()],
+        repository: vec!["repository note".into()],
+        report_only: vec!["report-only note".into()],
+    };
+    let pre_run: Vec<String> = (0..25).map(|i| format!("pre-run note {i}")).collect();
+    let lines = post.receipt(pre_run, Vec::new());
+    // Within the 20 lines a receipt keeps, both findings are there, ahead of every note.
+    assert_eq!(&lines[..2], ["finding 1", "finding 2"]);
+    assert_eq!(lines[2], "pre-run note 0");
+    // The rest keeps the order of design 18.9: repository notes, then report-only notes.
+    let at = |needle: &str| lines.iter().position(|l| l == needle).unwrap();
+    assert!(at("pre-run note 24") < at("repository note"));
+    assert!(at("repository note") < at("report-only note"));
+    assert_eq!(lines.len(), 29);
+}
+
 #[test]
 fn no_note_contains_a_command_with_a_path_chosen_by_the_sandbox() {
     for name in [
@@ -6378,8 +7856,38 @@ fn no_note_contains_a_command_with_a_path_chosen_by_the_sandbox() {
     );
     let owned = emptied_note("C:\\p\\a.txt", Emptied::Sandbox);
     assert!(
-        owned.contains("elevated terminal") && !owned.contains("You own it"),
+        owned.contains("elevated terminal")
+            && owned.contains("takeown on that file without /r")
+            && !owned.contains("You own it")
+            && !owned.contains("/r /"),
         "{owned}"
+    );
+    // A file with a table name gets the way out of D-impl-134: delete it, recreate it yourself,
+    // never takeown (design 19.2). A table name below a dependency tree is no such file.
+    for table in [
+        r"C:\p\sub\.npmrc",
+        r"C:\p\.cargo\config.toml",
+        r"C:\p\.git",
+        r"C:\p\.vscode",
+    ] {
+        let note = emptied_note(table, Emptied::Sandbox);
+        assert!(
+            note.starts_with(&format!("{table}: ")) && note.contains(scan::WAY_OUT),
+            "{note}"
+        );
+        assert!(
+            note.contains("Recreate it yourself if you need it")
+                && note.contains("do not take it over")
+                && !note.contains("takeown /f")
+                && !note.contains("elevated terminal")
+                && !note.contains("icacls"),
+            "{note}"
+        );
+    }
+    let below = emptied_note(r"C:\p\node_modules\x\.npmrc", Emptied::Sandbox);
+    assert!(
+        below.contains("elevated terminal") && !below.contains("Recreate it yourself"),
+        "{below}"
     );
     for kind in [Emptied::Host, Emptied::Sandbox, Emptied::Link] {
         assert!(!emptied_note("C:\\p\\a.txt", kind).contains("nobody can delete"));
@@ -6677,4 +8185,487 @@ fn attach_and_detach_work_below_a_folder_whose_permissions_are_not_auto_inherite
             sddl_report(&refs)
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Secret files made after the attach (design 19.9, D-impl-146)
+// ---------------------------------------------------------------------------------------
+
+/// The scan of the launch for secret files: the attachment's recorded names, deep, with the
+/// given sandbox SIDs.
+fn secret_scan(f: &Fixture, sids: &SandboxSids, mode: ScanMode) -> Result<ScanOutcome> {
+    let journal = only_journal(f);
+    let names = DenyList::recorded_names(&journal.secret_patterns, journal.raw_env_secret);
+    scan_protected_names_with(
+        &std::fs::canonicalize(&f.project).unwrap(),
+        sids,
+        &journal.deny_targets,
+        mode,
+        ScanLimits::default(),
+        true,
+        Some(&names),
+    )
+}
+
+/// Whether every sandbox SID has the explicit secret deny (read and write) on a file.
+fn has_secret_deny(f: &Fixture, path: &Path) -> bool {
+    let mask = DenyTarget {
+        path: String::new(),
+        dir: false,
+        secret: true,
+    }
+    .mask();
+    let entries = summary(path);
+    f.ctx.sids.all().iter().all(|sid| {
+        entries
+            .iter()
+            .any(|(k, fl, m, s)| *k == DENY_ACE && s == sid && m & mask == mask && fl & 0x10 == 0)
+    })
+}
+
+#[test]
+fn a_secret_file_made_after_the_attach_gets_the_secret_deny_at_the_next_protect_scan() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("cfg"));
+    for name in [".env", ".env.local", "server.key", "ca.PEM"] {
+        std::fs::write(p.join("cfg").join(name), b"SECRET=1").unwrap();
+    }
+    // The three templates and an ordinary file stay free.
+    for name in [".env.example", ".env.sample", ".env.template", "notes.txt"] {
+        std::fs::write(p.join("cfg").join(name), b"x").unwrap();
+    }
+    let sids = f.ctx.sids.clone();
+    let secrets = [".env", ".env.local", "server.key", "ca.PEM"];
+    // Report mode lists them and changes nothing (test 7).
+    let before: Vec<_> = std::fs::read_dir(p.join("cfg"))
+        .unwrap()
+        .map(|e| summary(&e.unwrap().path()))
+        .collect();
+    let report = secret_scan(&f, &sids, ScanMode::Report).unwrap();
+    let mut listed = report.secrets_unprotected.clone();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            r"cfg\.env",
+            r"cfg\.env.local",
+            r"cfg\ca.PEM",
+            r"cfg\server.key"
+        ],
+        "{report:?}"
+    );
+    assert!(report.secrets_protected.is_empty(), "{report:?}");
+    let after: Vec<_> = std::fs::read_dir(p.join("cfg"))
+        .unwrap()
+        .map(|e| summary(&e.unwrap().path()))
+        .collect();
+    assert_eq!(before, after);
+    for name in secrets {
+        assert!(!has_secret_deny(&f, &p.join("cfg").join(name)), "{name}");
+    }
+    // Protect mode protects exactly those, for every sandbox SID.
+    let outcome = secret_scan(&f, &sids, ScanMode::Protect).unwrap();
+    let mut done = outcome.secrets_protected.clone();
+    done.sort();
+    assert_eq!(done, listed, "{outcome:?}");
+    assert!(outcome.refusals.is_empty() && outcome.secrets_noted.is_empty());
+    for name in secrets {
+        let path = p.join("cfg").join(name);
+        assert!(has_secret_deny(&f, &path), "{name}");
+        assert_eq!(sandbox_denies(&path).len(), 3, "{name}");
+    }
+    for name in [".env.example", ".env.sample", ".env.template", "notes.txt"] {
+        assert!(
+            !has_secret_deny(&f, &p.join("cfg").join(name)),
+            "{name} must stay free"
+        );
+    }
+    // Nothing is new the second time, and the folder above gets no ancestor guard.
+    let again = secret_scan(&f, &sids, ScanMode::Protect).unwrap();
+    assert!(again.secrets_protected.is_empty(), "{again:?}");
+    assert!(
+        !summary(&p.join("cfg"))
+            .iter()
+            .any(|(k, fl, m, _)| *k == DENY_ACE
+                && fl & 0x10 == 0
+                && m & ANCESTOR_DENY == ANCESTOR_DENY),
+        "{:?}",
+        summary(&p.join("cfg"))
+    );
+}
+
+#[test]
+fn a_project_secret_env_line_protects_the_templates_after_the_attach() {
+    let f = fixture();
+    let p = &f.project;
+    let deny = DenyList::parse_extension("secret .env*\nsecret *.token\n").unwrap();
+    attach_with(&f.ctx, p, &deny, false).unwrap();
+    let journal = only_journal(&f);
+    assert!(journal.raw_env_secret);
+    assert!(journal.secret_patterns.iter().any(|s| s == "*.token"));
+    std::fs::write(p.join(".env.example"), b"KEY=").unwrap();
+    std::fs::write(p.join("a.token"), b"t").unwrap();
+    let outcome = secret_scan(&f, &f.ctx.sids.clone(), ScanMode::Protect).unwrap();
+    let mut done = outcome.secrets_protected.clone();
+    done.sort();
+    assert_eq!(done, [".env.example", "a.token"], "{outcome:?}");
+    assert!(has_secret_deny(&f, &p.join(".env.example")));
+}
+
+#[test]
+fn a_journal_without_recorded_patterns_uses_the_built_in_ones() {
+    let f = fixture();
+    let p = &f.project;
+    // The default list records no patterns (the fields are left out of the journal). Every
+    // journal of this version carries `owners_checked`, so an older werkWorker refuses it
+    // either way.
+    let report = attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let path = f.ctx.journal_path(&report.id);
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(value.get("secret_patterns").is_none() && value.get("raw_env_secret").is_none());
+    let journal = only_journal(&f);
+    assert!(journal.secret_patterns.is_empty() && !journal.raw_env_secret);
+    std::fs::write(p.join("a.token"), b"t").unwrap();
+    std::fs::write(p.join("b.pem"), b"k").unwrap();
+    let outcome = secret_scan(&f, &f.ctx.sids.clone(), ScanMode::Protect).unwrap();
+    assert_eq!(outcome.secrets_protected, ["b.pem"], "{outcome:?}");
+    assert!(!has_secret_deny(&f, &p.join("a.token")));
+    // A recorded list that holds no usable name (`*`) is not taken for "every file".
+    let names = DenyList::recorded_names(&["*".to_owned(), String::new()], false);
+    assert_eq!(names.secret, DenyList::default().secret);
+}
+
+#[test]
+fn a_sandbox_owned_secret_file_is_left_alone_without_refusal_or_finding() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    std::fs::write(p.join("made.pem"), b"x").unwrap();
+    std::fs::write(p.join(".env.prod"), b"x").unwrap();
+    let as_sandbox = playing_sandbox(&f);
+    let outcome = secret_scan(&f, &as_sandbox, ScanMode::Protect).unwrap();
+    assert!(outcome.secrets_protected.is_empty(), "{outcome:?}");
+    assert!(outcome.secrets_noted.is_empty(), "{outcome:?}");
+    assert!(outcome.refusals.is_empty(), "{outcome:?}");
+    assert!(outcome.unprotected.is_empty() && outcome.foreign.is_empty());
+    assert!(!has_secret_deny(&f, &p.join(".env.prod")));
+}
+
+#[test]
+fn a_multi_link_or_foreign_secret_file_is_noted_not_protected_and_does_not_refuse() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    std::fs::write(p.join("two.pem"), b"k").unwrap();
+    std::fs::hard_link(p.join("two.pem"), p.join("alias.txt")).unwrap();
+    let outcome = secret_scan(&f, &f.ctx.sids.clone(), ScanMode::Protect).unwrap();
+    assert!(outcome.refusals.is_empty() && outcome.secrets_protected.is_empty());
+    assert_eq!(
+        outcome.secrets_noted,
+        [("two.pem".to_owned(), scan::SECRET_MULTI_LINK)],
+        "{outcome:?}"
+    );
+    assert!(!has_secret_deny(&f, &p.join("two.pem")));
+    // The start is not refused: the launch scan returns Ok and the receipt names the file.
+    let pre = pre_run(&f, false).unwrap();
+    assert!(
+        pre.secrets
+            .iter()
+            .any(|n| n.starts_with("secret file NOT protected")
+                && n.contains("several names")
+                && n.ends_with("two.pem")),
+        "{:?}",
+        pre.secrets
+    );
+    // A file of another owner: neither the user's nor the sandbox's.
+    std::fs::write(p.join("other.key"), b"k").unwrap();
+    let mut stranger = f.ctx.sids.clone();
+    stranger.host = OTHER.into();
+    let outcome = secret_scan(&f, &stranger, ScanMode::Protect).unwrap();
+    assert!(outcome.refusals.is_empty() && outcome.secrets_protected.is_empty());
+    assert!(
+        outcome
+            .secrets_noted
+            .contains(&("other.key".to_owned(), scan::SECRET_OTHER_OWNER)),
+        "{outcome:?}"
+    );
+    assert!(!has_secret_deny(&f, &p.join("other.key")));
+}
+
+#[test]
+fn secret_files_below_dependency_trees_and_protected_folders_are_protected_and_links_ignored() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("node_modules").join("x"));
+    std::fs::write(p.join("node_modules").join("x").join(".env"), b"k").unwrap();
+    std::fs::write(p.join("node_modules").join("x").join(".env.example"), b"k").unwrap();
+    std::fs::write(p.join(".git").join("leaked.key"), b"k").unwrap();
+    // A junction with a secret name is no file; what it leads to is never touched.
+    let outside = test_cleanup::scratch_dir();
+    let before = summary(outside.path());
+    junction(&p.join("linked.pem"), outside.path());
+    let outcome = secret_scan(&f, &f.ctx.sids.clone(), ScanMode::Protect).unwrap();
+    let mut done = outcome.secrets_protected.clone();
+    done.sort();
+    assert_eq!(
+        done,
+        [r".git\leaked.key", r"node_modules\x\.env"],
+        "{outcome:?}"
+    );
+    assert!(outcome.refusals.is_empty(), "{outcome:?}");
+    assert!(has_secret_deny(
+        &f,
+        &p.join("node_modules").join("x").join(".env")
+    ));
+    assert!(!has_secret_deny(
+        &f,
+        &p.join("node_modules").join("x").join(".env.example")
+    ));
+    assert!(has_secret_deny(&f, &p.join(".git").join("leaked.key")));
+    assert_eq!(summary(outside.path()), before);
+}
+
+#[test]
+fn the_receipt_names_a_protected_secret_file_after_the_findings() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    mk(&p.join("clone").join(".git").join("hooks"));
+    std::fs::write(p.join(".env.late"), b"k").unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    let shown = plain(&std::fs::canonicalize(p).unwrap().join(".env.late"))
+        .display()
+        .to_string();
+    // The table notes and the secret lines travel apart.
+    assert_eq!(pre.notes.len(), 1, "{:?}", pre.notes);
+    assert!(
+        pre.notes[0].starts_with("protected new configuration"),
+        "{:?}",
+        pre.notes
+    );
+    assert_eq!(
+        pre.secrets,
+        [format!(
+            "protected new secret file (the sandbox can neither read nor change it): {shown}"
+        )]
+    );
+    // A finding of the run comes before every note, the secret line after all of them.
+    mk(&p.join("sub"));
+    std::fs::write(p.join("sub").join(".git"), b"gitdir: ../src").unwrap();
+    let post = post_run_scan(&f.ctx.root, &manifest_on_disk(&f), &pre.folders).unwrap();
+    let lines = post.receipt(pre.notes.clone(), pre.secrets.clone());
+    assert!(lines[0].contains(r"sub\.git"), "{lines:?}");
+    assert!(lines.last().unwrap().contains(".env.late"), "{lines:?}");
+}
+
+#[test]
+fn detach_removes_the_secret_deny_of_a_file_made_after_the_attach() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    std::fs::write(p.join(".env.late"), b"k").unwrap();
+    let pre = pre_run(&f, false).unwrap();
+    assert!(
+        pre.secrets.iter().any(|n| n.contains(".env.late")),
+        "{:?}",
+        pre.secrets
+    );
+    assert!(has_secret_deny(&f, &p.join(".env.late")));
+    let detached = detach_with(&f.ctx, p).unwrap();
+    assert!(detached.journal_removed, "{detached:?}");
+    assert!(sandbox_denies(&p.join(".env.late")).is_empty());
+    assert!(sandbox_denies(&p.join(".env")).is_empty());
+}
+
+/// The scan of the launch with explicit limits, with or without the secret names.
+fn secret_scan_limited(
+    f: &Fixture,
+    sids: &SandboxSids,
+    limits: ScanLimits,
+    with_secrets: bool,
+) -> Result<ScanOutcome> {
+    let journal = only_journal(f);
+    let names = DenyList::recorded_names(&journal.secret_patterns, journal.raw_env_secret);
+    scan_protected_names_with(
+        &std::fs::canonicalize(&f.project).unwrap(),
+        sids,
+        &journal.deny_targets,
+        ScanMode::Protect,
+        limits,
+        true,
+        with_secrets.then_some(&names),
+    )
+}
+
+/// Denies listing a folder to `sid` (the folder's own entries stay) and returns the access list
+/// from before, for [`restore_acl`].
+fn deny_listing(path: &Path, sid: &str) -> Vec<Ace> {
+    let file = open_object(path, true).unwrap();
+    let security = read_security(&file).unwrap();
+    let before = security.aces.clone().unwrap();
+    let mut aces = before.clone();
+    insert_explicit_deny(&mut aces, Ace::new(DENY_ACE, 0, 0x1, sid).unwrap());
+    write_dacl(&file, &aces, security.control, security.revision, None).unwrap();
+    before
+}
+
+fn restore_acl(path: &Path, aces: &[Ace]) {
+    let file = open_object(path, true).unwrap();
+    let security = read_security(&file).unwrap();
+    write_dacl(&file, aces, security.control, security.revision, None).unwrap();
+}
+
+#[test]
+fn a_listing_failure_in_a_secret_only_folder_is_a_note_and_never_a_refusal() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let locked = p.join(".git").join("locked");
+    mk(&locked);
+    let before = deny_listing(&locked, &f.host);
+    let outcome = secret_scan(&f, &f.ctx.sids.clone(), ScanMode::Protect);
+    restore_acl(&locked, &before);
+    let outcome = outcome.unwrap();
+    assert!(outcome.refusals.is_empty(), "{outcome:?}");
+    assert!(outcome.secrets_limit.is_none(), "{outcome:?}");
+    assert_eq!(
+        outcome.secrets_unchecked,
+        [(r".git\locked".to_owned(), "the folder cannot be listed")],
+        "{outcome:?}"
+    );
+    // The receipt names the folder, as a secret line that comes under "NOT checked".
+    let shown = secret_receipt(&std::fs::canonicalize(p).unwrap(), &outcome);
+    assert_eq!(shown.not_checked.len(), 1, "{shown:?}");
+    assert!(
+        shown.not_checked[0].starts_with("secret files below this folder were NOT checked")
+            && shown.not_checked[0].ends_with(r".git\locked"),
+        "{shown:?}"
+    );
+    assert!(shown.not_protected.is_empty() && shown.protected.is_empty());
+}
+
+#[test]
+fn a_budget_that_runs_out_in_the_secret_only_phase_is_one_note_while_the_table_phase_still_refuses()
+{
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let sids = f.ctx.sids.clone();
+    // What the table walk alone counts (the journal targets are not entered without secrets).
+    let table = secret_scan_limited(&f, &sids, ScanLimits::default(), false)
+        .unwrap()
+        .entries;
+    let all = secret_scan_limited(&f, &sids, ScanLimits::default(), true)
+        .unwrap()
+        .entries;
+    assert!(all > table + 2, "{all} {table}");
+    // The table walk fits exactly; the secret-only walk (`.git`, `.github`) runs out.
+    let limits = ScanLimits {
+        entries: table + 1,
+        ..ScanLimits::default()
+    };
+    let outcome = secret_scan_limited(&f, &sids, limits, true).unwrap();
+    assert!(outcome.refusals.is_empty(), "{outcome:?}");
+    let (first, left) = outcome.secrets_limit.clone().expect("a limit note");
+    assert!(first.starts_with(".git"), "{first}");
+    assert!(left >= 1, "{left}");
+    assert!(outcome.secrets_unchecked.is_empty(), "{outcome:?}");
+    let shown = secret_receipt(&std::fs::canonicalize(p).unwrap(), &outcome);
+    assert_eq!(shown.not_checked.len(), 1, "{shown:?}");
+    assert!(
+        shown.not_checked[0].starts_with(&format!(
+            "secret files were NOT all checked (the check reached its limit); {left} folder(s) left, the first: "
+        )),
+        "{shown:?}"
+    );
+    // The same budget one short of the table walk still refuses, as before.
+    let limits = ScanLimits {
+        entries: table - 1,
+        ..ScanLimits::default()
+    };
+    let error = secret_scan_limited(&f, &sids, limits, true).unwrap_err();
+    assert_eq!(error.code, "attach_scan_limit", "{error}");
+    let error = secret_scan_limited(&f, &sids, limits, false).unwrap_err();
+    assert_eq!(error.code, "attach_scan_limit", "{error}");
+}
+
+#[test]
+fn a_host_owned_secret_file_inside_a_sandbox_owned_git_folder_gets_no_deny_and_no_note() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    // The journal's own `.git` and a clone made later, both "owned by the sandbox" for this
+    // scan (the real owner plays the sandbox): the inert `.git` of design 18.2 is not entered.
+    let clone_git = p.join("clone").join(".git");
+    mk(&clone_git);
+    let mut locked = Vec::new();
+    for dir in [p.join(".git"), clone_git.clone()] {
+        std::fs::write(dir.join("x.key"), b"k").unwrap();
+        mk(&dir.join("locked"));
+        locked.push((
+            dir.join("locked"),
+            deny_listing(&dir.join("locked"), &f.host),
+        ));
+    }
+    let as_sandbox = playing_sandbox(&f);
+    let outcome = secret_scan(&f, &as_sandbox, ScanMode::Protect);
+    for (path, before) in &locked {
+        restore_acl(path, before);
+    }
+    let outcome = outcome.unwrap();
+    assert!(outcome.refusals.is_empty(), "{outcome:?}");
+    assert!(outcome.secrets_protected.is_empty(), "{outcome:?}");
+    assert!(outcome.secrets_noted.is_empty(), "{outcome:?}");
+    assert!(outcome.secrets_unchecked.is_empty(), "{outcome:?}");
+    assert!(outcome.secrets_limit.is_none(), "{outcome:?}");
+    assert!(!has_secret_deny(&f, &p.join(".git").join("x.key")));
+    assert!(!has_secret_deny(&f, &clone_git.join("x.key")));
+}
+
+#[test]
+fn the_receipt_order_is_findings_table_notes_repository_report_only_then_secret_lines() {
+    let post = ScanLines {
+        findings: vec!["finding".into()],
+        repository: vec!["repository note".into()],
+        report_only: vec!["report-only note".into()],
+    };
+    let lines = post.receipt(
+        vec!["table note".into()],
+        vec!["secret one".into(), "secret two".into()],
+    );
+    assert_eq!(
+        lines,
+        [
+            "finding",
+            "table note",
+            "repository note",
+            "report-only note",
+            "secret one",
+            "secret two"
+        ]
+    );
+}
+
+#[test]
+fn a_two_name_secret_file_below_node_modules_gets_no_note_and_outside_it_still_does() {
+    let f = fixture();
+    let p = &f.project;
+    attach_with(&f.ctx, p, &DenyList::default(), false).unwrap();
+    let inside = p.join("node_modules").join("pkg");
+    mk(&inside);
+    std::fs::write(inside.join("two.pem"), b"k").unwrap();
+    std::fs::hard_link(inside.join("two.pem"), inside.join("alias.txt")).unwrap();
+    std::fs::write(p.join("outside.pem"), b"k").unwrap();
+    std::fs::hard_link(p.join("outside.pem"), p.join("alias.txt")).unwrap();
+    let outcome = secret_scan(&f, &f.ctx.sids.clone(), ScanMode::Protect).unwrap();
+    assert!(outcome.refusals.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.secrets_noted,
+        [("outside.pem".to_owned(), scan::SECRET_MULTI_LINK)],
+        "{outcome:?}"
+    );
+    assert!(!has_secret_deny(&f, &inside.join("two.pem")));
 }

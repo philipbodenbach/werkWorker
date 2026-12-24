@@ -396,6 +396,19 @@ async fn cli_selects_only_host_policy_and_rejects_unversioned_or_ambiguous_route
     let cli = env!("CARGO_BIN_EXE_ww");
     let run = |policy: &serde_json::Value| {
         let mut cmd = tokio::process::Command::new(cli);
+        // A private configuration and data root: the start reads the host file of the
+        // configuration folder, so the real one must not change the result.
+        for variable in [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+        ] {
+            cmd.env(variable, dir.path().join("private-home"));
+        }
         cmd.env("TEST_TRUSTED_ROUTES", policy.to_string())
             .current_dir(dir.path())
             .args(["--provider-routing-env", "TEST_TRUSTED_ROUTES", "diagnose"]);

@@ -39,7 +39,8 @@ pub struct SetupArgs {
     /// Allow network for approved hosts (git, pip) through a local proxy. Adds loopback-only
     /// permit filters for the sandbox account on a fixed port range and a loopback exemption
     /// for its app container; unknown hosts stay blocked. Approve hosts afterwards with
-    /// `ww sandbox net allow <host>`.
+    /// `ww sandbox net allow --global <host>` (every project) or `--net-allow <host>` on
+    /// `ww run` / `ww tui` (this run only).
     #[arg(long)]
     pub network: bool,
     /// Loopback port range of the proxy, `START-END`, at most 16 ports inside 1024-65535
@@ -64,11 +65,22 @@ pub struct SetupArgs {
     /// With --network: do not copy Python.
     #[arg(long, requires = "network")]
     pub no_python: bool,
-    /// Linux: Rust toolchain directory (with bin/cargo and bin/rustc) to mount read-only in
-    /// the process-tree sandbox. Without it the rustup default toolchain is proposed and
-    /// saved only with --yes. Not used on Windows.
+    /// Linux and macOS: Rust toolchain directory (with bin/cargo and bin/rustc) the
+    /// process-tree sandbox may read (mounted read-only on Linux). Without it the rustup
+    /// default toolchain is proposed and saved only with --yes. Not used on Windows.
     #[arg(long, value_name = "DIR")]
     pub toolchain: Option<PathBuf>,
+    /// macOS: developer directory (the one `xcode-select -p` prints) whose SDK and linker the
+    /// process-tree sandbox may read. Without it the active one is proposed and saved only
+    /// with --yes. `xcode-select -s` is never run. Not used on Windows or Linux.
+    #[arg(long, value_name = "DIR")]
+    pub developer_dir: Option<PathBuf>,
+    /// macOS: an extra directory the process-tree sandbox may read and execute from, for
+    /// example `--toolchain-dir /opt/homebrew`. Repeatable, at most 16; it replaces the saved
+    /// list (without the flag the saved list is kept). It widens what a sandboxed run can
+    /// read and exec, so it is never implied. Not used on Windows or Linux.
+    #[arg(long = "toolchain-dir", value_name = "DIR")]
+    pub toolchain_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -103,8 +115,10 @@ pub struct AttachArgs {
     /// NTFS drive; permissions are added to the existing ones and undone by `detach`.
     pub folder: PathBuf,
     /// Text file with more protected paths (one per line: `write <path>` or `secret <name>`),
-    /// added to the defaults (.git, .werkworker, .vscode, .husky, .github/workflows, .env*,
-    /// *.pem, *.key).
+    /// added to the built-in table: werkWorker's own folders, repository data, editor, hook, CI
+    /// and tool settings (for example .git, .vscode, .github/workflows, .cargo/config.toml,
+    /// .npmrc), and secret files (.env*, *.pem, *.key). The full list and the classes are in
+    /// docs/security.md#protected-paths.
     #[arg(long, value_name = "FILE")]
     pub deny_file: Option<PathBuf>,
     /// Do not ask for confirmation (also confirms folders with more than 100,000 files and
@@ -137,10 +151,16 @@ pub struct DetachArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct ReviewArgs {
-    /// Mark one finding as reviewed (its full path as listed). The finding is cleared; an object
-    /// you own also gets the sandbox deny, so the sandbox cannot change it afterwards.
+    /// Mark one finding as reviewed by its full path as listed (for scripts, or a path you type
+    /// yourself: never paste a listed path, the sandbox chose it). The finding is cleared; an
+    /// object you own also gets the sandbox deny, so the sandbox cannot change it afterwards.
     #[arg(long, value_name = "PATH")]
     pub accept: Option<PathBuf>,
+    /// Mark exactly one finding as reviewed by the id the listing shows (the way to prefer: an
+    /// id holds no name the sandbox chose). On macOS and Linux it also drops one pending check
+    /// (only when its folder is gone from its path or its run file is broken).
+    #[arg(long, value_name = "ID", conflicts_with = "accept")]
+    pub accept_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -446,7 +466,7 @@ pub fn human_size(bytes: u64) -> String {
 fn not_supported() -> WorkerError {
     WorkerError::new(
         "sandbox_setup_unsupported",
-        "The guided process sandbox setup is not supported yet on this system. It currently exists for Windows (account sandbox) and Linux (`ww sandbox setup`, process-tree profile).",
+        "The guided process sandbox setup is not supported yet on this system. It currently exists for Windows (account sandbox), Linux and macOS (`ww sandbox setup`, process-tree profile).",
     )
 }
 
@@ -549,15 +569,15 @@ fn confirm_with(
 // Non-Windows stubs
 // ---------------------------------------------------------------------------------------
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn setup(_: &SetupArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn remove(_: &RemoveArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn status(_: &StatusArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
@@ -565,7 +585,13 @@ pub async fn status(_: &StatusArgs, _plain: bool) -> Result<()> {
 /// `cli_sandbox_linux`.
 #[cfg(target_os = "linux")]
 pub use crate::cli_sandbox_linux::{remove, setup, status};
-#[cfg(not(windows))]
+/// macOS has the process-tree profile (`seatbelt-tree`), see `cli_sandbox_macos`.
+#[cfg(target_os = "macos")]
+pub use crate::cli_sandbox_macos::{remove, setup, status};
+/// `ww sandbox review` on macOS and Linux reads the review store, see `cli_sandbox_review`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use crate::cli_sandbox_review::review;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn review(_: &ReviewArgs, _plain: bool) -> Result<()> {
     Err(not_supported())
 }
@@ -1152,12 +1178,7 @@ pub(crate) mod windows {
                     .clone()
                     .map(|p| std::path::absolute(&p).unwrap_or(p))
                     .or_else(detect_ca_bundle)
-                    .ok_or_else(|| {
-                        WorkerError::new(
-                            "sandbox_network_ca_missing",
-                            "No CA bundle was found. Install Git for Windows or pass --ca-bundle <file.pem>.",
-                        )
-                    })?;
+                    .ok_or_else(werk_worker::runtime::net_failure::setup_ca_not_found)?;
                 if !plain_drive_path(&ca) {
                     return Err(WorkerError::new(
                         "invalid_arguments",
@@ -1723,7 +1744,7 @@ pub(crate) mod windows {
         native_host_config::default_path().ok_or_else(|| {
             WorkerError::new(
                 "invalid_sandbox_config",
-                "APPDATA is not set; cannot locate the host configuration",
+                "APPDATA is not set or not absolute; cannot locate the host configuration",
             )
         })
     }
@@ -1777,7 +1798,7 @@ pub(crate) mod windows {
     /// Refuse a second setup while a usable manifest is recorded.
     pub fn ensure_not_provisioned() -> Result<()> {
         let config_path = config_path()?;
-        if config_path.symlink_metadata().is_ok() {
+        if native_host_config::exists(&config_path)? {
             let existing = native_host_config::load(&config_path)?;
             if let Some(manifest) = manifest_of(&existing).filter(|m| m.exists()) {
                 return Err(WorkerError::new(
@@ -1790,7 +1811,8 @@ pub(crate) mod windows {
             }
         }
         // Never create a second copy silently: leftover runtime folders still hold the first.
-        let orphans = env_path("LOCALAPPDATA")
+        let orphans = werk_worker::user_dirs::local_app_data()
+            .path
             .map(|base| orphan_runtimes(&base, None))
             .unwrap_or_default();
         if !orphans.is_empty() {
@@ -1819,9 +1841,11 @@ pub(crate) mod windows {
         Ok(PlanInputs {
             full_toolchain,
             runtime: runtime.map(absolute),
-            local_app_data: env_path("LOCALAPPDATA")
+            local_app_data: werk_worker::user_dirs::local_app_data()
+                .path
                 .ok_or_else(|| WorkerError::new("invalid_arguments", "LOCALAPPDATA is not set"))?,
-            user_profile: env_path("USERPROFILE")
+            user_profile: werk_worker::user_dirs::home()
+                .path
                 .ok_or_else(|| WorkerError::new("invalid_arguments", "USERPROFILE is not set"))?,
             workspace: workspace.map(absolute),
             host_sid: native_host_config::current_sid_string()?,
@@ -1862,7 +1886,8 @@ pub(crate) mod windows {
             limits: limits.clone(),
             ..Sandbox::default()
         };
-        crate::cli_sandbox::summary(&sandbox, false).await
+        crate::cli_sandbox::summary(&sandbox, false, crate::cli_sandbox_net::ListUse::NoSession)
+            .await
     }
 
     pub async fn setup(args: &SetupArgs, plain: bool) -> Result<()> {
@@ -1870,6 +1895,12 @@ pub(crate) mod windows {
             return Err(WorkerError::new(
                 "invalid_arguments",
                 "--toolchain applies to the Linux process-tree sandbox only",
+            ));
+        }
+        if !args.toolchain_dirs.is_empty() {
+            return Err(WorkerError::new(
+                "invalid_arguments",
+                "--toolchain-dir applies to the macOS process-tree sandbox only",
             ));
         }
         ensure_not_provisioned()?;
@@ -2022,7 +2053,11 @@ pub(crate) mod windows {
         println!("\nSelf-check (starts a small program inside the sandbox)...\n");
         match sandbox.doctor().await {
             Ok(report) => {
-                let ctx = crate::cli_sandbox::context_for_blocking(&sandbox).await;
+                let ctx = crate::cli_sandbox::context_for_blocking(
+                    &sandbox,
+                    crate::cli_sandbox_net::ListUse::NoSession,
+                )
+                .await;
                 print!(
                     "{}",
                     crate::cli_sandbox::render_doctor(&report, &ctx, false)
@@ -2305,7 +2340,7 @@ pub(crate) mod windows {
                 .ok_or_else(|| WorkerError::new("internal", "Cannot locate ww.exe"))?;
             return Ok((plan, provisioner));
         }
-        if config_path.symlink_metadata().is_err() {
+        if !native_host_config::exists(&config_path)? {
             return Err(WorkerError::new(
                 "sandbox_unavailable",
                 format!(
@@ -2580,7 +2615,7 @@ pub(crate) mod windows {
                 "The process sandbox is not set up. Run `ww sandbox setup` first.",
             )
         };
-        if config_path.symlink_metadata().is_err() {
+        if !native_host_config::exists(&config_path)? {
             return Err(not_set_up());
         }
         let config = native_host_config::load(&config_path)?;
@@ -3331,7 +3366,7 @@ pub(crate) mod windows {
 
     /// The workspace `ww sandbox setup` creates by default: `%USERPROFILE%\werkworker-workspace`.
     pub fn default_workspace() -> Option<PathBuf> {
-        env_path("USERPROFILE").map(|p| p.join("werkworker-workspace"))
+        werk_worker::user_dirs::home().join("werkworker-workspace")
     }
 
     pub struct Orphan {
@@ -3344,7 +3379,8 @@ pub(crate) mod windows {
     pub fn collect_status() -> Status {
         let mut status = collect_configured_status();
         let keep = status.root.clone().filter(|_| status.configured);
-        status.orphans = env_path("LOCALAPPDATA")
+        status.orphans = werk_worker::user_dirs::local_app_data()
+            .path
             .map(|base| orphan_runtimes(&base, keep.as_deref()))
             .unwrap_or_default()
             .into_iter()
@@ -3382,9 +3418,18 @@ pub(crate) mod windows {
             kept_workspace: None,
             config_path: config_path.clone(),
         };
-        let Some(path) = config_path.filter(|p| p.symlink_metadata().is_ok()) else {
+        let Some(path) = config_path else {
             return status;
         };
+        // Only "not found" means no settings file; a path that cannot be inspected is shown.
+        match native_host_config::exists(&path) {
+            Ok(true) => {}
+            Ok(false) => return status,
+            Err(error) => {
+                status.config_error = Some(error.message);
+                return status;
+            }
+        }
         let config = match native_host_config::load(&path) {
             Ok(config) => config,
             Err(error) => {
@@ -3569,16 +3614,20 @@ pub(crate) mod windows {
     /// editor could run, or (`--accept`) marks one as reviewed. No administrator rights.
     pub async fn review(args: &ReviewArgs, _plain: bool) -> Result<()> {
         let accept = args.accept.clone();
+        let accept_id = args.accept_id.clone();
         let text = tokio::task::spawn_blocking(move || -> Result<String> {
             let manifest = tree_manifest()?;
-            match accept {
-                Some(path) => {
+            match (accept, accept_id) {
+                (Some(path), _) => {
                     let path = std::path::absolute(&path).unwrap_or(path);
                     Ok(werk_worker::runtime::windows_provision::accept_finding(
                         &manifest, &path,
                     )?)
                 }
-                None => Ok(render_findings(
+                (None, Some(id)) => Ok(werk_worker::runtime::windows_provision::accept_finding_id(
+                    &manifest, &id,
+                )?),
+                (None, None) => Ok(render_findings(
                     &werk_worker::runtime::windows_provision::list_findings(&manifest),
                 )),
             }
@@ -3600,17 +3649,26 @@ pub(crate) mod windows {
         );
         for finding in findings {
             // The names come from the sandbox: no control or bidi characters reach the terminal.
+            let shown = werk_worker::runtime::attach_notes::sanitize_full(
+                &finding.path.display().to_string(),
+            );
             out.push_str(&werk_worker::runtime::attach_notes::sanitize_full(
                 &format!(
-                    "  {} ({}, owned by {})",
-                    finding.path.display(),
+                    "  {shown} ({}, owned by {}) id {}",
                     finding.kind,
-                    finding.owner
+                    finding.owner,
+                    finding.id()
                 ),
             ));
             out.push('\n');
+            if werk_worker::runtime::attach_notes::has_shell_active_chars(&shown) {
+                out.push_str(&format!(
+                    "    {}\n",
+                    werk_worker::runtime::attach_notes::SHELL_ACTIVE_WARNING
+                ));
+            }
         }
-        out.push_str("\nLook at each object (delete it if you do not want it), then run `ww sandbox review --accept <path>` for every one you keep: accepting protects it against the sandbox, or names what is still in the way (a link, another owner) and what to do. Consider `git config --global safe.bareRepository explicit` and VS Code Workspace Trust.");
+        out.push_str("\nLook at each object (delete it if you do not want it), then run `ww sandbox review --accept-id <id>` (the id at the end of its line) for every one you keep: accepting protects it against the sandbox, or names what is still in the way (a link, another owner) and what to do. `ww sandbox review --accept <path>` also works (for scripts, or a path you type yourself), but never paste a listed path into a command line: the sandbox chose these names, and a shell can run parts of a name as code. Consider `git config --global safe.bareRepository explicit` and VS Code Workspace Trust.");
         out
     }
 
@@ -3879,15 +3937,43 @@ pub(crate) mod windows {
                 !hostile.contains('\u{202e}') && !hostile.contains('\u{1b}'),
                 "{hostile}"
             );
+            let id = werk_worker::runtime::attach_notes::finding_id(
+                r"C:\p",
+                r"C:\p\sub\.git",
+                "gitfile (a file named .git)",
+            );
+            let line =
+                format!(r"C:\p\sub\.git (gitfile (a file named .git), owned by you) id {id}");
             for needle in [
-                r"C:\p\sub\.git (gitfile (a file named .git), owned by you)",
+                line.as_str(),
                 "blocked until you have reviewed",
-                "ww sandbox review --accept <path>",
+                "ww sandbox review --accept-id <id>` (the id at the end of its line)",
+                "ww sandbox review --accept <path>` also works",
+                "never paste a listed path into a command line",
                 "safe.bareRepository explicit",
                 "Workspace Trust",
             ] {
                 assert!(text.contains(needle), "{needle} missing in\n{text}");
             }
+            assert!(
+                text.find("--accept-id <id>").unwrap() < text.find("--accept <path>").unwrap(),
+                "{text}"
+            );
+            assert!(!text.contains("can run as code"), "{text}");
+            // A name a shell can run gets the warning line under its finding.
+            let shell = render_findings(&[werk_worker::runtime::windows_provision::FindingInfo {
+                folder: PathBuf::from(r"C:\p"),
+                path: PathBuf::from(r"C:\p\$(calc)\.git"),
+                kind: "gitfile (a file named .git)".into(),
+                owner: "you".into(),
+            }]);
+            let lines: Vec<&str> = shell.lines().collect();
+            let at = lines.iter().position(|l| l.contains("$(calc)")).unwrap();
+            assert!(
+                lines[at + 1].contains("a shell can run as code")
+                    && lines[at + 1].contains("accept it by its id"),
+                "{shell}"
+            );
         }
 
         #[test]
@@ -4326,6 +4412,8 @@ pub(crate) mod windows {
                 network_ports: Some("41000-41003".into()),
                 ca_bundle: None,
                 toolchain: None,
+                developer_dir: None,
+                toolchain_dirs: Vec::new(),
             };
             let choice = NetworkChoice::from_args(&args).unwrap().unwrap();
             assert_eq!(
@@ -5398,7 +5486,7 @@ mod tests {
         assert!(parse(&["sandbox", "setup", "extra"]).is_err());
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     #[tokio::test]
     async fn other_systems_get_a_clear_message() {
         let error = setup(
@@ -5417,6 +5505,8 @@ mod tests {
                 no_git: false,
                 no_python: false,
                 toolchain: None,
+                developer_dir: None,
+                toolchain_dirs: Vec::new(),
             },
             false,
         )

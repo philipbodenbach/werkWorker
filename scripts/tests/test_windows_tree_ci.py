@@ -40,7 +40,7 @@ class WindowsProcessTreeCi(unittest.TestCase):
         if shell is None:
             self.skipTest("no PowerShell")
         command = (
-            "$bad = 0; foreach ($f in $env:WW_PS_FILES -split '\|') { $e = $null; $t = $null; "
+            "$bad = 0; foreach ($f in $env:WW_PS_FILES -split '\\|') { $e = $null; $t = $null; "
             "[void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$t, [ref]$e); "
             "$e | ForEach-Object { Write-Error ($f + ': ' + $_.Message); $bad++ } }; exit $bad"
         )

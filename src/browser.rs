@@ -6,12 +6,7 @@ use std::path::PathBuf;
 pub(crate) fn runtime_path() -> Option<PathBuf> {
     let root = std::env::var_os("WERK_WORKER_BROWSER_RUNTIME")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-                .map(|p| p.join("werk-worker/tools/browser"))
-        })?;
+        .or_else(|| crate::user_dirs::data_home().join("werk-worker/tools/browser"))?;
     (root.join("python/playwright").is_dir() && root.join("browsers").is_dir()).then_some(root)
 }
 pub(crate) fn definition() -> ToolDefinition {
@@ -36,6 +31,13 @@ pub(crate) fn definition() -> ToolDefinition {
             ]}},
             "verification":{"type":"object","properties":{"kind":{"type":"string","enum":["behavior"]},"replaces":{"type":"string","minLength":1,"maxLength":128},"criteria":{"type":"array","minItems":1,"maxItems":16,"items":text},"paths":{"type":"array","minItems":1,"maxItems":64,"items":text}},"required":["criteria","paths"],"additionalProperties":false}
         },"required":["path","actions"],"additionalProperties":false}), timeout_ms:60000, output_limit:8192, concurrency_safe:true }
+}
+/// The sha256 of the page the check opens. A protected file (werkWorker state, a secret, a file
+/// with several names) is refused: its hash would reach the model (D-impl-151).
+async fn entry_hash(workspace: &crate::runtime::Workspace, path: &str) -> Result<Value> {
+    Ok(json!(hash(
+        crate::protected_paths::read_unprotected(workspace, path, 1_048_576).await?
+    )))
 }
 pub(crate) async fn prepare(mut args: Value, ctx: &ToolContext) -> Result<Value> {
     if !cfg!(target_os = "linux") {
@@ -65,11 +67,7 @@ pub(crate) async fn prepare(mut args: Value, ctx: &ToolContext) -> Result<Value>
         }
         paths.push(json!(entry));
     }
-    let bytes = ctx
-        .workspace
-        .read(args["path"].as_str().unwrap(), 1_048_576)
-        .await?;
-    args["entry_sha256"] = json!(hash(bytes));
+    args["entry_sha256"] = entry_hash(&ctx.workspace, args["path"].as_str().unwrap()).await?;
     // Bind review/approval to every declared verification input, as well as entry.
     args["observed_files"] =
         serde_json::to_value(crate::completion::verification_files(&args, &ctx.workspace).await?)?;
@@ -89,7 +87,7 @@ pub(crate) async fn execute(args: Value, ctx: &ToolContext) -> Result<ToolResult
         ));
     }
     let path = args["path"].as_str().unwrap();
-    if json!(hash(ctx.workspace.read(path, 1_048_576).await?)) != args["entry_sha256"] {
+    if entry_hash(&ctx.workspace, path).await? != args["entry_sha256"] {
         return Err(WorkerError::new(
             "write_conflict",
             "Browser entry changed since preparation; retry with current files",
@@ -131,11 +129,9 @@ pub(crate) async fn execute(args: Value, ctx: &ToolContext) -> Result<ToolResult
         .and_then(|o| o.remove("screenshot_base64"))
         .and_then(|v| v.as_str().map(str::to_owned));
     let after = crate::completion::verification_files(&args, &ctx.workspace).await?;
-    let entry_unchanged = ctx
-        .workspace
-        .read(path, 1_048_576)
+    let entry_unchanged = entry_hash(&ctx.workspace, path)
         .await
-        .is_ok_and(|bytes| json!(hash(bytes)) == args["entry_sha256"]);
+        .is_ok_and(|now| now == args["entry_sha256"]);
     let passed = data["passed"] == true && before == after && entry_unchanged;
     data["passed"] = json!(passed);
     if !passed && !out.stderr.is_empty() {
@@ -174,4 +170,23 @@ pub(crate) async fn execute(args: Value, ctx: &ToolContext) -> Result<ToolResult
         result.images.push(image);
     }
     Ok(result)
+}
+
+#[cfg(all(test, unix))]
+mod protected_entry_tests {
+    use super::*;
+    use crate::protected_paths::read_fixture::*;
+
+    #[tokio::test]
+    async fn the_entry_hash_refuses_protected_names_and_hashes_free_ones() {
+        let (_dir, workspace) = workspace().await;
+        for path in PROTECTED {
+            assert_refused(&entry_hash(&workspace, path).await.unwrap_err(), path);
+        }
+        for path in FREE {
+            entry_hash(&workspace, path)
+                .await
+                .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        }
+    }
 }

@@ -12,8 +12,11 @@ use werk_worker::{
     *,
 };
 
-async fn context(path: &std::path::Path) -> ToolContext {
-    ToolContext {
+/// The tool context of a workspace; the review guard of its browser launches uses a store
+/// private to the test (design 15.5), which lives as long as the returned folder.
+async fn context(path: &std::path::Path) -> (ToolContext, tempfile::TempDir) {
+    let store = tempfile::tempdir().unwrap();
+    let ctx = ToolContext {
         workspace: Workspace::open(path).await.unwrap(),
         workspace_lease: None,
         session_id: id("session"),
@@ -21,13 +24,20 @@ async fn context(path: &std::path::Path) -> ToolContext {
         invocation_id: id("invocation"),
         writable: false,
         cancel: CancellationToken::new(),
-        sandbox: Sandbox::default(),
+        sandbox: Sandbox {
+            native: NativeSandboxConfig {
+                review_store: Some(store.path().join("store")),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         jobs: Arc::default(),
         artifacts: None,
         artifact_refs: vec![],
         skills: Default::default(),
-        native_jobs: vec![],
-    }
+        native_receipts: vec![],
+    };
+    (ctx, store)
 }
 async fn call(
     registry: &ToolRegistry,
@@ -216,7 +226,7 @@ async fn browser_target_recovers_after_output_limit_and_compaction_in_the_engine
 async fn workspace_open_is_scoped_validated_and_bound_to_the_reviewed_entry() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("index.html"), "<body>Before</body>").unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     let registry = ToolRegistry::builtins().unwrap();
     let tool = registry.get("browser.open").unwrap();
     for args in [
@@ -292,7 +302,7 @@ async fn real_workspace_browser_loads_assets_reuses_session_and_reloads_edits() 
         "<body>Second page</body>",
     )
     .unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     let registry = ToolRegistry::builtins().unwrap();
     let opened = call(
         &registry,
@@ -442,7 +452,7 @@ fn browser_tools_need_separate_external_permissions() {
 #[tokio::test]
 async fn invalid_scope_and_action_never_launch_a_browser() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     let registry = ToolRegistry::builtins().unwrap();
     let open = registry.get("browser.open").unwrap();
     for url in [
@@ -599,7 +609,7 @@ async fn real_browser_preserves_state_controls_tabs_and_enforces_scope() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     if let Err(e) = ctx.sandbox.require_process_backend().await {
         assert_ne!(
             std::env::var("REQUIRE_BROWSER").as_deref(),
@@ -926,7 +936,7 @@ async fn cancelling_an_action_closes_its_browser_and_preview() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     let server = support::Server::start(|_| support::Response {
         status: 200,
         headers: vec![("content-type".into(), "text/html".into())],
@@ -1002,7 +1012,7 @@ async fn cancelling_an_action_closes_its_browser_and_preview() {
 #[ignore = "explicit network smoke against example.com"]
 async fn public_https_through_the_isolated_browser_proxy() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     for browser in std::env::var("WW_BROWSER_ENGINES")
         .unwrap_or("chromium".into())
         .split(',')
@@ -1066,7 +1076,7 @@ async fn downloads_keep_cookie_scope_and_produce_owned_artifacts() {
     .await;
     let dir = tempfile::tempdir().unwrap();
     let artifacts = tempfile::tempdir().unwrap();
-    let mut ctx = context(dir.path()).await;
+    let (mut ctx, _store) = context(dir.path()).await;
     ctx.artifacts = Some(ArtifactStore::open(artifacts.path()).await.unwrap());
     for browser in std::env::var("WW_BROWSER_ENGINES")
         .unwrap_or("chromium".into())
@@ -1150,7 +1160,7 @@ async fn module_heavy_pages_load_with_a_bounded_request_budget() {
             .map(|i| format!("<script src='part-{i}.js'></script>"))
             .collect();
         std::fs::write(dir.path().join("index.html"), format!("<!doctype html><body>{scripts}<script>document.body.textContent='Modules loaded: '+window.loaded</script>")).unwrap();
-        let ctx = context(dir.path()).await;
+        let (ctx, _store) = context(dir.path()).await;
         let registry = ToolRegistry::builtins().unwrap();
         let result = call(
             &registry,
@@ -1194,7 +1204,7 @@ async fn module_heavy_pages_load_with_a_bounded_request_budget() {
 #[ignore = "explicit live-site compatibility probe; no model decisions"]
 async fn live_jspaint_observations_remain_available() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     let registry = ToolRegistry::builtins().unwrap();
     let opened = call(
         &registry,
@@ -1285,7 +1295,7 @@ async fn live_jspaint_observations_remain_available() {
 async fn live_jspaint_rectangle_uses_opposite_corner_drag() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     let registry = ToolRegistry::builtins().unwrap();
     let opened = call(
         &registry,
@@ -1372,7 +1382,7 @@ async fn live_jspaint_rectangle_uses_opposite_corner_drag() {
 #[ignore = "explicit live-site compatibility probe; no model decisions"]
 async fn live_browser_compatibility_probe() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     let registry = ToolRegistry::builtins().unwrap();
     let mut reports = Vec::new();
     for url in [
@@ -1414,7 +1424,7 @@ async fn host_browser_lifetime_idle_and_action_budgets_are_enforced() {
     for (lifetime, idle, actions) in [(6, 0, 400), (0, 6, 400), (0, 0, 1), (0, 0, 400)] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("page.html"), "<body>Budget</body>").unwrap();
-        let ctx = context(dir.path()).await;
+        let (ctx, _store) = context(dir.path()).await;
         let registry = ToolRegistry::builtins().unwrap();
         let tool = registry.get("browser.open").unwrap();
         let mut args = tool
@@ -1620,7 +1630,7 @@ async fn scaled_canvas_coordinates_and_explicit_perception_overrides() {
     const c=document.querySelector('canvas'),g=c.getContext('2d'),d=g.createImageData(1024,768);let seed=17;
     for(let i=0;i<d.data.length;i+=4){for(let j=0;j<3;j++){seed=(Math.imul(seed,1664525)+1013904223)|0;d.data[i+j]=(seed>>>24);}d.data[i+3]=255;}g.putImageData(d,0,0);
     c.onclick=e=>{g.fillStyle='#ff0000';g.fillRect(e.clientX-10,e.clientY-10,20,20);};</script>"#).unwrap();
-    let ctx = context(dir.path()).await;
+    let (ctx, _store) = context(dir.path()).await;
     let registry = ToolRegistry::builtins().unwrap();
     let opened = call(
         &registry,

@@ -526,7 +526,7 @@ fn grants_become_the_allowlist() {
     assert!(Allowlist::from_policy(&policy, 1).is_empty());
     assert_eq!(
         allowlist::preset("rust").unwrap().hosts,
-        ["index.crates.io", "static.crates.io", "crates.io"]
+        ["index.crates.io", "static.crates.io"]
     );
     assert_eq!(
         allowlist::preset_grants(allowlist::preset("python").unwrap())[0].resource,

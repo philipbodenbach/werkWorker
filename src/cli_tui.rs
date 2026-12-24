@@ -371,7 +371,7 @@ enum Screen {
     Settings,
     Effort,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum LayoutMode {
     #[default]
@@ -383,32 +383,63 @@ struct UiPreferences {
     #[serde(default)]
     layout: LayoutMode,
 }
-fn preferences_path() -> Result<std::path::PathBuf> {
-    Ok(crate::cli_setup::settings_path()?.with_file_name("ui.json"))
+/// `ui.json` below the anchor (design D-H4); the preferences carry no authority.
+fn preferences_path(anchor: &std::path::Path) -> std::path::PathBuf {
+    anchor.join("ui.json")
 }
-async fn load_layout() -> Result<LayoutMode> {
-    match tokio::fs::read(preferences_path()?).await {
-        Ok(bytes) => Ok(serde_json::from_slice::<UiPreferences>(&bytes)?.layout),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LayoutMode::Compact),
-        Err(error) => Err(error.into()),
+/// The saved layout, or the line the TUI shows instead (see [`layout_problem`]).
+async fn load_layout() -> std::result::Result<LayoutMode, String> {
+    let anchor = crate::cli_config_files::config_anchor().map_err(|e| layout_problem(None, &e))?;
+    let path = preferences_path(&anchor);
+    load_layout_in(&anchor)
+        .await
+        .map_err(|e| layout_problem(Some(&path), &e))
+}
+/// The layout saved below `anchor`: Compact when the file is missing. A file that fails the trust
+/// check, is too large (over 64 KiB) or does not parse is an error; the caller shows Compact and
+/// the reason once (design D-H5).
+async fn load_layout_in(anchor: &std::path::Path) -> Result<LayoutMode> {
+    match crate::cli_config_files::read(
+        anchor,
+        &preferences_path(anchor),
+        crate::cli_config_files::MAX_BYTES,
+    )
+    .await?
+    {
+        Some(bytes) => Ok(serde_json::from_slice::<UiPreferences>(&bytes)?.layout),
+        None => Ok(LayoutMode::Compact),
     }
 }
 async fn save_layout(layout: LayoutMode) -> Result<()> {
-    let path = preferences_path()?;
-    let parent = path.parent().expect("configuration parent");
-    tokio::fs::create_dir_all(parent).await?;
-    let temporary = parent.join(format!("{}.tmp", id("ui")));
-    tokio::fs::write(
-        &temporary,
-        serde_json::to_vec_pretty(&UiPreferences { layout })?,
+    save_layout_in(&crate::cli_config_files::config_anchor()?, layout).await
+}
+async fn save_layout_in(anchor: &std::path::Path, layout: LayoutMode) -> Result<()> {
+    crate::cli_config_files::write_json(
+        anchor,
+        &preferences_path(anchor),
+        &UiPreferences { layout },
     )
-    .await?;
-    #[cfg(windows)]
-    if tokio::fs::try_exists(&path).await? {
-        tokio::fs::remove_file(&path).await?;
+    .await
+}
+/// The line the TUI shows when the saved layout could not be used: the file, the reason (with the
+/// fix of `trusted_file` for an untrusted file) and what is used instead. The prefix names the
+/// file because a folder fault names only the folder.
+fn layout_problem(path: Option<&std::path::Path>, error: &WorkerError) -> String {
+    let message = error.message.trim_end();
+    format!(
+        "Cannot read view preferences{} ({}): {message}{} Using Compact.",
+        path.map(|p| format!(" {}", p.display()))
+            .unwrap_or_default(),
+        error.code,
+        // Some messages end with a fix and no full stop.
+        if message.ends_with('.') { "" } else { "." }
+    )
+}
+/// Shows the full layout problem once in the conversation pane (the footer cuts it off).
+fn show_layout_notice(view: &mut View, notice: Option<String>) {
+    if let Some(line) = notice {
+        view.append(&format!("\n{line}\n"));
     }
-    tokio::fs::rename(temporary, path).await?;
-    Ok(())
 }
 #[derive(Clone, PartialEq, Eq)]
 struct AgentView {
@@ -977,6 +1008,8 @@ impl View {
             let mut options = vec!["Allow once".into(), "Deny".into()];
             if request.session_id == self.session_id
                 && request.description["tool"] != "browser.evaluate"
+                // A protected-path approval is one-time only; the engine rejects wider ones.
+                && request.description.get("protected_path").is_none()
             {
                 let scope = approval_scope(request);
                 options.push(format!("Allow {scope} · session"));
@@ -1412,8 +1445,8 @@ fn draw_request(frame: &mut Frame, view: &mut View, area: Rect) {
                 "Agent: {}\nTool: {}\n{}{}\n\nAllow once approves this action. Session/project choices remember the displayed scope. Sandbox and hard denies still apply.",
                 view.request_owner,
                 request.description["tool"].as_str().unwrap_or("unknown"),
-                crate::cli_sandbox::boundary_line(&request.description["arguments"]["sandbox"])
-                    .map(|line| format!("{line}\n"))
+                crate::cli_sandbox::approval_prompt_lines(&request.description)
+                    .map(|lines| format!("{lines}\n\n"))
                     .unwrap_or_default(),
                 serde_json::to_string_pretty(&request.description).unwrap_or_default()
             ),
@@ -2501,13 +2534,14 @@ pub async fn show(
         status: "Ready".into(),
         ..Default::default()
     };
+    // The footer is two rows and cuts a long message, so the fix at its end would be lost: the
+    // full line is also shown once in the conversation pane (set below, after the history).
+    let mut layout_notice = None;
     match load_layout().await {
         Ok(layout) => view.layout = layout,
-        Err(error) => {
-            view.error = format!(
-                "Cannot read view preferences ({}); using Compact.",
-                error.code
-            )
+        Err(line) => {
+            view.error = line.clone();
+            layout_notice = Some(line);
         }
     }
     if let Some(session) = &session {
@@ -2561,6 +2595,7 @@ pub async fn show(
         view.append("Welcome to werkWorker.\n\nConnect Werk to start an agent, or choose the explicit offline demo.\nThe connection commands are shown in the session panel.");
         view.status = "Setup".into();
     }
+    show_layout_notice(&mut view, layout_notice);
     let mut events: Pin<Box<dyn Stream<Item = Result<WorkerEvent>> + Send>> = match &session {
         Some(session) => Box::pin(session.events(cursor)),
         None => Box::pin(futures_util::stream::pending()),
@@ -2879,7 +2914,7 @@ pub async fn show(
                             let layout = if view.layout_selected == 0 { LayoutMode::Compact } else { LayoutMode::Cockpit };
                             match save_layout(layout).await {
                                 Ok(()) => { view.layout = layout; view.screen = Screen::Conversation; view.error.clear(); },
-                                Err(error) => view.error = format!("Could not save layout ({}).", error.code),
+                                Err(error) => view.error = format!("Could not save layout ({}). {}", error.code, error.message),
                             }
                         },
                         KeyCode::Up | KeyCode::Down if matches!(view.screen, Screen::Agents) && !view.agent_views.is_empty() => {
@@ -3144,6 +3179,37 @@ async fn run_sandbox_wizard(_setup: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn approval_request(description: serde_json::Value) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: "r".into(),
+            session_id: "s".into(),
+            run_id: "run".into(),
+            invocation_id: "i".into(),
+            arguments_hash: "h".into(),
+            description,
+            expires_at_ms: 0,
+            decision: None,
+        }
+    }
+
+    #[test]
+    fn protected_path_approvals_offer_only_one_time_options() {
+        let view = View {
+            session_id: "s".into(),
+            approval: Some(approval_request(
+                serde_json::json!({"tool": "files.write", "protected_path": "protected path"}),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(view.response_options(), ["Allow once", "Deny"]);
+        let view = View {
+            session_id: "s".into(),
+            approval: Some(approval_request(serde_json::json!({"tool": "files.write"}))),
+            ..Default::default()
+        };
+        assert_eq!(view.response_options().len(), 4);
+    }
 
     #[test]
     fn browser_question_without_suggestions_exposes_answer_and_website_permissions() {
@@ -3956,5 +4022,141 @@ mod tests {
             ..ready
         };
         assert!(render(&bad).contains("Sandbox · needs attention · checked 12 s ago"));
+    }
+
+    /// `ui.json` below an injected anchor (design D-H4, D-H5): missing is compact, an untrusted
+    /// file is compact plus the reason once, a save replaces an untrusted file in a correct chain.
+    #[cfg(unix)]
+    mod ui_json {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::{Path, PathBuf};
+
+        fn mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        /// A 0700 anchor holding a 0600 `ui.json` with the cockpit layout.
+        async fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let anchor = dir.path().join("werkworker");
+            save_layout_in(&anchor, LayoutMode::Cockpit).await.unwrap();
+            let file = preferences_path(&anchor);
+            (dir, anchor, file)
+        }
+
+        fn is_cockpit(layout: LayoutMode) -> bool {
+            layout == LayoutMode::Cockpit
+        }
+
+        #[tokio::test]
+        async fn a_trusted_file_gives_its_layout_and_a_missing_one_gives_compact() {
+            let (_dir, anchor, file) = fixture().await;
+            assert!(is_cockpit(load_layout_in(&anchor).await.unwrap()));
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(load_layout_in(&anchor).await.unwrap(), LayoutMode::Compact);
+            let nowhere = anchor.join("sub");
+            assert_eq!(load_layout_in(&nowhere).await.unwrap(), LayoutMode::Compact);
+            assert!(!nowhere.exists(), "reading creates nothing");
+        }
+
+        /// The error is what the TUI shows once instead of the layout: the reason and the fix.
+        #[tokio::test]
+        async fn an_untrusted_file_is_an_error_that_names_the_fix() {
+            let (_dir, anchor, file) = fixture().await;
+            mode(&file, 0o666);
+            let error = load_layout_in(&anchor).await.expect_err("must fail");
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            let line = layout_problem(Some(&file), &error);
+            assert!(
+                line.starts_with(&format!(
+                    "Cannot read view preferences {} (trusted_file_untrusted): ",
+                    file.display()
+                )),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!("chmod go-w '{}'", file.display())),
+                "{line}"
+            );
+            // N-8: a full stop separates the message and the fallback, never two.
+            assert!(line.ends_with(". Using Compact."), "{line}");
+            assert!(!line.contains(".."), "{line}");
+            let ended = WorkerError::new("trusted_file_untrusted", "Fix it.");
+            assert!(layout_problem(None, &ended).contains("Fix it. Using Compact."));
+            let open = WorkerError::new("trusted_file_untrusted", "Fix it");
+            assert!(layout_problem(None, &open).contains("Fix it. Using Compact."));
+        }
+
+        /// MI-7: the footer is two rows, so the whole line (with the fix at its end) also goes
+        /// to the conversation pane, once.
+        #[tokio::test]
+        async fn the_whole_problem_line_goes_to_the_conversation_pane() {
+            let (_dir, anchor, file) = fixture().await;
+            mode(&file, 0o666);
+            let error = load_layout_in(&anchor).await.expect_err("must fail");
+            let line = layout_problem(Some(&file), &error);
+            let mut view = View::default();
+            show_layout_notice(&mut view, Some(line.clone()));
+            assert!(view.transcript.contains(&line), "{}", view.transcript);
+            let before = view.transcript.clone();
+            show_layout_notice(&mut view, None);
+            assert_eq!(view.transcript, before);
+        }
+
+        #[tokio::test]
+        async fn a_link_and_a_0775_anchor_are_errors() {
+            let (_dir, anchor, file) = fixture().await;
+            let real = anchor.join("real.json");
+            std::fs::rename(&file, &real).unwrap();
+            symlink(&real, &file).unwrap();
+            let error = load_layout_in(&anchor).await.expect_err("must fail");
+            assert!(error.message.contains("is a link"), "{}", error.message);
+            std::fs::remove_file(&file).unwrap();
+            std::fs::rename(&real, &file).unwrap();
+            mode(&anchor, 0o775);
+            let error = load_layout_in(&anchor).await.expect_err("must fail");
+            assert!(
+                error.message.contains(&format!(
+                    "find '{}' -type d -exec chmod go-w {{}} +",
+                    anchor.display()
+                )),
+                "{}",
+                error.message
+            );
+            mode(&anchor, 0o700);
+        }
+
+        /// The size limit is new: a file over 64 KiB is refused, not read.
+        #[tokio::test]
+        async fn a_file_over_the_limit_or_one_that_does_not_parse_is_an_error() {
+            let (_dir, anchor, file) = fixture().await;
+            std::fs::write(&file, vec![b' '; 65_537]).unwrap();
+            let error = load_layout_in(&anchor).await.expect_err("must fail");
+            assert_eq!(error.code, "trusted_file_too_large", "{}", error.message);
+            std::fs::write(&file, b"{ not json").unwrap();
+            assert!(load_layout_in(&anchor).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn a_save_replaces_an_untrusted_file_and_is_refused_in_a_0775_anchor() {
+            let (_dir, anchor, file) = fixture().await;
+            mode(&file, 0o666);
+            save_layout_in(&anchor, LayoutMode::Compact).await.unwrap();
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(load_layout_in(&anchor).await.unwrap(), LayoutMode::Compact);
+            mode(&anchor, 0o775);
+            let before = std::fs::read(&file).unwrap();
+            let error = save_layout_in(&anchor, LayoutMode::Cockpit)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "trusted_file_untrusted", "{}", error.message);
+            assert_eq!(std::fs::read(&file).unwrap(), before, "nothing was written");
+            assert_eq!(std::fs::read_dir(&anchor).unwrap().count(), 1);
+            mode(&anchor, 0o700);
+        }
     }
 }

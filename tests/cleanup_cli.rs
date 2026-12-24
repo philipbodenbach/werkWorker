@@ -14,7 +14,15 @@ impl Fixture {
         let fixture = Self {
             root: tempfile::tempdir().unwrap(),
         };
-        for name in ["tmp", "workspace", "home", "state", "cache", "cargo"] {
+        for name in [
+            "tmp",
+            "tree",
+            "workspace",
+            "home",
+            "state",
+            "cache",
+            "cargo",
+        ] {
             fs::create_dir(fixture.root.path().join(name)).unwrap();
         }
         fixture
@@ -40,6 +48,9 @@ impl Fixture {
             ("TMPDIR", "tmp"),
             ("TMP", "tmp"),
             ("TEMP", "tmp"),
+            // The macOS tree-orphan area of `ww tmp` and `ww sandbox` ignores TMPDIR; this seam
+            // (test builds only) moves it.
+            ("WW_TEST_TREE_TEMP_DIR", "tree"),
         ] {
             command.env(variable, self.path(name));
         }
@@ -254,6 +265,61 @@ fn active_cargo_locks_block_build_purging() {
     assert!(!f.path("workspace/target").exists());
 }
 
+/// The seam `WW_TEST_TREE_TEMP_DIR` end to end: `ww tmp` lists and purges an orphan job folder
+/// planted in the fixture's tree base, and never looks at the user's real tree area.
+#[cfg(target_os = "macos")]
+#[test]
+fn tmp_list_and_purge_see_the_tree_orphans_of_the_fixture_base() {
+    use std::os::unix::fs::DirBuilderExt;
+    let f = Fixture::new();
+    let area = f.path("tree/werk_tree");
+    let id = "0123456789abcdef0123456789abcdef";
+    let root = area.join(id);
+    let private = area.join(format!("{id}.private"));
+    for dir in [&area, &root, &private] {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    for file in ["owner.lock", "canary", ".ww-fence"] {
+        fs::write(root.join(file), b"").unwrap();
+    }
+    fs::write(private.join("scratch"), b"x").unwrap();
+    let listed = f.json(&["tmp", "list", "--older-than-hours", "0", "--json"]);
+    let paths: Vec<&str> = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    let root_text = fs::canonicalize(&root).unwrap();
+    assert!(
+        paths
+            .iter()
+            .any(|p| Path::new(p) == root_text || Path::new(p) == root),
+        "the orphan is not listed: {listed}"
+    );
+    let purged = f.json(&["tmp", "purge", "--all", "--older-than-hours", "0", "--json"]);
+    assert!(purged["errors"].as_array().unwrap().is_empty(), "{purged}");
+    assert!(!root.exists() && !private.exists(), "{purged}");
+    assert!(area.is_dir(), "the area stays");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_bad_tree_base_variable_is_an_error_that_names_it() {
+    let f = Fixture::new();
+    for value in ["relative/dir", "/no/such/folder/for/ww"] {
+        let output = f
+            .command()
+            .env("WW_TEST_TREE_TEMP_DIR", value)
+            .args(["tmp", "list", "--json"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("WW_TEST_TREE_TEMP_DIR"), "{value}: {text}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn active_process_working_directory_is_not_purged() {
@@ -276,4 +342,65 @@ fn active_process_working_directory_is_not_purged() {
             .contains("process")
     );
     assert!(f.path("tmp/ww-active").exists());
+}
+
+/// A relative variable is ignored by the resolver, so a purge that depends on it fails with
+/// `cleanup_path` and names it instead of acting on the default folder (design D-H3). The
+/// variables are set on the spawned `ww` only.
+#[cfg(unix)]
+#[test]
+fn cache_purge_refuses_a_relative_variable_and_names_it() {
+    let f = Fixture::new();
+    f.write("state/werk-worker/backups/old/ww", "backup");
+    f.write("cache/pip/download", "cache");
+    f.write("home/.cache/pip/download", "default cache");
+    let refused = |variable: &str, args: &[&str]| {
+        let output = f
+            .command()
+            .env(variable, "relative/dir")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{variable} {args:?}");
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            text.contains("cleanup_path") && text.contains(variable),
+            "{variable} {args:?}: {text}"
+        );
+    };
+    // The shared caches of one scope and of all scopes, and the backups.
+    refused(
+        "XDG_CACHE_HOME",
+        &["cache", "purge", "--all", "--kind", "shared"],
+    );
+    refused("XDG_CACHE_HOME", &["cache", "purge", "--all", "--shared"]);
+    refused(
+        "XDG_STATE_HOME",
+        &["cache", "purge", "--all", "--kind", "backup"],
+    );
+    refused("XDG_STATE_HOME", &["cache", "purge", "--all"]);
+    refused("HOME", &["cache", "purge", "--all", "--kind", "shared"]);
+    // Nothing was removed, neither in the folder the variable names nor in the default one.
+    for kept in [
+        "state/werk-worker/backups/old/ww",
+        "cache/pip/download",
+        "home/.cache/pip/download",
+    ] {
+        assert!(f.path(kept).exists(), "{kept}");
+    }
+    assert!(!f.path("workspace/relative").exists());
+    // An empty value is unset, not an error: the default folder is used.
+    let output = f
+        .command()
+        .env("XDG_CACHE_HOME", "")
+        .args(["cache", "purge", "--all", "--kind", "shared", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!f.path("home/.cache/pip").exists());
+    assert!(f.path("cache/pip/download").exists());
 }

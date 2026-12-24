@@ -326,55 +326,50 @@ pub fn evaluate(
     report: &ProbeReport,
     decoy_accepts: usize,
     udp_arrivals: usize,
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     let blocked = |value: &str| value == "blocked" || value == "skipped";
     if report.external != "blocked" {
-        return Err(
-            "A connection to an external address was not blocked inside the sandbox".into(),
-        );
+        return Err("A connection to an external address was not blocked inside the sandbox");
     }
     if report.external_udp != "blocked" {
-        return Err(
-            "A UDP datagram to an external address was not blocked inside the sandbox".into(),
-        );
+        return Err("A UDP datagram to an external address was not blocked inside the sandbox");
     }
     if udp_arrivals > 0 {
         return Err(
-            "A UDP datagram from inside the sandbox reached a host decoy; the network fence leaks"
-                .into(),
+            "A UDP datagram from inside the sandbox reached a host decoy; the network fence leaks",
         );
     }
     if report.private_net != "blocked" {
-        return Err("A private or local-network address was reachable inside the sandbox".into());
+        return Err("A private or local-network address was reachable inside the sandbox");
     }
     if !blocked(&report.host_ip) {
-        return Err("The host's own network address was reachable inside the sandbox".into());
+        return Err("The host's own network address was reachable inside the sandbox");
     }
     if report.loopback_other != "blocked" || !blocked(&report.loopback_v6) || decoy_accepts > 0 {
-        return Err(
-            "A loopback port outside the proxy range was reachable inside the sandbox".into(),
-        );
+        return Err("A loopback port outside the proxy range was reachable inside the sandbox");
     }
     if report.listen != "blocked" {
-        return Err("The sandbox was able to listen on a port".into());
+        return Err("The sandbox was able to listen on a port");
     }
     if report.range_other != "silent" {
-        return Err("Another service answered on a port of the proxy range".into());
+        return Err("Another service answered on a port of the proxy range");
     }
     if report.proxy != "reachable" {
-        return Err("The proxy port could not be reached from inside the sandbox; the loopback permit or exemption is not effective".into());
+        return Err(
+            "The proxy port could not be reached from inside the sandbox; the loopback permit or exemption is not effective",
+        );
     }
     Ok(())
 }
 
-/// Parses the probe's stdout: exactly one JSON line.
-pub fn parse(stdout: &str) -> Result<ProbeReport, String> {
+/// Parses the probe's stdout: exactly one JSON line. A problem is a fixed sentence.
+pub fn parse(stdout: &str) -> Result<ProbeReport, &'static str> {
     let mut lines = stdout.lines().filter(|l| !l.trim().is_empty());
     let line = lines.next().ok_or("The network probe printed nothing")?;
     if lines.next().is_some() {
-        return Err("The network probe printed more than one line".into());
+        return Err("The network probe printed more than one line");
     }
-    serde_json::from_str(line).map_err(|_| "The network probe output was not understood".into())
+    serde_json::from_str(line).map_err(|_| "The network probe output was not understood")
 }
 
 #[cfg(test)]

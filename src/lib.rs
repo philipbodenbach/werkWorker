@@ -25,6 +25,7 @@ pub mod policy;
 mod process_input;
 pub mod profiles;
 pub mod project;
+pub mod protected_paths;
 pub mod providers;
 mod read_progress;
 mod reasoning;
@@ -38,6 +39,9 @@ pub mod sessions;
 pub mod skills;
 pub mod tools;
 pub mod transport;
+#[doc(hidden)]
+pub mod trusted_file;
+pub mod user_dirs;
 mod work_cycle;
 mod working_state;
 

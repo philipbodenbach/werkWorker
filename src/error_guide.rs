@@ -98,14 +98,47 @@ const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `
 #[cfg(target_os = "linux")]
 const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. On Linux the process-tree profile needs bubblewrap and a systemd user session (see the doc); `ww sandbox setup --toolchain <dir>` selects it. Or choose a profile that does not need process tools.";
 #[cfg(not(any(windows, target_os = "linux")))]
-const SANDBOX_NEXT: &str =
-    "Run `ww sandbox doctor` for details, or choose a profile that does not need process tools.";
+const SANDBOX_NEXT: &str = "Run `ww sandbox status` to see what is missing and `ww sandbox doctor` for details. `ww sandbox setup` sets up the process-tree sandbox on macOS (see the doc); or choose a profile that does not need process tools.";
 #[cfg(windows)]
 const SANDBOX_DOC: &str = WIN_DOC;
 #[cfg(target_os = "linux")]
 const SANDBOX_DOC: &str = LINUX_DOC;
 #[cfg(not(any(windows, target_os = "linux")))]
 const SANDBOX_DOC: &str = SEC;
+
+// The network failure rule (design 3.8, D13): a start with approved hosts that the sandbox cannot
+// serve fails before the program runs. The cause and the next step differ per platform; the
+// way out (`--net-off`, revoking the hosts) is the same everywhere.
+#[cfg(windows)]
+const NET_UNAVAILABLE_CAUSE: &str = "The run carries approved hosts, but the sandbox could not provide the network, so the program did not start. The message names the reason: the sandbox was set up without the network option, its filters, exemption or setup files no longer match, the network check failed, or the proxy could not start. This folder may also use the single-process profile, which has no network at all.";
+#[cfg(target_os = "linux")]
+const NET_UNAVAILABLE_CAUSE: &str = "The run carries approved hosts, but the sandbox could not provide the network, so the program did not start. The message names the reason: the single bubblewrap profile has no network, or the host proxy or its listener in the job's network namespace could not start.";
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_UNAVAILABLE_CAUSE: &str = "The run carries approved hosts, but the sandbox could not provide the network, so the program did not start. The message names the reason: the single Seatbelt profile has no network, or the host proxy or its loopback listeners could not start.";
+#[cfg(windows)]
+const NET_UNAVAILABLE_NEXT: &str = "Run `ww sandbox doctor`. If the sandbox was set up without the network option or its setup changed, run `ww sandbox remove`, then `ww sandbox setup --network`. To work without the approved hosts, start ww with --net-off or revoke them (`ww sandbox net revoke --global <host>`).";
+#[cfg(target_os = "linux")]
+const NET_UNAVAILABLE_NEXT: &str = "Select the process-tree profile with `ww sandbox setup --toolchain <dir>` (the single profile has no network) or run `ww sandbox doctor`. To work without the approved hosts, start ww with --net-off or revoke them (`ww sandbox net revoke --global <host>`).";
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_UNAVAILABLE_NEXT: &str = "Select the process-tree profile with `ww sandbox setup` (the single profile has no network) or run `ww sandbox doctor`. To work without the approved hosts, start ww with --net-off or revoke them (`ww sandbox net revoke --global <host>`).";
+#[cfg(windows)]
+const NET_CA_CAUSE: &str = "The network option copies a bundle of trusted certificate authorities into the sandbox at setup. That copy is missing or changed since, or none was found in the Git for Windows folder of Program Files when the sandbox was set up. A run with approved hosts did not start.";
+#[cfg(target_os = "linux")]
+const NET_CA_CAUSE: &str = "A run with approved hosts needs the system bundle of trusted certificate authorities (/etc/ssl/certs/ca-certificates.crt), owned by root and not writable by others, and it is missing or not trusted. The run did not start.";
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_CA_CAUSE: &str = "A run with approved hosts needs the system bundle of trusted certificate authorities (/private/etc/ssl/cert.pem), owned by root and not writable by others, and it is missing or not trusted. The run did not start.";
+#[cfg(windows)]
+const NET_CA_NEXT: &str = "Run `ww sandbox remove`, then `ww sandbox setup --network` (install Git for Windows or pass `--ca-bundle <file.pem>` if none is found). To work without the approved hosts, start ww with --net-off.";
+#[cfg(target_os = "linux")]
+const NET_CA_NEXT: &str = "Install the `ca-certificates` package so that /etc/ssl/certs/ca-certificates.crt exists, owned by root. To work without the approved hosts, start ww with --net-off.";
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_CA_NEXT: &str = "Restore /private/etc/ssl/cert.pem, owned by root and not writable by others. To work without the approved hosts, start ww with --net-off.";
+#[cfg(windows)]
+const NET_DOC: &str = WIN_DOC;
+#[cfg(target_os = "linux")]
+const NET_DOC: &str = LINUX_DOC;
+#[cfg(not(any(windows, target_os = "linux")))]
+const NET_DOC: &str = SEC;
 
 #[rustfmt::skip]
 static CATALOG: &[Group] = &[
@@ -129,7 +162,7 @@ static CATALOG: &[Group] = &[
         "The Rust toolchain, the Visual Studio C++ tools or the Windows SDK needed to set up the process sandbox were not found.",
         "Install what the message names, then run `ww sandbox setup` again.", WIN_DOC),
     g!(["sandbox_setup_unsupported"], C::SetupRequired, "Guided sandbox setup not available here",
-        "The guided process sandbox setup currently exists only for Windows.",
+        "This sandbox step is not available on this system: `ww sandbox setup`, `remove`, `status` and `review` exist on Windows, Linux and macOS; `attach`, `detach` and `fetch` exist only on Windows.",
         "Use the sandbox mode that fits this system; see `ww sandbox doctor`.", WIN_DOC),
     g!(["sandbox_already_provisioned"], C::SetupRequired, "Sandbox already set up",
         "A process sandbox is already recorded for this user.",
@@ -169,8 +202,8 @@ static CATALOG: &[Group] = &[
         "The run reached the proxy limit for open connections or total transferred bytes.",
         "Retry after running connections finish, or start a new run.", SEC),
     g!(["proxy_bind_failed"], C::SandboxDeniedNetwork, "Network proxy could not start",
-        "The loopback port or socket for the allowlist proxy was not available.",
-        "Free the port or choose another port range, then retry.", SEC),
+        "The loopback port or socket for the allowlist proxy was not available, so a run with approved hosts did not start.",
+        "Free the port or choose another port range, then retry. To work without the approved hosts, start ww with --net-off.", SEC),
     g!(["network_range_busy"], C::SandboxDeniedNetwork, "Sandbox proxy port is in use, run not started",
         "The sandbox is allowed to reach the local proxy ports on this computer, so werkWorker holds all of them during every run. Another program is already using one of those ports (the message names it), so the run was not started rather than let the sandbox reach that program. This also happens while another werkWorker process, or a networked run of another sandbox with the same or an overlapping port range, is running: those runs hold the ports too and refuse each other.",
         "Find the program with `netstat -ano | findstr :<port>` (the port is in the message) and stop it, or wait for the other run to end, or run `ww sandbox doctor`; then retry. If the message shows os error 10013 (common with Hyper-V, WSL or Docker), Windows reserved the port: check `netsh interface ipv4 show excludedportrange protocol=tcp` and `netsh interface ipv6 show excludedportrange protocol=tcp`, then choose a proxy range outside those ranges.", WIN_DOC),
@@ -180,21 +213,46 @@ static CATALOG: &[Group] = &[
     g!(["sandbox_reprovision_required"], C::SetupRequired, "Sandbox must be set up again, run not started",
         "This sandbox was set up by an older version of werkWorker whose setup (filters or runner) no longer matches this version (the details name the reason), so the sandbox was not used.",
         "Run `ww sandbox remove` (it detaches attached folders itself), then `ww sandbox setup` again (add `--network` if you used it), and attach your folders again with `ww sandbox attach`.", WIN_DOC),
-    g!(["network_probe_failed"], C::SandboxDeniedNetwork, "Network check failed, no network for this run",
-        "Before the first networked run werkWorker checks from inside the sandbox that external addresses and other local ports stay blocked and that the proxy port works. That check failed, so the run started without network.",
-        "Run `ww sandbox doctor`; if it persists, remove the sandbox and set it up again with `ww sandbox setup --network`.", WIN_DOC),
-    g!(["network_unavailable"], C::SandboxDeniedNetwork, "Network not available for this run",
-        "The sandbox has the network option, but its filters, exemption or CA bundle no longer match what was set up, or this folder has no parent folder to use as the git ceiling. The run started without network.",
-        "Run `ww sandbox doctor`; remove the sandbox and set it up again with `ww sandbox setup --network` if the check keeps failing.", WIN_DOC),
+    g!(["network_probe_failed"], C::SandboxDeniedNetwork, "Network check failed, the run did not start",
+        "Before the first run with approved hosts werkWorker checks from inside the sandbox that external addresses and other local ports stay blocked and that the proxy port works. That check failed or could not run, so the run did not start. A failed result is kept until ww restarts.",
+        "Run `ww sandbox doctor`; if it persists, remove the sandbox and set it up again with `ww sandbox setup --network`. To work without the approved hosts, start ww with --net-off.", WIN_DOC),
+    g!(["network_unavailable"], C::SandboxDeniedNetwork, "Approved hosts cannot be served, the run did not start",
+        NET_UNAVAILABLE_CAUSE, NET_UNAVAILABLE_NEXT, NET_DOC),
     g!(["net_grant_invalid"], C::InvalidInput, "Host cannot be approved",
         "An approved host must be one exact name with an optional port, for example github.com or github.com:443. URLs, paths and wildcards are not accepted.",
-        "Give a plain host name, for example `ww sandbox net allow github.com`.", SEC),
+        "Give a plain host name, for example `ww sandbox net allow --global github.com` (every project) or `ww run --net-allow github.com` (this run only).", SEC),
+    g!(["net_scope_required"], C::InvalidInput, "Say where a host approval applies",
+        "A host approval has no default scope, so that a habitual command never becomes a global approval. Saved per-project approvals (`--project`, `--session`) no longer exist. The two routes are: `ww sandbox net allow --global <host>` (stored in your user list; applies to every project, including repositories you do not trust; asks for confirmation) and `--net-allow <host>` or `--net-preset <name>` on `ww run`, `ww tui`, `ww resume` or `ww rpc` (this process only, nothing is stored).",
+        "For this run only, start it with `ww run --net-allow <host>` or `ww tui --net-allow <host>`. For every project, run `ww sandbox net allow --global <host>`.", SEC),
+    g!(["network_hosts_unavailable"], C::SetupRequired, "No place for the approved hosts list",
+        "The list of hosts you approved for every project is stored in the werkworker folder of your configuration folder, and no absolute configuration folder was found (XDG_CONFIG_HOME is empty or relative and HOME is not set or not absolute; on Windows APPDATA is not set or not absolute). Nothing was changed, and no host counts as approved for every project.",
+        "Set XDG_CONFIG_HOME or HOME to an absolute path (on Windows: APPDATA), then try again. For one run only, `--net-allow <host>` on `ww run` or `ww tui` needs no list.", SEC),
+    g!(["network_hosts_read_failed"], C::Internal, "Approved hosts could not be read",
+        "Reading the approved hosts for this tool call stopped unexpectedly, so the call was not started.",
+        "Retry the call. If it keeps failing, run `ww sandbox doctor`.", SEC),
+    g!(["network_hosts_untrusted"], C::InvalidInput, "Approved hosts list is not trusted",
+        "The list of hosts you approved for every project (network-hosts.json in the werkworker folder of your configuration folder) was not used because it failed a safety check: it is a link, is owned by another user, can be written by others, lies in a folder that others can write, or cannot be opened (the same checks apply to its lock file network-hosts.lock, which must be an ordinary file). The message names the file and the reason. No host from this list is allowed until it is fixed.",
+        "Make the file the message names and its folder writable only by you (on macOS and Linux for example `chmod 600` on the file and `chmod 700` on the folder), or delete that file (the list or its lock file). The list is not rewritten for you.", SEC),
+    g!(["network_hosts_invalid"], C::InvalidInput, "Approved hosts list is invalid",
+        "The list of hosts you approved for every project (network-hosts.json) does not parse, has an unsupported version, has more than 256 entries, is larger than 64 KiB, or holds an entry that is not one exact host name with an optional port. The message names the file and the reason. No host from this list is allowed until it is fixed.",
+        "Fix or delete the file; it is not rewritten.", SEC),
+    g!(["network_hosts_limit"], C::InvalidInput, "Approved hosts list would be too long",
+        "The list of hosts you approved for every project holds at most 256 entries and 64 KiB. The change you asked for would go over that, so nothing was changed.",
+        "Remove hosts that you no longer need, then try again.", SEC),
+    g!(["network_hosts_lock_timeout"], C::Workspace, "Approved hosts list is busy",
+        "Another werkWorker process was changing the list of approved hosts and did not finish within the time limit, so nothing was changed.",
+        "Try again in a moment. If it keeps happening, check that no stuck werkWorker process is running.", SEC),
+    g!(["trusted_file_untrusted"], C::InvalidInput, "Configuration file failed a safety check",
+        "A small file that carries authority (for example config.json, saved access, a profile, the exporter key, native-sandbox.json or network-hosts.json, mostly in the werkworker configuration folder) is a link, is owned by another user, can be written by others, lies in a folder that others can write, or could not be opened as a plain file. The message names the file or folder and, where one exists, the command that fixes it (a link, a foreign owner and a Windows access list have a fix in words instead).",
+        "Run the command the message gives, or make the file and its folders writable only by you, or delete the file and create it again.", SEC),
+    g!(["trusted_file_too_large"], C::InvalidInput, "A trusted file is too large",
+        "A small file that carries authority (a setting, a profile, saved access, a host list or a key) is larger than the limit for that file. The message names the file and the limit.",
+        "Delete the file and create it again, or remove entries from it.", SEC),
     g!(["net_preset_unknown"], C::InvalidInput, "Unknown host preset",
         "A preset is a fixed, named group of hosts. The name you gave is not one of them.",
-        "Run `ww sandbox net presets` to see the groups, then `ww sandbox net allow --preset <name>`.", SEC),
-    g!(["sandbox_network_ca_missing"], C::SetupRequired, "No CA bundle found for the network option",
-        "The network option copies a bundle of trusted certificate authorities into the sandbox, and none was found in the Git for Windows folder of Program Files.",
-        "Install Git for Windows or pass `--ca-bundle <file.pem>` to `ww sandbox setup --network`.", WIN_DOC),
+        "Run `ww sandbox net presets` to see the groups, then `ww sandbox net allow --global --preset <name>` (every project) or `--net-preset <name>` on `ww run` or `ww tui` (this run only).", SEC),
+    g!(["sandbox_network_ca_missing"], C::SetupRequired, "No trusted CA bundle for the network option",
+        NET_CA_CAUSE, NET_CA_NEXT, NET_DOC),
     // Attached project folders
     g!(["attach_refused"], C::InvalidInput, "Folder cannot be attached",
         "The folder is not allowed or not suitable for the sandbox (for example a drive root, your profile folder, AppData, a network or cloud folder, or not owned by you), or a deny file was given for a folder that is already attached (a repeated attach never changes its protections).",
@@ -237,31 +295,49 @@ static CATALOG: &[Group] = &[
         "Run `ww sandbox list` to see the state. An interrupted attach (journal pending) is completed by `ww sandbox attach <folder>`; a folder whose permissions or journal changed, or one attached by an older version, needs `ww sandbox detach <folder>` and then `ww sandbox attach <folder>` again.", WIN_DOC),
     g!(["attach_metadata_unsafe"], C::SetupRequired, "Repository metadata needs review",
         "Repository or editor metadata in the attached folder (a .git, .husky, .vscode, .werkworker or .github/workflows object, or a folder git would open as a repository) could not be protected against the sandbox: it is a link, owned by someone other than you, Administrators, SYSTEM or the sandbox, cannot be read, leads outside the folder, or holds objects that could not be protected (for example ones the sandbox wrote). The run was not started, and `ww sandbox review` lists the object.",
-        "Run `ww sandbox review` and look at the object. Delete it if you did not create it. If it is yours, run `ww sandbox review --accept <path>`: that retries the protection and, if something is still in the way, names it and what to do: delete what the sandbox wrote (never take ownership of it); for objects of another owner delete them or take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed.", WIN_DOC),
+        "Run `ww sandbox review` and look at the object. Delete it if you did not create it. If it is yours, run `ww sandbox review --accept-id <id>` (the id the listing shows; never paste a listed path into a command line): that retries the protection and, if something is still in the way, names it and what to do: delete what the sandbox wrote, or, if deleting is refused, move it (or the folder that holds it) out of the project folder to a folder of yours on the same drive with `move \"<path>\" \"<that folder>\"` (that needs no ownership; never take ownership of it or of anything inside it, and never use its content); for objects of another owner delete them or take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed.", WIN_DOC),
+    g!(["attach_sandbox_object"], C::SetupRequired, "Attach refused: protected configuration needs attention",
+        "Before an attach changes anything, werkWorker checks the protected configuration of the folder (a .git, .husky, .vscode, .werkworker, .github/workflows, .npmrc or .cargo/config.toml object and the like). The check found an object the sandbox account wrote (it could change it again at any time, and your editor or tools would run what it contains), a link inside such a folder (it can point anywhere), or an object it cannot read. Nothing was attached or recorded, and `ww sandbox review` lists nothing.",
+        "The message names the first object and how many more there are. Delete it (`del \"<path>\"` for a file, `rmdir /s /q \"<path>\"` for a folder). If deleting is refused, move it, or the folder that holds it, out of the project folder to a folder of yours on the same drive (`move \"<path>\" \"<that folder>\"`): that needs no ownership. Never take ownership of it or of anything inside it (links inside it can point anywhere else), and never use its content. For a link, remove only the link, as the message says (`rmdir \"<path>\"` for a folder link, `del \"<path>\"` for a file link, in Command Prompt; never `rmdir /s`, `del` on a folder link, or PowerShell `Remove-Item` on a link, because these can delete what the link points to). For an object that cannot be read, fix its permissions or delete it. Then run `ww sandbox attach <folder>` again.", WIN_DOC),
     g!(["attach_scan_limit"], C::SetupRequired, "Folder too large to verify",
         "Before every run in an attached folder werkWorker checks it for repository metadata created since the attach (a cloned repository, a new .vscode folder). This folder has more than 1,000,000 entries (or the check took too long), and an unchecked folder is not used. Build output the sandbox made (a `target` folder) is the usual cause.",
         "Delete what you do not need (the message names the largest folder), or detach it with `ww sandbox detach <folder>` and attach a smaller project folder.", WIN_DOC),
     g!(["attach_findings_pending"], C::SetupRequired, "Sandbox-made repository metadata needs review",
         "A run in an attached folder of this sandbox (a run anywhere can write into every attached folder) created repository or editor configuration (a .git file or folder, a bare repository, a link named .git or .vscode) that your own git or editor could run, or a launch found such metadata and could not protect it. Further runs are blocked until you have looked at it.",
-        "Run `ww sandbox review` to list it, inspect or delete the objects, then `ww sandbox review --accept <path>` for each one you keep (accepting protects it, or names what is still in the way).", WIN_DOC),
+        "Run `ww sandbox review` to list it, inspect or delete the objects, then `ww sandbox review --accept-id <id>` for each one you keep (the id the listing shows; accepting protects it, or names what is still in the way).", WIN_DOC),
     g!(["attach_baseline_large"], C::SetupRequired, "Too many repository-like objects to record",
         "Before a run in an attached folder werkWorker records every repository-like object it sees (including git dependencies inside node_modules) so it can tell afterwards what the run created. This folder has more than fit the record.",
         "Remove the repository-like folders you do not need (for example git dependencies in node_modules), or detach the folder with `ww sandbox detach <folder>`.", WIN_DOC),
     g!(["review_not_found"], C::InvalidInput, "Nothing to review there",
-        "The path is not one of the unreviewed findings of an attached folder.",
-        "Run `ww sandbox review` and pass one of the listed paths to --accept.", WIN_DOC),
+        "The path or id is not one of the unreviewed findings of an attached folder.",
+        "Run `ww sandbox review` and pass the id of one of the listed findings to `--accept-id`, or a listed path to `--accept`.", WIN_DOC),
     g!(["review_unresolved"], C::SetupRequired, "Finding cannot be accepted yet",
         "Accepting retries the protection the launch check applies, and something is still in the way: a link, an object owned by another account, a folder that still looks like a git repository, or a commondir that leads somewhere unchecked. The next run would only be refused again, so the finding was kept.",
-        "Read the message: it names what is in the way and what to do. Objects owned by the sandbox account, or whose owner cannot be read, count as written by the sandbox: delete them, never take ownership of them (your git would then run what they contain). Objects you own but cannot change: delete them, or give yourself back the right to change their permissions. Objects of Administrators, SYSTEM or another account: delete them; only if you made it yourself (for example from an elevated prompt), take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed. Then run `ww sandbox review --accept <path>` again.", WIN_DOC),
+        "Read the message: it names what is in the way and what to do. On Windows, objects owned by the sandbox account, or whose owner cannot be read, count as written by the sandbox: delete them; if deleting is refused, move them (or the folder that holds them) out of the project folder to a folder of yours on the same drive with `move \"<path>\" \"<that folder>\"`, which needs no ownership. Never take ownership of them or of anything inside them (links inside them can point anywhere else), and never use their content. Objects you own but cannot change: delete them, or give yourself back the right to change their permissions. Objects of Administrators, SYSTEM or another account: delete them; only if you made it yourself (for example from an elevated prompt), take ownership with `takeown /f \"<path>\" /r /d y`, in an elevated prompt if needed. Then run `ww sandbox review --accept-id <id>` again. On macOS and Linux the finding comes back at the next launch while its cause is there: a link named like metadata (delete the link), a multi-link file (delete the other name), or a `.git` file or `commondir` that cannot be followed (fix or delete it); the message says which.", WIN_DOC),
     g!(["review_ambiguous"], C::InvalidInput, "Several findings match that path",
-        "The path matches more than one unreviewed finding as `ww sandbox review` printed it: their names differ only in invisible characters shown as `?`. Nothing was accepted.",
-        "Delete the objects you do not want (they are sandbox-chosen names), or pass the path with its exact characters.", WIN_DOC),
+        "The path matches more than one unreviewed finding as `ww sandbox review` printed it (on Windows their names differ only in invisible characters shown as `?`; on macOS and Linux the same path is listed for two folders that were at one place). Nothing was accepted.",
+        "On every platform pass one of the ids the listing prints: `ww sandbox review --accept-id <id>`. The sandbox chose these names, so never paste a listed path into a command line.", WIN_DOC),
     g!(["project_untrusted"], C::Workspace, "Project settings not trusted",
         "The .werkworker folder of this project (its API key and endpoint settings) is a link, owned by neither you, Administrators nor SYSTEM, or - in an attached folder - not protected against the sandbox, so it could have been written by a sandboxed program. It was not read.",
-        "Read the message: it names the file or folder and its owner. Owned by the sandbox account: the sandbox wrote it, delete it and set up the project settings again (never take ownership of it, its settings could send your API key elsewhere). Owned by another account: if you did not create it yourself, delete it; only if you made it from another account of yours, give it back to this account (the message shows how). In an attached folder without the protection, detach and attach the project folder again.", WIN_DOC),
+        "Read the message: it names the file or folder and its owner. Owned by the sandbox account: the sandbox wrote it, delete it and set up the project settings again; on Windows, if deleting is refused, move it (or the folder that holds it) out of the project folder to a folder of yours on the same drive with `move \"<path>\" \"<that folder>\"` (never take ownership of it or of anything inside it, and never use its content: its settings could send your API key elsewhere). Owned by another account: if you did not create it yourself, delete it; only if you made it from another account of yours, give it back to this account (the message shows how). In an attached folder without the protection, detach and attach the project folder again. On Linux and macOS the settings are refused while the sandbox review store holds an open finding, an interrupted run or a live writable run for this folder: run `ww sandbox review`, look at what it lists, accept what you keep, and read the settings again once no other werkWorker process runs a sandboxed command there.", WIN_DOC),
     g!(["attach_run_unchecked"], C::SetupRequired, "Last sandbox run not checked yet",
         "The check that runs after every sandbox run in attached folders has not run for the last run (it may have been stopped). A folder attached now would not be covered by that check.",
         "Start any sandbox run once (its first step finishes that check; review what it finds with `ww sandbox review`), reconnect an attached folder that is missing, or detach it with `ww sandbox detach <folder>`; then attach the folder.", WIN_DOC),
+    g!(["sandbox_workspace_holds_ww_state"], C::SetupRequired, "Workspace contains werkWorker's own data",
+        "The folder you use as workspace contains werkWorker's own settings, data, state or session store (for example a home directory used as workspace), or the workspace itself lies inside such a folder (`.werkworker` or werkWorker's own settings, data or state folders). A command could read or change them, so no sandboxed command was started. File tools refuse a workspace that lies inside such a folder and still work where the workspace only contains it.",
+        "Use the project folder as workspace instead of a folder that holds werkWorker's settings and data or lies inside them, or move the store (`--store`) out of the workspace.", SEC),
+    g!(["sandbox_scan_limit"], C::SetupRequired, "Workspace too large to verify",
+        "Before every sandboxed command werkWorker walks the workspace to find the repository metadata, tool configuration and secret files it must protect. This workspace has more than 1,000,000 entries, more than 4,000 protected objects, or folders nested more than 128 levels deep, and an unchecked workspace is not used. Build output (`target`, `node_modules`) and copies of repositories are the usual cause.",
+        "Delete what you do not need, or use a smaller project folder as workspace. Create projects without version control inside the workspace (`cargo new --vcs none`), or clone or run `git init` on the host outside the sandbox. `HUSKY=0` is set by werkWorker for commands.", SEC),
+    g!(["sandbox_scan_unsafe"], C::SetupRequired, "Workspace cannot be verified completely",
+        "The check before a sandboxed command found something it cannot judge safely, so no command was started: another file system below the workspace (a mount point or subvolume), a folder you may search but not list, a folder you own but cannot search, a protected path that is not valid UTF-8 or holds control characters, a folder that changed while it was checked, or a workspace that itself lies inside a protected folder (`.git`, `.github`, `.cargo`, `.vscode`, `.idea`, `.husky`, `.devcontainer`). The message names it.",
+        "Move or rename the named path, fix its permissions (`chmod u+x` on a folder you own, or remove it), open the project folder instead of a protected folder inside it, or leave the mounted folder out of the workspace (use a project folder on one file system); then run the command again.", SEC),
+    g!(["sandbox_review_required"], C::SetupRequired, "Sandbox-made changes need review",
+        "The check after a sandboxed command (the post-run check) found something the sandbox changed or created that your own git or editor could run (repository or editor configuration, a replaced or removed protected file or folder, a link named like such a file), or a check could not be completed. Further sandboxed commands in this workspace are blocked until you have looked at it.",
+        "Run `ww sandbox review` to list the findings, inspect or delete the objects, then `ww sandbox review --accept <path>` for each one you keep.", SEC),
+    g!(["sandbox_review_store_unusable"], C::SetupRequired, "Sandbox review store cannot be used",
+        "The folder where werkWorker keeps the findings of the post-run check (`werk-worker/sandbox-review` in the state directory), or one of its files, cannot be used: it belongs to another user, is a link, cannot be locked (or stays locked by another werkWorker process), or cannot be written. No sandboxed command was started. The message names the path and the reason.",
+        "Fix the owner and permissions of the named path (it must belong to you and must not be a link), stop the other werkWorker process that holds the lock, or move the state directory to a local file system; then run the command again.", SEC),
     g!(["invocation_lock_unusable"], C::SetupRequired, "Sandbox lock cannot be used",
         "The invocation lock of the sandbox (invocation.lock in its provisioning folder) cannot be opened or is not an ordinary file, so werkWorker cannot tell whether a sandbox run is active. Nothing was changed.",
         "Run `ww sandbox doctor` to check the provisioning. If the lock file was replaced by a folder or a link, `ww sandbox remove` still works (it does not follow the link); then run `ww sandbox setup` again. If the file only cannot be opened, fix its owner and permissions first (it must be accessible by the Windows user who ran setup).", WIN_DOC),
@@ -281,8 +357,8 @@ static CATALOG: &[Group] = &[
         "The configuration demands a sandbox guarantee this machine cannot provide.",
         "Run `ww sandbox doctor`, then relax the requirement or provision the missing feature.", WIN_DOC),
     g!(["sandbox_contract_changed"], C::SetupRequired, "Sandbox setup changed",
-        "The sandbox configuration or provisioning no longer matches what was approved.",
-        "Run `ww sandbox doctor` and approve the new configuration again.", WIN_DOC),
+        "The sandbox configuration, its provisioning or the reachable hosts (user host list, --net-allow, --net-preset, --grants) no longer match what was prepared or approved. Nothing ran.",
+        "Run the action again to see and approve the current setup; if the backend changed unexpectedly, run `ww sandbox doctor`.", WIN_DOC),
     g!(["sandbox_workspace_unprepared"], C::SetupRequired, "Workspace not prepared for the sandbox",
         "The workspace has not been prepared so the sandbox account can use it.",
         "Prepare it with `ww sandbox create-workspace` or use a workspace created that way.", WIN_DOC),
@@ -293,8 +369,8 @@ static CATALOG: &[Group] = &[
         "`cargo fetch --locked` did not finish, or its temporary folder could not be removed.",
         "Check the network, then run `ww sandbox fetch` again. The temporary copy holds only manifests and can be deleted.", WIN_DOC),
     g!(["sandbox_busy"], C::Workspace, "Sandbox is busy",
-        "A sandbox run is active, or a werkWorker session is running a sandboxed tool call (the session takes the sandbox with its first sandboxed tool call and keeps it while that call or a background process it started is running; an idle session that has made no sandboxed call does not hold it); another run, attaching or detaching a folder must wait for it, and removing the sandbox is refused until it is free (nothing is changed).",
-        "Wait for the run or tool call to finish (or stop it, or cancel the session's background process), then try again.", WIN_DOC),
+        "A sandboxed command that conflicts with this one is running. On Windows: a sandbox run is active, or a werkWorker session is running a sandboxed tool call (the session takes the sandbox with its first sandboxed tool call and keeps it while that call or a background process it started is running; an idle session that has made no sandboxed call does not hold it); another run, attaching or detaching a folder must wait for it, and removing the sandbox is refused until it is free. On macOS and Linux: a sandboxed command is running in the same workspace (or in a workspace inside it or around it), started by another werkWorker process or by this one, or processes of an interrupted run are still alive; an exclusive command waits for every other one, and every command waits for an exclusive one; `ww uninstall` keeps the review store while one runs. Nothing is changed.",
+        "Wait for the run or tool call to finish (or stop it, or cancel the session's background process), then try again. On macOS and Linux `ww sandbox status` shows what still runs.", SANDBOX_DOC),
     g!(["background_process_active"], C::Workspace, "Background process still running",
         "A sandboxed process that this werkWorker session started in the background is still running, so no further sandboxed tool call is admitted until it has finished. This is not a crash; nothing needs to be repaired.",
         "Check it with `process.status`, wait for it with `process.wait` or stop it with `process.cancel`, then continue. Do not run `ww sandbox remove` for this.", WIN_DOC),
@@ -315,8 +391,8 @@ static CATALOG: &[Group] = &[
         "A previous sandboxed run is still being cleaned up.",
         "Wait a moment and retry; if it persists run `ww sandbox doctor`.", CLEAN),
     g!(["cleanup_required"], C::CleanupRequired, "Cleanup required first",
-        "A previous run left sandbox objects whose removal was not confirmed.",
-        "Run `ww sandbox status` first: if it says a sandbox run is active, wait for that run (nothing is wrong). Only when it reports no active run, the receipt (incomplete-run.json) is from a crash: run `ww sandbox remove` and then `ww sandbox setup` again.", CLEAN),
+        "A previous run left sandbox objects whose removal was not confirmed, or (macOS) processes of an earlier run in this workspace are still alive after their host was lost.",
+        "Run `ww sandbox status` first: if it says a sandbox run is active, wait for that run (nothing is wrong). Only when it reports no active run, the receipt (incomplete-run.json) is from a crash: run `ww sandbox remove` and then `ww sandbox setup` again. On macOS `ww sandbox status` lists the left-over job directories and their processes, and `ww sandbox remove` ends them and deletes the directories.", CLEAN),
     g!(["cleanup_failed", "cleanup_blocked"], C::CleanupRequired, "Cleanup failed",
         "Some data could not be removed, usually because it is in use or protected.",
         "Close programs using the files and run the cleanup command again.", CLEAN),
@@ -345,7 +421,7 @@ static CATALOG: &[Group] = &[
     g!(["file_limit", "listing_limit"], C::LimitOutput, "Too many files",
         "The operation touched more files or entries than the safety limit allows.",
         "Narrow the path or pattern and retry."),
-    g!(["body_limit", "output_limit", "output_limit_exceeded", "input_limit", "network_limit", "search_page_limit"], C::LimitOutput, "Size limit reached",
+    g!(["body_limit", "output_limit", "input_limit", "network_limit", "search_page_limit"], C::LimitOutput, "Size limit reached",
         "The data was larger than the safety limit for one request or result.",
         "Ask for a smaller range or use a narrower query."),
     g!(["job_limit", "agent_limit", "agent_capacity", "queue_limit", "session_limit", "skill_limit", "browser_limit", "browser_action_limit", "browser_network_limit", "browser_step_too_large", "agents_active"], C::LimitProcess, "Concurrency or count limit reached",
@@ -371,8 +447,8 @@ static CATALOG: &[Group] = &[
         "The workspace file system lacks features werkWorker needs to isolate it safely.",
         "Move the workspace to a local NTFS, APFS or ext4 drive.", WIN_DOC),
     g!(["workspace_identity_unavailable"], C::Workspace, "Workspace identity unavailable",
-        "The workspace could not be identified reliably, so safety checks cannot be applied.",
-        "Make sure the directory exists and is readable, then retry."),
+        "This folder has no durable identity, so the features that remember a folder cannot work here: saved tool permissions (\"save access\") and session resume. This is a fixed limit of the file system, not a temporary error: it is always the case on macOS and on Linux on every file system except ext4 with file birth times (ext4 created with 256-byte inodes, the default; ext2 and ext3 mounted through the ext4 driver have none), while Windows NTFS provides a durable identity.",
+        "Retrying does not help. Work in this folder without saved permissions and session resume (permissions are asked again each session), or use a folder on a file system that provides a durable identity."),
     g!(["workspace_busy", "busy", "session_busy"], C::Workspace, "Already in use",
         "Another run or session currently owns this workspace or session.",
         "Wait for it to finish, or stop it with `ww sessions` before continuing."),
@@ -434,6 +510,12 @@ static CATALOG: &[Group] = &[
     g!(["capability_denied", "ancestor_denied", "agent_denied", "agent_scope", "delegation_disabled", "delegation_level", "reasoning_scope"], C::Approval, "Not permitted by policy",
         "The active profile or parent run does not allow this capability.",
         "Switch to a profile that allows it, or run without that tool.", SEC),
+    g!(["protected_path"], C::Approval, "Protected path",
+        "The target holds werkWorker, repository or user-configuration data that this tool may not change; `.werkworker` and werkWorker's own data may not be read either. `werk.fetch_output` and the on-disk check also refuse the paths that otherwise need a one-time approval (secret files such as `.env*`, `*.pem` and `*.key` for reading and writing; auto-run names such as `.vscode`, `.husky`, `.github/workflows`, `.idea`, `.devcontainer`, `.npmrc` and `.cargo/config.toml` for writing). The same applies to every path when the workspace itself lies inside such a folder. No profile unlocks it.",
+        "Choose another path, or use the project folder as workspace instead of a folder inside protected data. For a path that needs approval, use the file tools and answer Allow once, or change it yourself outside ww.", SEC),
+    g!(["protected_path_approval"], C::Approval, "Protected path needs approval",
+        "This path needs a fresh one-time approval every time: writing an auto-run name, or reading or writing a secret file.",
+        "Answer with Allow once or Deny.", SEC),
     g!(["approval_denied"], C::Approval, "Approval denied",
         "The request was denied, so the action did not run.",
         "Ask again and approve it if you want it to proceed."),
@@ -456,6 +538,30 @@ static CATALOG: &[Group] = &[
     g!(["images_unsupported", "image_limit", "image_request_rejected", "image_answer", "invalid_image"], C::InvalidInput, "Image problem",
         "The model or request cannot use these images.",
         "Use a model with image support, or attach fewer and smaller images."),
+    g!(["output_limit_exceeded"], C::Provider, "Output length rejected",
+        "The server refused the requested answer length because it exceeds what the model allows.",
+        "Lower the maximum output tokens in `ww setup`, or pick a model with a larger output limit."),
+    g!(["unsupported_tool_calling"], C::Provider, "Tool calling not supported",
+        "The server reports that this model cannot call tools.",
+        "Pick a model with tool calling in `ww setup`, or use a profile that needs no tools.", PROVIDER),
+    g!(["unsupported_image_input"], C::InvalidInput, "Image input not supported",
+        "The server reports that this model or backend cannot read images.",
+        "Use a model with vision support (and its projector/mmproj file), or send the task without images."),
+    g!(["unsupported_chat_options", "unsupported_api_options"], C::Provider, "Request option rejected",
+        "The server does not support one of the request options this model route was given.",
+        "Remove custom options such as temperature or stop from the provider settings in `ww setup`, then retry.", PROVIDER),
+    g!(["unknown_output"], C::InvalidInput, "Output not known to this session",
+        "The output id was not reported by a job of this session on this Werk server (with this credential). Only outputs listed by `werk.get_job` or a finished native task can be saved; ids from other sessions, subagents or servers are refused.",
+        "Run `werk.get_job` for the job again to list its outputs, then use an id from that list."),
+    g!(["output_too_large"], C::Provider, "Output too large",
+        "The output is larger than the 64 MiB download limit (or the server declared a larger size).",
+        "Fetch it another way, or ask the server for a smaller output. Nothing was written."),
+    g!(["output_incomplete"], C::Provider, "Output not completely received",
+        "The download failed, was cut short, or its length did not match what the server declared (no Content-Length, a different Content-Length, or another size than the job listed). The whole download must finish within the connection's timeout_ms (at most 600000 ms = 600 s).",
+        "Retry `werk.fetch_output`; on a slow link to a remote server raise `timeout_ms` first (at most 600 s). On a very slow link a large output cannot be fetched with this tool: 64 MiB at 100 KiB/s needs about 11 minutes. Nothing was written."),
+    g!(["output_unavailable"], C::Provider, "Output no longer available",
+        "The server no longer has this output (expired or removed), or the job does not list it.",
+        "Run the job again, or `werk.get_job` to see which outputs exist. Nothing was written."),
     g!(["reasoning_pending", "reasoning_unavailable", "invalid_reasoning_effort", "invalid_reasoning_profile", "invalid_reasoning_tier"], C::Provider, "Reasoning setting problem",
         "The requested reasoning level is not available for this model.",
         "Pick a reasoning level the model supports in `ww setup` or the TUI."),
@@ -782,6 +888,102 @@ mod tests {
         }
     }
 
+    /// The failure rule (design 3.8, D13): the network codes name a run that did not start, give a
+    /// way out that exists on every platform, and never say the run went on without network.
+    #[test]
+    fn the_network_failure_codes_describe_a_run_that_did_not_start() {
+        for code in [
+            "network_unavailable",
+            "sandbox_network_ca_missing",
+            "network_probe_failed",
+            "proxy_bind_failed",
+        ] {
+            let guide = guide(code);
+            assert!(guide.known, "{code}");
+            let text =
+                format!("{} {} {}", guide.title, guide.cause, guide.next_step).to_lowercase();
+            for stale in [
+                "started without network",
+                "without network",
+                "has no network for this run",
+            ] {
+                assert!(!text.contains(stale), "{code}: {stale}");
+            }
+            assert!(text.contains("did not start"), "{code}: {text}");
+            assert!(guide.next_step.contains("--net-off"), "{code}");
+        }
+        // This platform's cause and fix, not another one's.
+        let unavailable = guide("network_unavailable");
+        let ca = guide("sandbox_network_ca_missing");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(unavailable.cause.contains("Seatbelt"));
+            assert!(ca.cause.contains("/private/etc/ssl/cert.pem"));
+            assert!(!unavailable.next_step.contains("--network"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(unavailable.cause.contains("bubblewrap"));
+            assert!(ca.next_step.contains("ca-certificates"));
+            assert!(!unavailable.next_step.contains("--network"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(unavailable.next_step.contains("ww sandbox setup --network"));
+            assert!(ca.next_step.contains("--ca-bundle"));
+        }
+    }
+
+    #[test]
+    fn protected_path_codes_have_their_own_guides() {
+        let blocked = guide("protected_path");
+        assert_eq!(blocked.title, "Protected path");
+        assert!(blocked.cause.contains("No profile unlocks it"));
+        assert!(blocked.cause.contains("`.werkworker`"));
+        assert!(blocked.cause.contains("`werk.fetch_output`"));
+        assert!(blocked.next_step.contains("Choose another path"));
+        assert!(blocked.next_step.contains("Allow once"));
+        assert!(blocked.next_step.contains("outside ww"));
+        let asked = guide("protected_path_approval");
+        assert!(asked.cause.contains("fresh one-time approval"));
+        assert!(asked.next_step.contains("Allow once or Deny"));
+        assert_ne!(blocked.title, guide("capability_denied").title);
+    }
+
+    #[test]
+    fn the_windows_attach_refusal_has_its_own_guide_with_the_way_out() {
+        let attach = guide("attach_sandbox_object");
+        assert_ne!(attach.title, guide("attach_metadata_unsafe").title);
+        assert!(attach.cause.contains("Nothing was attached or recorded"));
+        assert!(attach.cause.contains("`ww sandbox review` lists nothing"));
+        assert!(attach.next_step.contains("`move "));
+        assert!(attach.next_step.contains("Never take ownership"));
+        assert!(
+            attach
+                .next_step
+                .contains("`ww sandbox attach <folder>` again")
+        );
+        // The guides that speak about objects the sandbox wrote give the same way out.
+        for code in [
+            "attach_metadata_unsafe",
+            "review_unresolved",
+            "project_untrusted",
+        ] {
+            let text = guide(code).next_step;
+            assert!(text.contains("`move "), "{code}: {text}");
+            assert!(
+                !text.contains("never take ownership of it)"),
+                "{code}: {text}"
+            );
+        }
+        // review_unresolved is shared with macOS and Linux: the Windows sentence says so.
+        assert!(
+            guide("review_unresolved")
+                .next_step
+                .contains("On Windows, objects owned by")
+        );
+    }
+
     #[test]
     fn catalog_docs_exist() {
         for group in CATALOG {
@@ -914,6 +1116,14 @@ Caused by: offline mode",
     }
 
     #[test]
+    fn the_busy_guide_covers_macos_and_linux_and_links_the_platform_doc() {
+        let text = render_error(&WorkerError::new("sandbox_busy", "x"));
+        assert!(text.contains("macOS") && text.contains("Linux"), "{text}");
+        assert!(text.contains("same workspace"), "{text}");
+        assert!(text.ends_with(&format!("See: {SANDBOX_DOC}")), "{text}");
+    }
+
+    #[test]
     fn cli_rendering_snapshots() {
         let error = WorkerError::new("sandbox_unavailable", "probe failed");
         assert_eq!(
@@ -930,7 +1140,15 @@ Caused by: offline mode",
         #[cfg(windows)]
         assert!(SANDBOX_NEXT.contains("On Windows `ww sandbox setup`") && SANDBOX_DOC == WIN_DOC);
         #[cfg(not(any(windows, target_os = "linux")))]
-        assert!(!SANDBOX_NEXT.contains("setup"));
+        assert!(SANDBOX_NEXT.contains("`ww sandbox setup`"));
+        assert_eq!(
+            render_error(&WorkerError::new("sandbox_setup_unsupported", "x")),
+            format!(
+                "Error [sandbox_setup_unsupported]: Guided sandbox setup not available here\n  Cause: This sandbox step is not available on this system: `ww sandbox setup`, `remove`, `status` and `review` exist on Windows, Linux and macOS; `attach`, `detach` and `fetch` exist only on Windows.\n  Next step: Use the sandbox mode that fits this system; see `ww sandbox doctor`.\n  Details: x\n  See: {WIN_DOC}"
+            )
+        );
+        let cleanup = render_error(&WorkerError::new("cleanup_required", "x"));
+        assert!(cleanup.contains("`ww sandbox status`") && cleanup.contains("`ww sandbox remove`"));
         let unknown = WorkerError::new("brand_new_code", "something odd");
         assert_eq!(
             render_error(&unknown),

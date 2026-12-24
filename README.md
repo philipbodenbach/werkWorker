@@ -2,10 +2,17 @@
 
 [Project website](https://philipbodenbach.github.io/werkWorker/) ·
 [Projektseite auf Deutsch](https://philipbodenbach.github.io/werkWorker/de/) ·
-[Tetris experiment](https://philipbodenbach.github.io/werkWorker/experiments/tetris/)
+[Tetris experiment](https://philipbodenbach.github.io/werkWorker/experiments/tetris/) ·
+[Lab: experiments and tutorials](https://philipbodenbach.de/en/lab/)
 
-werkWorker combines a local, general-purpose Rust agent engine, an adaptive
-harness and a standalone CLI/TUI in one package.
+werkWorker is a local AI agent engine for coding and automation, written in
+Rust. It combines a general-purpose agent engine, an adaptive harness and a
+standalone CLI/TUI in one package. Process tools run in native OS sandboxes
+(Bubblewrap on Linux, Seatbelt on macOS, AppContainer on Windows); file,
+process and network access follows explicit grants and approvals, and missing
+isolation fails closed. werkWorker works with
+[werk1112](https://github.com/philipbodenbach/werk1112) or with any model
+provider that offers an OpenAI-compatible API.
 The default `ww` command opens an interactive terminal in the werk top palette.
 The package is `werk-worker`, the Rust import is `werk_worker`, and the binary is
 `werk-worker`, with `ww` as its short command. Both the release installers and
@@ -21,9 +28,11 @@ package; they do not require a repository checkout at runtime.
 
 werk1112 supplies inference and model/runtime management. werkWorker owns agent
 execution, tools, permissions and sessions. Its existing `WerkProvider` connects
-to werk1112 over HTTP. Applications can embed the [Rust SDK](docs/sdk.md) through
-`werk_worker` or control a separate worker process through the
-[JSONL protocol](docs/protocol.md).
+to werk1112 over HTTP; other providers with an OpenAI-compatible API connect
+directly through `--openai-compatible-config` (see
+[third-party model providers](docs/setup.md#third-party-model-providers)).
+Applications can embed the [Rust SDK](docs/sdk.md) through `werk_worker` or
+control a separate worker process through the [JSONL protocol](docs/protocol.md).
 
 werkStation is planned as a wrapper suite that imports werkWorker and werk1112
 as its agent and inference/runtime components. The suite would bring both
@@ -91,7 +100,9 @@ runs multiprocess tools such as Cargo after explicit administrator provisioning;
 Linux has an opt-in [process-tree profile](docs/linux-process-tree.md) (a per-job
 systemd user scope with cgroup v2 limits and a read-only Rust toolchain);
 macOS has an opt-in Seatbelt single-process mode that requires explicit acceptance
-of path-based workspaces and an authenticated system task-access port exception.
+of path-based workspaces and an authenticated system task-access port exception, and an opt-in
+[process-tree profile](docs/macos-process-tree.md) (`ww sandbox setup`: a Seatbelt boundary that
+every descendant inherits, with a rustup toolchain and Xcode or the Command Line Tools; process budget per user, not per job).
 macOS currently supports fresh live sessions; restoring sessions and saving
 workspace permissions requires a durable identity that this backend cannot yet provide.
 `sandbox doctor` reports file, process and browser capabilities separately.

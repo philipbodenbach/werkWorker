@@ -1,9 +1,10 @@
 //! Host-owned supervision of a separately provisioned, unprivileged Windows tree.
 //! No provisioning, account repair, elevation or backend fallback occurs here.
+use super::redact::{RedactedCapture as Capture, proxy_token_redactor};
 use super::{
-    LiveOutput, NetworkObservation, ProcessOutput, Sandbox, Workspace, windows_git_env,
-    windows_net_probe, windows_net_run, windows_provision, windows_tree_desktop,
-    windows_tree_launcher, windows_tree_members, windows_tree_runner,
+    LiveOutput, ProcessOutput, Sandbox, Workspace, windows_git_env, windows_net_probe,
+    windows_net_run, windows_provision, windows_tree_desktop, windows_tree_launcher,
+    windows_tree_members, windows_tree_runner,
 };
 use crate::{core::*, parallel::WorkspaceLease, policy::relative_path};
 use serde_json::{Value, json};
@@ -174,8 +175,9 @@ pub(super) fn description(
         "limitations":["Dedicated per-workspace account; one active tree per provision", "Workspace-write mode only", "Existing Windows ACL grants to ordinary users remain readable; no inode-deny overlay", "Private temp persists until explicit host cleanup", "No per-file size or handle-count limit", "Native acceptance requires administrative provisioning"]
     });
     // Only with a verified proxy provisioning: with at least one approved host the network is
-    // "only approved hosts through the local proxy" (see execution_description). The count is
-    // part of the approval hash, so a changed allowlist asks again.
+    // "only approved hosts through the local proxy" (see execution_description). The digest of
+    // the exact host set (`hosts_digest`, added in `execution_description`) is part of the
+    // approval hash, so any change of the allowlist asks again.
     if let windows_provision::NetworkAccess::Proxy { ports, .. } = &p.network {
         description["network_proxy"] = json!({
             "ports": format!("{}-{}", ports.start, ports.end),
@@ -407,42 +409,39 @@ impl Pipe {
             {
                 return Err(failure("Read runner output"));
             }
-            capture.append(&bytes[..read as usize]);
-            if let Some(live) = live {
-                let mut log = if stderr {
-                    live.stderr.blocking_lock()
-                } else {
-                    live.stdout.blocking_lock()
-                };
-                log.total = log.total.saturating_add(read as usize);
-                log.bytes.extend_from_slice(&bytes[..read as usize]);
-                let excess = log.bytes.len().saturating_sub(65536);
-                if excess != 0 {
-                    log.bytes.drain(..excess);
-                }
-            }
+            // The replacement of the run's secrets comes first: the capture's size limit and
+            // the live ring buffer would otherwise cut a token into pieces nobody recognises.
+            let shown = capture.append(&bytes[..read as usize]);
+            append_live(live, stderr, &shown);
         }
         Ok(())
     }
 }
-struct Capture {
-    bytes: Vec<u8>,
-    limit: usize,
-    truncated: bool,
+
+/// Adds output that has been redacted already to the live ring buffer of one stream.
+fn append_live(live: &Option<Arc<LiveOutput>>, stderr: bool, data: &[u8]) {
+    let Some(live) = live else { return };
+    if data.is_empty() {
+        return;
+    }
+    let mut log = if stderr {
+        live.stderr.blocking_lock()
+    } else {
+        live.stdout.blocking_lock()
+    };
+    log.total = log.total.saturating_add(data.len());
+    log.bytes.extend_from_slice(data);
+    let excess = log.bytes.len().saturating_sub(65536);
+    if excess != 0 {
+        log.bytes.drain(..excess);
+    }
 }
-impl Capture {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-            truncated: false,
-        }
-    }
-    fn append(&mut self, bytes: &[u8]) {
-        let keep = bytes.len().min(self.limit.saturating_sub(self.bytes.len()));
-        self.bytes.extend_from_slice(&bytes[..keep]);
-        self.truncated |= keep < bytes.len();
-    }
+
+/// Ends one stream after its last read: what the redactor still withheld (a possible start of
+/// the proxy token) goes to the capture and the live output, then the bytes may be used.
+fn finish_stream(capture: &mut Capture, live: &Option<Arc<LiveOutput>>, stderr: bool) {
+    let rest = capture.finish();
+    append_live(live, stderr, &rest);
 }
 
 fn payload_exit(process: HANDLE) -> Result<i32> {
@@ -966,6 +965,7 @@ fn supervise(
     lease: Option<Arc<WorkspaceLease>>,
     completion: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<ProcessOutput>>>>>,
     net_env: BTreeMap<String, String>,
+    proxy_token: Option<String>,
 ) -> Result<ProcessOutput> {
     validate(&sandbox, writable)?;
     relative_path(&cwd)?;
@@ -1433,8 +1433,15 @@ fn supervise(
     // Kept alive in tree.auxiliary throughout supervision and cleanup.
     let mut resumed_payload = None;
     let mut input_offset = 0;
-    let mut out = Capture::new(sandbox.limits.output_bytes);
-    let mut err = Capture::new(sandbox.limits.output_bytes);
+    // One redactor per stream for the whole run: a token cut by a read boundary is still found.
+    let mut out = Capture::with_redactor(
+        sandbox.limits.output_bytes,
+        proxy_token_redactor(proxy_token.as_deref()),
+    );
+    let mut err = Capture::with_redactor(
+        sandbox.limits.output_bytes,
+        proxy_token_redactor(proxy_token.as_deref()),
+    );
     let result = (|| -> Result<i32> {
         loop {
             if let Some(reason) = tree.members.failure() {
@@ -1703,6 +1710,10 @@ fn supervise(
     if stderr.connected {
         stderr.drain_until_empty(&mut err, &live, true)?;
     }
+    // The pipes are empty for good: flush what the redactors still withheld, before the output
+    // is assembled below.
+    finish_stream(&mut out, &live, false);
+    finish_stream(&mut err, &live, true);
     let exit_code = result?;
     if stage < 2 && !timed_out && !cancelled {
         // Before the authenticated payload handoff only the trusted runner can write stderr.
@@ -1775,12 +1786,22 @@ impl windows_net_run::ProbeRunner for TreeProbe {
             None,
             Some(self.lease.clone()),
             BTreeMap::new(),
+            // The probe's output is the report; its proxy token never reaches the payload.
+            None,
             // The probe's own proxy holds the range; the supervisor thread keeps it alive.
             Some(keep),
             false,
         )
         .await?;
-        if output.exit_code != Some(0) || output.timed_out || output.cancelled {
+        if output.cancelled {
+            // A cancel of the parent (or of the probe) ends the run as `cancelled`: it is no
+            // verdict about the fence and is never cached (plan I-1).
+            return Err(WorkerError::new(
+                "cancelled",
+                "Process was cancelled during the network check",
+            ));
+        }
+        if output.exit_code != Some(0) || output.timed_out {
             return Err(WorkerError::new(
                 "network_probe_failed",
                 format!("The probe ended with {:?}", output.exit_code),
@@ -1816,6 +1837,7 @@ pub(super) async fn run(
             stdin,
             lease,
             BTreeMap::new(),
+            None,
             // No proxy: the range is held by a deny-all holder (when provisioned).
             None,
             true,
@@ -1829,29 +1851,25 @@ pub(super) async fn run(
     });
     sandbox.admit_windows_workspace(workspace, &lease)?;
     let provision = lease.windows_tree.lock().unwrap().as_ref().cloned();
-    let plan = match provision {
-        Some(p) => {
-            let probe = TreeProbe {
-                sandbox: sandbox.clone(),
-                workspace: workspace.clone(),
-                lease: lease.clone(),
-                cancel: cancel.clone(),
-            };
-            windows_net_run::prepare(
-                &p.network,
-                &p.manifest_digest,
-                &sandbox.native.net_allowlist,
-                &p.workspace,
-                &probe,
-                windows_net_run::global_cache(),
-            )
-            .await
-        }
-        None => windows_net_run::Plan::Off(None),
+    let probe = TreeProbe {
+        sandbox: sandbox.clone(),
+        workspace: workspace.clone(),
+        lease: lease.clone(),
+        cancel: cancel.clone(),
     };
-    let (net_env, run, unavailable) = match plan {
-        windows_net_run::Plan::On(run) => (run.env.clone(), Some(run), None),
-        windows_net_run::Plan::Off(error) => (BTreeMap::new(), None, error),
+    // Every decision lives in `prepare_provision` (unit-tested for each class): approved hosts
+    // that cannot be served fail the run here, before the payload and before the range is held
+    // (design 3.8, D13). This shell only propagates the error.
+    let plan = windows_net_run::prepare_provision(
+        provision.as_deref(),
+        &sandbox.native.net_allowlist,
+        &probe,
+        windows_net_run::global_cache(),
+    )
+    .await?;
+    let (net_env, run) = match plan {
+        windows_net_run::Plan::On(run) => (run.env.clone(), Some(run)),
+        windows_net_run::Plan::Off => (BTreeMap::new(), None),
     };
     let result = run_supervised(
         sandbox,
@@ -1864,6 +1882,8 @@ pub(super) async fn run(
         stdin,
         Some(lease),
         net_env,
+        // The proxy token is redacted from the output of the run (both streams).
+        run.as_ref().map(|r| r.token().to_owned()),
         // The supervisor thread keeps the proxy alive for the life of the Job.
         run.as_ref().map(|r| r.keepalive()),
         // With a running proxy it holds the range itself; otherwise a deny-all holder does.
@@ -1873,15 +1893,7 @@ pub(super) async fn run(
     // The proxy stops here, whatever the run's outcome was, except when the Job's end is
     // unconfirmed: payload processes may still be alive, so it keeps holding the range.
     let released = !matches!(&result, Err(e) if e.code == "cleanup_failed");
-    let observed = match (run, unavailable) {
-        (Some(run), _) => Some(run.finish(released)),
-        (None, Some(error)) => Some(NetworkObservation {
-            hosts_approved: sandbox.native.net_allowlist.len() as u64,
-            unavailable: Some(error.message),
-            ..Default::default()
-        }),
-        (None, None) => None,
-    };
+    let observed = run.map(|run| run.finish(released));
     result.map(|mut output| {
         output.network = observed;
         output
@@ -1906,6 +1918,7 @@ async fn run_supervised(
     stdin: Option<&str>,
     lease: Option<Arc<WorkspaceLease>>,
     net_env: BTreeMap<String, String>,
+    proxy_token: Option<String>,
     proxy_keep: Option<windows_net_run::RunKeep>,
     hold_range: bool,
 ) -> Result<ProcessOutput> {
@@ -1931,7 +1944,7 @@ async fn run_supervised(
                     .as_ref()
                     .map(|n| (n.ports.start, n.ports.end))
             });
-        windows_net_run::secure_range(&windows_net_run::Plan::Off(None), ports).await?
+        windows_net_run::secure_range(&windows_net_run::Plan::Off, ports).await?
     } else {
         None
     };
@@ -1969,6 +1982,7 @@ async fn run_supervised(
                 lease,
                 completion.clone(),
                 net_env,
+                proxy_token,
             );
             // The Job has ended (or its end is unconfirmed: then the range stays held).
             if matches!(&result, Err(e) if e.code == "cleanup_failed") {
@@ -2108,6 +2122,68 @@ impl Sandbox {
     }
 }
 
+/// The failure rule for a run with approved hosts, from the lease after the admission: the
+/// provisioning state it recorded (Off, `Unavailable { code, .. }`, Proxy). Without a lease, or
+/// before the admission recorded a provisioning, it passes and the backend decides at launch
+/// (`windows_net_run::prepare_provision`), which stays the authority (D7-12).
+pub(super) fn network_readiness(lease: Option<&WorkspaceLease>) -> Result<()> {
+    let Some(lease) = lease else {
+        return Ok(());
+    };
+    let guard = lease.windows_tree.lock().unwrap();
+    match guard.as_ref() {
+        Some(p) => windows_net_run::access_ready(&p.network),
+        None => Ok(()),
+    }
+}
+
+/// Whether the configured Windows tree was provisioned with the network option, read from its
+/// manifest the way `ww sandbox net allow --global` does (no admission, no verification, no
+/// lease). A manifest that cannot be read passes: the sandbox itself is reported as broken
+/// elsewhere, and the launch decides.
+pub(super) fn network_support(sandbox: &Sandbox) -> Result<()> {
+    let Some(config) = sandbox.native.windows_process_tree.as_ref() else {
+        return Ok(());
+    };
+    let provisioned = std::fs::read(&config.provisioning)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map(|manifest| manifest.get("network_proxy").is_some_and(Value::is_object));
+    match provisioned {
+        Some(false) => windows_net_run::access_ready(&windows_provision::NetworkAccess::Off),
+        _ => Ok(()),
+    }
+}
+
+/// What the doctor reports for `capabilities.network_proxy`: the provisioning's network state
+/// after the launch verification, and a failed fence verdict that this process cached for the
+/// manifest (which stays until `ww` restarts).
+///
+/// The error is the fixed text of the failure rule (it can reach the model). The second value is
+/// the stored cause of an `Unavailable` provisioning, **for the local doctor report only**
+/// (`capabilities.network_proxy.cause`); it is never part of an error.
+pub(super) async fn network_state(sandbox: &Sandbox) -> (Result<()>, Option<String>) {
+    let p = match provisioning_for_network(sandbox).await {
+        Ok(p) => p,
+        Err(error) => return (Err(error), None),
+    };
+    let cause = windows_net_run::access_cause(&p.network);
+    let state = windows_net_run::access_ready(&p.network).and_then(|()| {
+        windows_net_run::cached_verdict(&p.manifest_digest, windows_net_run::global_cache())
+    });
+    (state, cause)
+}
+
+async fn provisioning_for_network(sandbox: &Sandbox) -> Result<windows_provision::Provisioning> {
+    let config = sandbox.native.windows_process_tree.as_ref().unwrap();
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&config.provisioning)?)?;
+    let path = manifest["workspace"]
+        .as_str()
+        .ok_or_else(|| WorkerError::new("sandbox_unavailable", "Missing provisioned workspace"))?;
+    let workspace = Workspace::open(path).await?;
+    windows_provision::load(&config.provisioning, &workspace.path)
+}
+
 pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {
     let config = sandbox.native.windows_process_tree.as_ref().unwrap();
     let metadata = std::fs::metadata(&config.provisioning)?;
@@ -2145,6 +2221,7 @@ pub(super) async fn doctor(sandbox: &Sandbox) -> Result<Value> {
         None,
         None,
         BTreeMap::new(),
+        None,
         None,
         true,
     )
@@ -2413,6 +2490,59 @@ mod exit_tests {
         assert_eq!(
             confirmed_payload_exit(child.as_raw_handle(), 37).unwrap(),
             37
+        );
+    }
+
+    /// A real private pipe: a proxy token that straddles two reads (and one more drain after
+    /// the writer is gone) is replaced in the capture and in the live output, with the
+    /// redactor kept across the calls. The chunk logic itself is tested everywhere in
+    /// `runtime::redact`; this test runs `drain_chunks` and `finish_stream` for real.
+    #[test]
+    fn a_proxy_token_split_across_drain_calls_of_a_pipe_is_redacted() {
+        use std::io::Write;
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sid = windows_provision::current_sid().unwrap();
+        let name = format!(r"\\.\pipe\werk-redact-test-{}", uuid::Uuid::new_v4());
+        let mut pipe = Pipe::create(&name, true, &sid, &sid).unwrap();
+        let mut client = std::fs::OpenOptions::new().write(true).open(&name).unwrap();
+        let mut connected = false;
+        for _ in 0..200 {
+            if pipe.connect(std::process::id()).unwrap() {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(connected, "the test's own client connects");
+        let live = Some(Arc::new(LiveOutput::default()));
+        let mut capture = Capture::with_redactor(1 << 16, proxy_token_redactor(Some(TOKEN)));
+        let (first, second) = TOKEN.split_at(23);
+        client
+            .write_all(format!("before {first}").as_bytes())
+            .unwrap();
+        pipe.drain(&mut capture, &live, false).unwrap();
+        assert_eq!(
+            capture.bytes, b"before ",
+            "a possible token start is withheld"
+        );
+        client
+            .write_all(format!("{second} after").as_bytes())
+            .unwrap();
+        pipe.drain(&mut capture, &live, false).unwrap();
+        drop(client);
+        pipe.drain_until_empty(&mut capture, &live, false).unwrap();
+        finish_stream(&mut capture, &live, false);
+        assert_eq!(capture.bytes, b"before <redacted> after");
+        let log = live.as_ref().unwrap().stdout.blocking_lock();
+        assert_eq!(log.bytes, b"before <redacted> after");
+        assert_eq!(log.total, b"before <redacted> after".len());
+        assert!(
+            live.as_ref()
+                .unwrap()
+                .stderr
+                .blocking_lock()
+                .bytes
+                .is_empty()
         );
     }
 }

@@ -107,7 +107,11 @@ async fn repeated_tests_after_workspace_changes_are_allowed_but_no_progress_is_b
         }
         turns.extend([check(), ScriptedTurn::text("Verified.")]);
         let provider = Arc::new(ScriptedProvider::new(turns));
-        let engine = WorkerEngine::builder(provider).build().await.unwrap();
+        let engine = WorkerEngine::builder(provider)
+            .sandbox(workspace.sandbox())
+            .build()
+            .await
+            .unwrap();
         let mut agent = profile();
         agent
             .tools
@@ -212,7 +216,11 @@ async fn workspace_aliases_support_long_edit_validate_repair_cycles() {
     }
     turns.push(ScriptedTurn::text("Verified after repair."));
     let provider = Arc::new(ScriptedProvider::new(turns));
-    let engine = WorkerEngine::builder(provider).build().await.unwrap();
+    let engine = WorkerEngine::builder(provider)
+        .sandbox(workspace.sandbox())
+        .build()
+        .await
+        .unwrap();
     let names = [
         "files.write",
         "files.edit",

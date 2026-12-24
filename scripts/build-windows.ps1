@@ -43,9 +43,18 @@ if ($env:CARGO_TARGET_DIR) {
     }
 }
 $Build = Join-Path $BuildRoot 'x86_64-pc-windows-msvc/release'
+# A release binary must not carry the test seam of feature test-support (design D-H10 b). The
+# bytes are searched as ASCII, so the check does not depend on the PowerShell text encoding.
+function Assert-NoTestSeam([string]$Path) {
+    $Text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Path))
+    if ($Text.Contains('WW_TEST_TREE_TEMP_DIR')) {
+        throw "$Path contains the test seam WW_TEST_TREE_TEMP_DIR; build without feature test-support."
+    }
+}
 foreach ($Binary in @('werk-worker.exe', 'ww.exe')) {
     $BinaryPath = Join-Path $Build $Binary
     if (-not (Test-Path $BinaryPath -PathType Leaf)) { throw "Expected executable not found: $BinaryPath" }
+    Assert-NoTestSeam $BinaryPath
     & $BinaryPath --version
     if ($LASTEXITCODE -ne 0) { throw "Binary smoke failed: $Binary" }
 }
@@ -55,6 +64,7 @@ foreach ($Helper in @(
 )) {
     $BinaryPath = Join-Path $Build $Helper.Name
     if (-not (Test-Path $BinaryPath -PathType Leaf)) { throw "Expected helper not found: $BinaryPath" }
+    Assert-NoTestSeam $BinaryPath
     # An inert invocation must load and refuse. This performs no provisioning,
     # works with elevated/non-elevated build users and never requests UAC.
     $Probe = New-Object System.Diagnostics.Process

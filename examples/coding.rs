@@ -2,7 +2,13 @@
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use werk_worker::{policy::*, profiles::AgentProfile, providers::*, runtime::Sandbox, *};
+use werk_worker::{
+    policy::*,
+    profiles::AgentProfile,
+    providers::*,
+    runtime::{NativeSandboxConfig, Sandbox},
+    *,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -63,10 +69,17 @@ async fn main() -> Result<()> {
             "Changed subtraction to addition; the sandbox test reports two passing checks.",
         ),
     ]));
+    // The review guard of the launch keeps its store in a folder of its own, not in the state
+    // home of the user (design 15.5).
+    let review_store = tempfile::tempdir()?;
     let sandbox = Sandbox {
         bubblewrap: std::env::var_os("WERK_WORKER_BWRAP")
             .map(Into::into)
             .unwrap_or_else(|| "/usr/bin/bwrap".into()),
+        native: NativeSandboxConfig {
+            review_store: Some(review_store.path().join("store")),
+            ..Default::default()
+        },
         ..Default::default()
     };
     sandbox.require_process_backend().await?;

@@ -162,6 +162,8 @@ impl Tool for BrowserTool {
 
     async fn prepare(&self, mut args: Value, ctx: &ToolContext) -> Result<Value> {
         if self.name == "browser.open" {
+            // First check (design D12): opening starts the sandboxed browser broker.
+            ctx.sandbox.refuse_unusable_network_hosts()?;
             let existing = {
                 let sessions = self.sessions.sessions.lock().await;
                 sessions.get(&ctx.session_id).map(|s| {
@@ -324,13 +326,8 @@ impl Tool for BrowserTool {
                 "Browser action cancelled before dispatch",
             ));
         }
-        if let Some(path) = args["workspace_path"].as_str()
-            && json!(hash(ctx.workspace.read(path, 4 * 1024 * 1024).await?)) != args["entry_sha256"]
-        {
-            return Err(error(
-                "write_conflict",
-                "Workspace browser entry changed since preparation; open the current file again",
-            ));
+        if let Some(path) = args["workspace_path"].as_str() {
+            check_workspace_entry(&ctx.workspace, path, &args["entry_sha256"]).await?;
         }
         let settings: crate::browser_policy::BrowserSettings = args
             .get("_browser_settings")
@@ -376,6 +373,9 @@ impl Tool for BrowserTool {
         let mut session = {
             let mut sessions = self.sessions.sessions.lock().await;
             if self.name == "browser.open" && args["reuse_browser_id"].is_null() {
+                // Design D12: starting the browser is refused while the user host list is
+                // unusable, on every platform, with the code `browser.check` gives.
+                ctx.sandbox.refuse_unusable_network_hosts()?;
                 if sessions.contains_key(&ctx.session_id) {
                     return Err(error(
                         "browser_changed",
@@ -1356,6 +1356,23 @@ async fn broker(
     Ok(json!({"status":status,"headers":headers,"body":STANDARD.encode(body)}))
 }
 
+/// The workspace page of a browser session still has the hash it had at preparation. A
+/// protected file is refused, never hashed (D-impl-151).
+async fn check_workspace_entry(
+    workspace: &crate::runtime::Workspace,
+    path: &str,
+    expected: &Value,
+) -> Result<()> {
+    let bytes = crate::protected_paths::read_unprotected(workspace, path, 4 * 1024 * 1024).await?;
+    if &json!(hash(bytes)) != expected {
+        return Err(error(
+            "write_conflict",
+            "Workspace browser entry changed since preparation; open the current file again",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod host_panel_tests {
     use super::*;
@@ -1479,7 +1496,7 @@ mod host_panel_tests {
             artifacts: None,
             artifact_refs: vec![],
             skills: Default::default(),
-            native_jobs: vec![],
+            native_receipts: vec![],
         };
         let sessions = Arc::new(BrowserSessions::default());
         // An executing action owns the process outside the session map. The
@@ -1521,5 +1538,104 @@ mod host_panel_tests {
             .unwrap_err();
             assert_eq!(result.code, "browser_control_denied");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod protected_entry_tests {
+    use super::*;
+    use crate::protected_paths::read_fixture::*;
+
+    #[tokio::test]
+    async fn the_session_entry_check_refuses_protected_names_and_compares_free_ones() {
+        let (_dir, workspace) = workspace().await;
+        let current = json!(hash(b"<p>hi</p>"));
+        for path in PROTECTED {
+            let error = check_workspace_entry(&workspace, path, &current)
+                .await
+                .unwrap_err();
+            assert_refused(&error, path);
+        }
+        check_workspace_entry(&workspace, "page.html", &current)
+            .await
+            .unwrap();
+        let error = check_workspace_entry(&workspace, "page.html", &json!("0"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "write_conflict");
+        check_workspace_entry(
+            &workspace,
+            ".git/HEAD",
+            &json!(hash(b"ref: refs/heads/main\n")),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod net_hosts_refusal_tests {
+    use super::*;
+    use crate::runtime::{JobManager, Sandbox, Workspace};
+    use tokio_util::sync::CancellationToken;
+
+    async fn context(dir: &std::path::Path, code: Option<&str>) -> ToolContext {
+        let mut sandbox = Sandbox::default();
+        sandbox.native.net_setup_error =
+            code.map(|code| WorkerError::new(code, "full reason at /home/someone/.config/x"));
+        ToolContext {
+            workspace: Workspace::open(dir).await.unwrap(),
+            workspace_lease: None,
+            session_id: "s".into(),
+            run_id: "r".into(),
+            invocation_id: "i".into(),
+            writable: false,
+            cancel: CancellationToken::new(),
+            sandbox,
+            jobs: Arc::new(JobManager::default()),
+            artifacts: None,
+            artifact_refs: vec![],
+            skills: Default::default(),
+            native_receipts: vec![],
+        }
+    }
+
+    fn tool() -> BrowserTool {
+        BrowserTool {
+            name: "browser.open".into(),
+            sessions: Arc::default(),
+        }
+    }
+
+    /// Design D12: the open action starts the browser broker, a sandboxed process, so it is
+    /// refused with the list's code like every other sandboxed start, on every platform and
+    /// before anything else (here: also before the platform's own "unavailable" answer).
+    #[tokio::test]
+    async fn opening_a_browser_is_refused_while_the_hosts_list_is_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+        for code in ["network_hosts_untrusted", "network_hosts_invalid"] {
+            let ctx = context(dir.path(), Some(code)).await;
+            let error = tool()
+                .prepare(json!({"url":"https://example.com"}), &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(
+                !error.message.contains("/home/someone"),
+                "{}",
+                error.message
+            );
+            let error = tool().execute(json!({}), &ctx).await.unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(
+                !error.message.contains("/home/someone"),
+                "{}",
+                error.message
+            );
+        }
+        // Control: a usable list does not give that code.
+        let ctx = context(dir.path(), None).await;
+        let error = tool().execute(json!({}), &ctx).await.unwrap_err();
+        assert!(!error.code.starts_with("network_hosts_"), "{}", error.code);
     }
 }

@@ -24,9 +24,10 @@ class InstallTests(unittest.TestCase):
         mockbin = self.root / 'mock'; mockbin.mkdir()
         uname = mockbin / 'uname'; uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n'); uname.chmod(0o755)
         self.env['PATH'] = str(mockbin) + os.pathsep + os.environ['PATH']
-    def archive_files(self, extra=None, symlink=False):
+    def archive_files(self, extra=None, symlink=False, helper=False):
         with tarfile.open(self.archive, 'w:gz') as tar:
-            for name in ['werk-worker','ww','README.md','LICENSE','NOTICE'] + ([extra] if extra else []):
+            names = ['werk-worker','ww'] + (['ww-macos-tree-supervisor'] if helper else [])
+            for name in names + ['README.md','LICENSE','NOTICE'] + ([extra] if extra else []):
                 info = tarfile.TarInfo(name)
                 data = b'#!/bin/sh\necho fixture\n'; info.size = len(data); info.mode=0o755
                 if symlink and name == 'ww':
@@ -67,13 +68,29 @@ class InstallTests(unittest.TestCase):
     def test_macos_apple_silicon_uses_its_archive(self):
         self.archive = self.root/'werkWorker-v0.1.0-macos-aarch64.tar.gz'
         self.env['WERK_WORKER_ARCHIVE'] = str(self.archive)
-        self.archive_files()
+        self.archive_files(helper=True)
         (self.root/'mock'/'uname').write_text(
             '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo arm64;; esac\n')
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(self.archive.name, result.stdout)
         self.assertTrue((self.root/'bin'/'ww').exists())
+        helper = self.root/'bin'/'ww-macos-tree-supervisor'
+        self.assertEqual(helper.stat().st_mode & 0o7777, 0o755)
+    def test_macos_archive_without_the_helper_or_linux_with_it_is_refused(self):
+        (self.root/'mock'/'uname').write_text(
+            '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo arm64;; esac\n')
+        self.archive = self.root/'werkWorker-v0.1.0-macos-aarch64.tar.gz'
+        self.env['WERK_WORKER_ARCHIVE'] = str(self.archive)
+        self.archive_files()
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse((self.root/'bin').exists())
+        (self.root/'mock'/'uname').write_text('#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n')
+        self.archive = self.root/'werkWorker-v0.1.0-linux-x86_64.tar.gz'
+        self.env['WERK_WORKER_ARCHIVE'] = str(self.archive)
+        self.archive_files(helper=True)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse((self.root/'bin').exists())
     def test_linux_arm64_is_not_an_official_package_target(self):
         result = subprocess.run(
             ['bash', str(ROOT/'scripts/package-release.sh'), 'linux-aarch64'],

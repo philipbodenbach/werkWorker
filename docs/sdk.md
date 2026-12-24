@@ -49,7 +49,10 @@ The explicit `AllowForSession` decision stores a host-owned remembered grant:
 workspace-wide use of the named file tool, or exact prepared arguments for all
 other effects, bound to the tool version. Remembering `process.run` binds argv,
 stdin and the complete sandbox contract; a different command, backend, workspace
-identity, write mode or limit requires a new approval. It never covers
+identity, write mode, limit or set of approved network hosts requires a new approval
+(`hosts_digest` binds the exact host set, not its number; the approval request lists the
+hosts in the display-only `description.reachable_hosts`, see [protocol](protocol.md#approval-requests)).
+It never covers
 `process.start`. Legacy unscoped process grants are ignored. The decision is available
 only on root session requests.
 `HostPolicy.tool_permissions` supports per-tool `deny`, `ask` and `allow` rules;
@@ -61,6 +64,28 @@ when resetting its rule to `ask`, as the CLI editor does.
 sessions waiting for input/approval. Active descendants still block changes;
 workspace writability cannot change during an already prepared approval.
 SDK/headless defaults remain unchanged.
+
+### Werk native tools: `werk.fetch_output`
+
+`WerkNativeTool::discover` also returns `werk.fetch_output {output_id, path}` when `get_job` is
+allowlisted and the server advertises `api.outputs` with `read`. API changes for hosts that build
+a `ToolContext` or call the client directly: `ToolContext.native_jobs` is now
+`native_receipts: Vec<NativeRef>` (derived from `ToolResult.ww_receipt`, a host-written field
+beside `data`). `ToolResult` has the new public field `ww_receipt: Option<..>`, so a struct literal
+of `ToolResult` needs `ww_receipt: None` (a source break for SDK hosts; use `ToolResult::ok` or
+`..` where possible); `WerkClient::output(id, limit)` takes the byte limit and requires a matching
+`Content-Length`; `WerkClient::credential_ref()` names the credential. A client built with an
+opaque key has a connection-local credential name: after a restart, or under another origin or
+credential, the agent runs `werk.get_job` once more before `werk.fetch_output` (`werk.get_job`
+and `werk.cancel_job` accept any job id a result of the session named). The whole download must
+finish within the connection's `timeout_ms` (default 120 s, at most 600000 ms = 600 s): for a slow
+link to a remote server raise `timeout_ms` (up to 600 s), retrying alone does not help. On a very
+slow link a large output cannot be fetched with this tool: 64 MiB at 100 KiB/s needs about 11
+minutes. A reverse proxy in front of werk1112 must pass
+`/werk/v1/outputs/<id>` through unchanged (keep `Content-Length`, no re-chunking, no
+compression), otherwise `output_incomplete` and nothing is written. `HostPolicy::can_request` hides
+`werk.fetch_output` when `werk.get_job` is denied. See
+[security](security.md#saving-werk-job-outputs-werkfetch_output).
 
 ### Native sandbox configuration and migration
 
@@ -74,6 +99,54 @@ instead of reopening its path. `Project::save_in_workspace` similarly preserves
 the selected object while writing preferences.
 `Workspace`, `ProcessLimits`, `ProcessOutput` and job-control APIs retain their
 import paths. Library-only consumers still use `default-features = false`.
+
+### Network approvals in SDK hosts
+
+The library stays policy-neutral: a host chooses what its sessions may reach. Approved hosts reach the
+sandbox through `NativeSandboxConfig`; the CLI sets these fields the same way (see
+[Network approvals](sandbox-commands.md#network-approvals) and the design record
+[Network approvals: design](network-approvals-design.md)). All of them are `#[serde(skip)]`, so none is
+read from or written to JSON configuration.
+
+| Field | Meaning |
+|---|---|
+| `net_session_hosts: Vec<CapabilityGrant>` | `net.proxy` grants for this process only (what `--net-allow`, `--net-preset` and `--grants` fill); in memory, never stored with a session; they apply to every session the process creates or reopens |
+| `net_user_hosts_file: Option<PathBuf>` | The user host list file this process reads for every tool call; `None` (the default) means the list is not used. Use `net_proxy::user_hosts::default_path()` for the file `ww` uses |
+| `net_off: bool` | This process uses no approved host from any source (the list, the session hosts and the session policy); process state only, never stored |
+| `net_allowlist_origins` | Display only: where each effective host came from (`NetHostOrigin`: `SessionPolicy`, `ThisProcess`, `UserList`) |
+
+`net_proxy::effective_hosts_for_process(net_off, policy, session_hosts, user_file, now_ms)` is the one merge
+(`effective_hosts` and `effective_hosts_from_files` are its parts), and
+`NativeSandboxConfig::apply_effective_hosts` writes its result into the configuration; the engine does the
+same for every tool call. A `net.proxy` deny or hard-deny in the session policy empties the allowlist. An
+untrusted or invalid user list is an error of the view and refuses the sandboxed process starts of the
+session (`network_hosts_untrusted`, `network_hosts_invalid`).
+
+Behavior changes for SDK hosts:
+
+- `net.proxy` grants are never restored from storage: `open_session` drops them from a restored policy and
+  `SavedPolicy` drops them on save and load, so a host supplies network approvals again through
+  `configure` or `net_session_hosts` after each start. `net.proxy` grants an SDK caller puts in a session
+  policy stay in the stored row until the next reopen strips them.
+- `NativeSandboxConfig::net_grants_file` and the per-project grants API (`net_proxy::grants::{NetGrants,
+  file_for, is_active, load, active, write_atomic}`) are removed; per-project approvals are not read.
+- A sandbox that cannot serve approved hosts fails every process start that carries them, before the
+  program starts, with `network_unavailable` or `sandbox_network_ca_missing` (the result is `failed` with
+  `executed: false`). `Sandbox::network_support()` answers statically whether the configured sandbox can
+  serve hosts at all, and `Sandbox::network_readiness(lease)` also checks what is known at the workspace.
+  `execution_description` of such a sandbox still says `network: false` while hosts are approved, because a
+  description never reaches an approval or a launch while the hosts cannot be served. The doctor report
+  gains `capabilities.network_proxy` (`{available, error?}`; additive).
+- `NetworkObservation` no longer has the field `unavailable` and the local note `net_unavailable` is gone
+  (old stored results keep the raw note; nothing reads it): code that builds or destructures a
+  `NetworkObservation` must drop the field.
+
+The `Preset` type of `net_proxy` has the new fields `summary` and `note`, `cargo_online(&Allowlist)` is the
+one shared cargo rule, `Allowlist` gained `add_entry`, `from_policy_with_entries`, `canonical_entries` and
+`digest` (`extend_active` now returns the entries it added), and `net_proxy::user_hosts` holds the trusted
+list (`load`, `add`, `remove`, `PurgeLock`, `LockFileOutcome`).
+
+The Cargo feature `test-support` is internal and unsupported: it exposes test hooks (for the macOS tree helper and the toolchain directory validation) that weaken protections inside the process, and it may change or disappear at any time. Never enable it in an application or a release build.
 
 Doctor returns schema version 2 with separate `capabilities.files`, `process`,
 `browser_check` and `browser_control` entries, even if a process backend is
@@ -102,7 +175,8 @@ that selected only path-based workspaces must explicitly accept the new
 authenticated system task-access exception before processes can launch. The
 exception retains a readable, usable `com.apple.taskgated` send right; the
 launcher verifies it against a privileged launchd lookup and rejects unknown
-or unverifiable endpoints. macOS backend configuration version 7 invalidates
+or unverifiable endpoints. macOS backend configuration version 9 (7 added the task-access exception, 8 denies process info of other
+processes, 9 denies writes to `.werkworker`) invalidates
 earlier process approval descriptions. This mode does not support ordinary
 multiprocess builds, hostile external workspace renames or complete host IPC
 isolation. See

@@ -110,7 +110,9 @@ async fn missing_capability_stops_before_catalog_or_prompt() {
 async fn raw_json_and_unversioned_sse_are_refused_on_werk() {
     for streaming in [false, true] {
         let server = Server::raw(move |r| match r.path.as_str() {
-            "/werk/v1/models" => control(json!({"data":[{"id":"fixture-model"}]})),
+            "/werk/v1/models" => {
+                control(json!({"data":[{"id":"fixture-model","owned_by":"local"}]}))
+            }
             "/werk/v1/chat/completions" => completion(streaming),
             _ => werk(r),
         })
@@ -178,7 +180,21 @@ async fn cli_external_config_selects_only_the_requested_provider() {
     let path = dir.path().join("provider.json");
     std::fs::write(&path, serde_json::to_vec(&config(&server, false)).unwrap()).unwrap();
     let cli = env!("CARGO_BIN_EXE_ww");
-    let output = tokio::process::Command::new(cli)
+    let mut command = tokio::process::Command::new(cli);
+    // A private configuration and data root: the start reads the host file of the configuration
+    // folder, so the real one must not change the result.
+    for variable in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        command.env(variable, dir.path().join("private-home"));
+    }
+    let output = command
         .args(["--openai-compatible-config"])
         .arg(&path)
         .arg("diagnose")
@@ -218,7 +234,9 @@ async fn werk_errors_require_an_envelope_and_respect_its_retry_flag() {
         (403, false, false, "auth_error"),
     ] {
         let server = Server::raw(move |r| match r.path.as_str() {
-            "/werk/v1/models" => control(json!({"data":[{"id":"fixture-model"}]})),
+            "/werk/v1/models" => {
+                control(json!({"data":[{"id":"fixture-model","owned_by":"local"}]}))
+            }
             "/werk/v1/chat/completions" => {
                 let error = json!({"code":if status == 400 {"invalid_request"} else {"unavailable"},
                     "message":"private-test-key was rejected","retryable":retryable});
@@ -256,4 +274,40 @@ async fn werk_errors_require_an_envelope_and_respect_its_retry_flag() {
         );
         assert!(requests.iter().all(|r| r.path.starts_with("/werk/v1/")));
     }
+}
+
+#[tokio::test]
+async fn openai_compatible_maps_raw_image_error_codes_to_images_unsupported() {
+    let server = Server::raw(|r| match r.path.as_str() {
+        "/v1/models" => Response::json(json!({"object":"list","data":[{"id":"fixture-model"}]})),
+        "/v1/chat/completions" => {
+            let mut result =
+                Response::json(json!({"error":{"code":"missing_mmproj","message":"no projector"}}));
+            result.status = 400;
+            result
+        }
+        _ => Response {
+            status: 404,
+            headers: vec![],
+            body: vec![],
+        },
+    })
+    .await;
+    let mut cfg = config(&server, false);
+    cfg.capabilities.context_tokens = Some(65536);
+    let provider = WerkProvider::connect_openai_compatible(cfg, None)
+        .await
+        .unwrap();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(8, 8)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let mut message = Message::text(Role::User, "look");
+    message
+        .images
+        .push(werk_worker::attachments::ImageAttachment::from_bytes(bytes.get_ref()).unwrap());
+    let mut request = prompt();
+    request.messages = vec![message];
+    let error = provider.stream(request).await.err().unwrap();
+    assert_eq!(error.code, "images_unsupported");
 }

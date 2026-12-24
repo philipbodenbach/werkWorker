@@ -118,6 +118,17 @@ impl HostPolicy {
         {
             return false;
         }
+        // Saving an output only works on ids the job lookup yields: without it the tool
+        // would be an offer the host has already refused.
+        if def.name == "werk.fetch_output"
+            && (self
+                .hard_denied_tools
+                .iter()
+                .any(|name| name == "werk.get_job")
+                || self.tool_permissions.get("werk.get_job") == Some(&ToolPermission::Deny))
+        {
+            return false;
+        }
         if crate::browser_policy::TOOLS.contains(&def.name.as_str())
             && let Some(browser) = &self.browser
         {
@@ -133,7 +144,25 @@ impl HostPolicy {
             })
     }
 
+    /// The normal decision first; a step-up path (.env, .vscode, workflows, ...) then turns
+    /// an `Allow` into a fresh one-time `Ask`, so no remembered or configured grant, tool
+    /// permission, full-access mode or run-local similar approval can stand in for it. A
+    /// `Deny` (no grant, no approval possible, read-only workspace) stays a `Deny`.
     pub fn evaluate(
+        &self,
+        def: &ToolDefinition,
+        args: &Value,
+        similar: &[String],
+    ) -> PolicyDecision {
+        match self.evaluate_base(def, args, similar) {
+            PolicyDecision::Allow if crate::protected_paths::needs_step_up(&def.name, args) => {
+                PolicyDecision::Ask
+            }
+            decision => decision,
+        }
+    }
+
+    fn evaluate_base(
         &self,
         def: &ToolDefinition,
         args: &Value,

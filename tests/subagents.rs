@@ -1412,6 +1412,7 @@ async fn coding_review_uses_verified_spare_capacity_but_cannot_replace_tests() {
         });
         let dir = platform::workspace().await;
         let engine = WorkerEngine::builder(provider.clone())
+            .sandbox(dir.sandbox())
             .build()
             .await
             .unwrap();
@@ -1796,7 +1797,11 @@ async fn code_created_only_by_a_child_process_requires_parent_verification() {
         seen: Mutex::new(vec![]),
     });
     let dir = platform::workspace().await;
-    let engine = WorkerEngine::builder(provider).build().await.unwrap();
+    let engine = WorkerEngine::builder(provider)
+        .sandbox(dir.sandbox())
+        .build()
+        .await
+        .unwrap();
     let session = engine
         .create_session(
             AgentProfile {

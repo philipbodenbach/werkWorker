@@ -4,8 +4,6 @@
 //! at spawn), so a run with approved hosts always carries the same, exact set; a run without
 //! approved hosts carries none of them.
 use super::{Result, WorkerError};
-use crate::net_proxy::Allowlist;
-use crate::net_proxy::allowlist::parse_authority;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -13,13 +11,6 @@ use std::path::Path;
 pub(super) const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 /// Directory mounted read-only into network runs.
 pub(super) const CA_DIR: &str = "/etc/ssl/certs";
-
-/// Cargo downloads go through the proxy only when both of its hosts are approved.
-pub(super) fn cargo_online(allow: &Allowlist) -> bool {
-    ["index.crates.io:443", "static.crates.io:443"]
-        .iter()
-        .all(|host| parse_authority(host, 443).is_ok_and(|target| allow.allows(&target)))
-}
 
 /// The proxy and certificate variables of a network run, in a fixed order; with `cargo` also
 /// Cargo's proxy and CA file (otherwise the caller keeps `CARGO_NET_OFFLINE=true`).
@@ -59,11 +50,60 @@ pub(super) fn setenv_args(env: &[(&'static str, String)]) -> Vec<u8> {
     bytes
 }
 
-fn missing(detail: impl std::fmt::Display) -> WorkerError {
-    WorkerError::new(
-        "sandbox_network_ca_missing",
-        format!("No trusted CA bundle for the network option: {detail}"),
-    )
+fn missing(detail: &'static str) -> WorkerError {
+    super::net_failure::ca_missing(super::net_failure::Detail::Fixed(detail))
+}
+
+/// The CA bundle file the network option trusts: the system bundle. Unit tests may name
+/// another path with [`override_ca`]; it still goes through every check of [`ca_bundle_ok`],
+/// so it can only make the check fail, never skip it.
+pub(super) fn ca_bundle_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(path) = CA_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return path;
+    }
+    std::path::PathBuf::from(CA_BUNDLE)
+}
+
+/// The CA check of the network option, on the path of [`ca_bundle_path`].
+pub(super) fn ca_readiness() -> Result<()> {
+    ca_bundle_ok(&ca_bundle_path())
+}
+
+#[cfg(test)]
+static CA_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static CA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held by every test that starts or prepares a tree run with approved hosts, so that none of
+/// them reads the CA path while another test has it overridden.
+#[cfg(test)]
+pub(super) fn ca_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    CA_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Names another CA bundle file until the guard drops (a drop guard resets it, also when the
+/// test panics). Takes the lock of [`ca_test_lock`] itself, so a test that overrides must not
+/// take it too.
+#[cfg(test)]
+pub(super) struct CaOverride(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+pub(super) fn override_ca(path: std::path::PathBuf) -> CaOverride {
+    let guard = ca_test_lock();
+    *CA_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    CaOverride(guard)
+}
+
+#[cfg(test)]
+impl Drop for CaOverride {
+    fn drop(&mut self) {
+        *CA_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// Owned by root and not writable by group or others.
@@ -84,7 +124,7 @@ pub(super) fn ca_bundle_ok(path: &Path) -> Result<()> {
         .any(|dir| real.starts_with(dir));
     if !mounted {
         return Err(missing(
-            "the file does not resolve into /etc/ssl/certs or /usr",
+            "the file does not resolve into the certificate directories the sandbox mounts",
         ));
     }
     ca_file_ok(&real)
@@ -105,10 +145,9 @@ fn ca_file_ok(real: &Path) -> Result<()> {
         let metadata = std::fs::metadata(directory)
             .map_err(|_| missing("a parent directory cannot be read"))?;
         if !root_private(metadata.uid(), metadata.mode()) {
-            return Err(missing(format!(
-                "{} must be owned by root and not writable by others",
-                directory.display()
-            )));
+            return Err(missing(
+                "a parent directory must be owned by root and not writable by others",
+            ));
         }
     }
     Ok(())
@@ -141,32 +180,8 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    fn allow(entries: &[&str]) -> Allowlist {
-        Allowlist::from_entries(entries.iter().copied())
-    }
-
-    #[test]
-    fn cargo_needs_both_crates_hosts() {
-        assert!(!cargo_online(&allow(&[])));
-        assert!(!cargo_online(&allow(&["index.crates.io"])));
-        assert!(!cargo_online(&allow(&["static.crates.io"])));
-        assert!(!cargo_online(&allow(&[
-            "index.crates.io:80",
-            "static.crates.io"
-        ])));
-        assert!(!cargo_online(&allow(&["crates.io", "index.crates.io"])));
-        assert!(cargo_online(&allow(&[
-            "index.crates.io",
-            "static.crates.io"
-        ])));
-        assert!(cargo_online(&allow(&[
-            "static.crates.io:443",
-            "index.crates.io:443"
-        ])));
-        let rust = crate::net_proxy::preset("rust").unwrap();
-        assert!(cargo_online(&allow(rust.hosts)));
-    }
-
+    // The rule that decides `cargo` is `net_proxy::cargo_online`; its tests are in
+    // `net_proxy::allowlist::preset_tests`.
     #[test]
     fn cargo_env_only_when_online() {
         let off = build("tok123", 47820, false);

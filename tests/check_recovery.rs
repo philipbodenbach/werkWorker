@@ -6,6 +6,9 @@ use std::sync::{
 };
 use werk_worker::{policy::*, profiles::AgentProfile, providers::*, *};
 
+#[path = "support/platform.rs"]
+mod platform;
+
 struct BrokenVerifier;
 #[async_trait::async_trait]
 impl werk_worker::tools::Tool for BrokenVerifier {
@@ -344,7 +347,11 @@ async fn real_browser_repairs_bad_checks_and_preserves_application_through_engin
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("index.html"), HTML).unwrap();
+    // The real browser run is guarded: it uses this test's own review store, never the state
+    // home of the user (design 16.4 and 17.5).
+    let store = platform::PrivateStore::new();
     let engine = WorkerEngine::builder(Arc::new(RecoveryProvider(AtomicUsize::new(0))))
+        .sandbox(store.sandbox())
         .build()
         .await
         .unwrap();

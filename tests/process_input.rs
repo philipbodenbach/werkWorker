@@ -19,10 +19,11 @@ async fn sandbox() -> Option<Sandbox> {
 
 #[tokio::test]
 async fn literal_stdin_delivers_eof_without_interpolation_and_keeps_limits() {
-    let Some(mut sandbox) = sandbox().await else {
+    let Some(sandbox) = sandbox().await else {
         return;
     };
     let dir = platform::workspace().await;
+    let mut sandbox = dir.inject(sandbox);
     let workspace = Workspace::open(dir.path()).await.unwrap();
     let payload = format!("$(touch escaped)\n`touch escaped2`\n{}", "é\n".repeat(9000));
     let out = sandbox
@@ -106,6 +107,7 @@ async fn malformed_check_recovers_in_one_corrected_call_with_input_bound_to_appr
         return;
     };
     let dir = platform::workspace().await;
+    let sandbox = dir.inject(sandbox);
     std::fs::write(
         dir.path().join("counter.sh"),
         "increment() { echo $(($1 + 1)); }\n",

@@ -1,0 +1,98 @@
+{
+  "api_status": "sandbox-exec-is-deprecated; native-probes-required",
+  "backend": "seatbelt-single-process",
+  "cleanup": "single-child-supervisor-reaps-before-completion",
+  "configuration_version": 10,
+  "contract_version": 2,
+  "cwd_namespace": "native-host-path",
+  "environment": [
+    "PATH=/usr/bin:/bin",
+    "HOME=<private-temp>",
+    "TMPDIR=<private-temp>",
+    "LANG=C.UTF-8",
+    "GIT_CONFIG_COUNT=4",
+    "GIT_CONFIG_KEY_0=credential.helper",
+    "GIT_CONFIG_VALUE_0=",
+    "GIT_CONFIG_KEY_1=core.hooksPath",
+    "GIT_CONFIG_VALUE_1=/dev/null",
+    "GIT_CONFIG_KEY_2=core.fsmonitor",
+    "GIT_CONFIG_VALUE_2=false",
+    "GIT_CONFIG_KEY_3=safe.directory",
+    "GIT_CONFIG_VALUE_3=<workspace>",
+    "GIT_OPTIONAL_LOCKS=0",
+    "HUSKY=0"
+  ],
+  "fixed_limits": {
+    "core_bytes": 0,
+    "file_bytes": 16777216,
+    "open_files": 128
+  },
+  "fork": "denied",
+  "host_exit": "independent-supervisor-detects-parent-exit-or-lifeline-close",
+  "host_home": false,
+  "host_ipc": "denied-except-verified-system-task-access",
+  "host_requirements": "unprivileged-uid;host-port-IKOT_HOST-only;task-access-system-taskgated-only",
+  "inherited_mach_rights": "registered-bootstrap-exception-verified-empty-before-exec;task-access-authenticated-again-in-final-fork-snapshot;host-port-kernel-type-verified-after-fork",
+  "launcher": "/usr/bin/sandbox-exec",
+  "limits": {
+    "browser_processes": 512,
+    "browser_session_cpu_seconds": 300,
+    "browser_session_memory_bytes": 2147483648,
+    "cpu_seconds": 30,
+    "memory_bytes": 1073741824,
+    "output_bytes": 1048576,
+    "processes": 128,
+    "timeout_ms": 30000
+  },
+  "native_configuration": {
+    "macos_path_based_workspace": true,
+    "macos_system_task_access": true,
+    "windows_process_tree": null
+  },
+  "network": false,
+  "path_metadata": {
+    "ancestors": [
+      "workspace",
+      "private-temporary-directory"
+    ],
+    "system_aliases": [
+      "/var",
+      "/tmp"
+    ]
+  },
+  "persistent_workspace_identity": false,
+  "profile_sha256": "91aba13f6affa9dc4a8609c511f43b881d8f0f2557b2ad930a88654da5c9e1db",
+  "protected_paths": 1,
+  "readonly_runtime": [
+    "/System/Library",
+    "/usr/lib",
+    "/usr/share",
+    "/bin",
+    "/usr/bin",
+    "/usr/libexec",
+    "/Library/Developer/CommandLineTools"
+  ],
+  "requires_trusted_external_workspace_renames": true,
+  "resource_limits": {
+    "browser_processes": 512,
+    "browser_session_cpu_seconds": 300,
+    "browser_session_memory_bytes": 2147483648,
+    "cpu_seconds": 30,
+    "memory_bytes": 1073741824,
+    "output_bytes": 1048576,
+    "processes": 128,
+    "timeout_ms": 30000
+  },
+  "root_directory_entries": "readable-for-loader;no-descendant-access",
+  "supervisor_failure": "no-kernel-kill-on-close-guarantee",
+  "task_access_exception": {
+    "registry": "privileged-bootstrap-lookup",
+    "scope": "system-service-only",
+    "service": "com.apple.taskgated",
+    "user_getter": "retained-send-right"
+  },
+  "temporary_directory": "private-per-invocation",
+  "untrusted_processes": 1,
+  "workspace_binding": "path-filter-with-pinned-cwd-and-rename-monitor",
+  "workspace_writable": false
+}
